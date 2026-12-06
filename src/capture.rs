@@ -2,8 +2,15 @@ use facet::Facet;
 use std::path::Path;
 use std::time::Duration;
 use teamy_cancellation::CancellationToken;
+#[cfg(windows)]
+use windows::Win32::Media::Audio::IMMDevice;
 
+mod audio_output_device;
 pub(crate) mod live;
+mod live_audio_source;
+
+pub use audio_output_device::AudioOutputDevice;
+pub(crate) use live_audio_source::LiveAudioSource;
 
 #[derive(Clone, Debug, Eq, Facet, PartialEq)]
 pub struct AudioInputDevice {
@@ -22,11 +29,6 @@ pub struct AudioCaptureReport {
     pub duration_us: u64,
 }
 
-/// Enumerate active microphone endpoints without starting capture.
-///
-/// # Errors
-///
-/// Returns an error when the operating-system device inventory cannot be read.
 #[cfg(windows)]
 #[expect(
     clippy::undocumented_unsafe_blocks,
@@ -37,89 +39,52 @@ pub struct AudioCaptureReport {
     reason = "Core Audio endpoint metadata is exposed through several related FFI reads"
 )]
 #[expect(
-    clippy::too_many_lines,
-    reason = "the first Windows inventory slice keeps COM setup, endpoint projection, and cleanup together"
-)]
-#[expect(
     clippy::items_after_statements,
     reason = "the local property-store helper stays adjacent to the Windows inventory operation"
 )]
-pub fn list_audio_input_devices() -> eyre::Result<Vec<AudioInputDevice>> {
+fn list_audio_devices(source: LiveAudioSource) -> eyre::Result<Vec<AudioInputDevice>> {
+    use self::windows_capture::ComApartment;
     use std::ffi::c_void;
     use windows::Win32::Devices::Properties;
     use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
-    use windows::Win32::Media::Audio::ERole;
     use windows::Win32::Media::Audio::IAudioClient;
     use windows::Win32::Media::Audio::IMMDeviceCollection;
     use windows::Win32::Media::Audio::IMMDeviceEnumerator;
     use windows::Win32::Media::Audio::MMDeviceEnumerator;
-    use windows::Win32::Media::Audio::eCapture;
     use windows::Win32::System::Com::CLSCTX_ALL;
     use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
     use windows::Win32::System::Com::CoCreateInstance;
-    use windows::Win32::System::Com::CoInitializeEx;
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::Com::CoUninitialize;
     use windows::Win32::System::Com::STGM_READ;
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-
-    struct ComApartment {
-        uninitialize_on_drop: bool,
-    }
-
-    impl ComApartment {
-        fn initialize() -> eyre::Result<Self> {
-            let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            if result.is_ok() {
-                return Ok(Self {
-                    uninitialize_on_drop: true,
-                });
-            }
-            if result == RPC_E_CHANGED_MODE {
-                return Ok(Self {
-                    uninitialize_on_drop: false,
-                });
-            }
-            eyre::bail!("failed to initialize COM for audio device enumeration: {result:?}")
-        }
-    }
-
-    impl Drop for ComApartment {
-        fn drop(&mut self) {
-            if self.uninitialize_on_drop {
-                // Safety: this thread initialized COM successfully in `initialize`.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
 
     let _com = ComApartment::initialize()?;
     let enumerator: IMMDeviceEnumerator = unsafe {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
             .map_err(|error| eyre::eyre!("failed to create Core Audio enumerator: {error}"))?
     };
-    let default_id = unsafe {
-        enumerator
-            .GetDefaultAudioEndpoint(eCapture, ERole(1))
+    let default_id =
+        unsafe { enumerator.GetDefaultAudioEndpoint(source.data_flow(), source.role()) }
             .ok()
-            .and_then(|device| device.GetId().ok())
-            .and_then(|id| id.to_string().ok())
-    };
+            .and_then(|device| endpoint_id(&device).ok());
     let collection: IMMDeviceCollection = unsafe {
         enumerator
-            .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
-            .map_err(|error| eyre::eyre!("failed to enumerate active microphones: {error}"))?
+            .EnumAudioEndpoints(source.data_flow(), DEVICE_STATE_ACTIVE)
+            .map_err(|error| {
+                eyre::eyre!(
+                    "failed to enumerate active {} endpoints: {error}",
+                    source.name()
+                )
+            })?
     };
     let count = unsafe { collection.GetCount()? };
     let mut devices = Vec::with_capacity(usize::try_from(count).unwrap_or_default());
     for index in 0..count {
         let device = unsafe { collection.Item(index)? };
-        let id = unsafe { device.GetId()?.to_string()? };
+        let id = endpoint_id(&device)?;
         let properties = unsafe { device.OpenPropertyStore(STGM_READ).ok() };
         let name = properties
             .as_ref()
@@ -128,7 +93,7 @@ pub fn list_audio_input_devices() -> eyre::Result<Vec<AudioInputDevice>> {
                     .cast::<PROPERTYKEY>();
                 property_store_string_value(store, key).ok()
             })
-            .unwrap_or_else(|| "Unknown microphone".to_string());
+            .unwrap_or_else(|| format!("Unknown {}", source.name()));
         let sample_rate_hz = unsafe {
             device
                 .Activate::<IAudioClient>(CLSCTX_ALL, None)
@@ -163,31 +128,60 @@ pub fn list_audio_input_devices() -> eyre::Result<Vec<AudioInputDevice>> {
         let variant_type = unsafe { value.Anonymous.Anonymous.vt };
         if variant_type != VT_LPWSTR {
             unsafe { PropVariantClear(&raw mut value)? };
-            eyre::bail!("Core Audio property is not a UTF-16 string")
+            eyre::bail!("Core Audio property is not a UTF-16 string");
         }
-        let name = unsafe {
-            let pwstr = value.Anonymous.Anonymous.Anonymous.pwszVal;
-            if pwstr.is_null() {
-                String::new()
-            } else {
-                pwstr.to_string()?
-            }
+        let pwstr = unsafe { value.Anonymous.Anonymous.Anonymous.pwszVal };
+        let name = if pwstr.is_null() {
+            Ok(String::new())
+        } else {
+            unsafe { pwstr.to_string() }
         };
         unsafe { PropVariantClear(&raw mut value)? };
-        Ok(name)
+        Ok(name?)
     }
 
     Ok(devices)
 }
 
-/// Enumerate active microphone endpoints on unsupported platforms.
+#[cfg(windows)]
+fn endpoint_id(device: &IMMDevice) -> eyre::Result<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+
+    // Safety: the caller holds this Core Audio device reference on an initialized thread.
+    let id = unsafe { device.GetId()? };
+    if id.is_null() {
+        eyre::bail!("Core Audio returned a null endpoint ID");
+    }
+    // Safety: GetId returns a NUL-terminated allocation owned by the caller.
+    let value = unsafe { id.to_string() };
+    // Safety: the string has been copied and its COM task allocation has not been freed.
+    unsafe { CoTaskMemFree(Some(id.0.cast())) };
+    Ok(value?)
+}
+
+/// Enumerate active microphone endpoints without starting capture.
 ///
 /// # Errors
 ///
-/// Always returns an unsupported-platform diagnostic outside Windows.
-#[cfg(not(windows))]
+/// Returns an error when the operating-system device inventory cannot be read.
 pub fn list_audio_input_devices() -> eyre::Result<Vec<AudioInputDevice>> {
-    eyre::bail!("microphone enumeration is currently implemented for Windows only")
+    #[cfg(not(windows))]
+    eyre::bail!("microphone enumeration is currently implemented for Windows only");
+    #[cfg(windows)]
+    list_audio_devices(LiveAudioSource::Microphone)
+}
+
+/// Enumerate active playback endpoints without starting capture.
+///
+/// # Errors
+///
+/// Returns an error when the operating-system device inventory cannot be read.
+pub fn list_audio_output_devices() -> eyre::Result<Vec<AudioOutputDevice>> {
+    #[cfg(not(windows))]
+    eyre::bail!("playback enumeration is currently implemented for Windows only");
+    #[cfg(windows)]
+    list_audio_devices(LiveAudioSource::Playback)
+        .map(|devices| devices.into_iter().map(AudioOutputDevice::from).collect())
 }
 
 /// Capture one explicitly bounded microphone interval to a native-rate mono-f32 WAV.
@@ -295,7 +289,7 @@ mod windows_capture {
     // than imposing a one-second buffer on devices with a constrained period.
     const WASAPI_SHARED_BUFFER_100NS: i64 = 0;
 
-    struct ComApartment {
+    pub(super) struct ComApartment {
         uninitialize_on_drop: bool,
     }
 
@@ -304,7 +298,7 @@ mod windows_capture {
             clippy::undocumented_unsafe_blocks,
             reason = "COM apartment initialization is a process API with no borrowed pointers"
         )]
-        fn initialize() -> eyre::Result<Self> {
+        pub(super) fn initialize() -> eyre::Result<Self> {
             // Windows Core Audio documents the first IAudioClient activation as
             // requiring an STA thread on older systems; keeping capture on an
             // apartment-threaded worker is also safer for device-specific drivers.
@@ -319,7 +313,7 @@ mod windows_capture {
                     uninitialize_on_drop: false,
                 });
             }
-            eyre::bail!("failed to initialize COM for microphone capture: {result:?}")
+            eyre::bail!("failed to initialize COM for Windows audio: {result:?}");
         }
     }
 
@@ -341,14 +335,14 @@ mod windows_capture {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct AudioCaptureFormat {
-        sample_rate_hz: u32,
+    pub(super) struct AudioCaptureFormat {
+        pub(super) sample_rate_hz: u32,
         channels: u16,
         block_align: u16,
         sample_format: AudioSampleFormat,
     }
 
-    struct MixFormat(*mut WAVEFORMATEX);
+    pub(super) struct MixFormat(pub(super) *mut WAVEFORMATEX);
 
     impl Drop for MixFormat {
         fn drop(&mut self) {
@@ -812,11 +806,15 @@ mod windows_capture {
         clippy::multiple_unsafe_ops_per_block,
         reason = "WAVEFORMATEX and WAVEFORMATEXTENSIBLE are packed Windows structs"
     )]
-    unsafe fn audio_capture_format(
+    pub(super) unsafe fn audio_capture_format(
         format: *const WAVEFORMATEX,
     ) -> eyre::Result<AudioCaptureFormat> {
         let wave_format = unsafe { format.read_unaligned() };
         let sample_format = if wave_format.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+            eyre::ensure!(
+                wave_format.cbSize >= 22,
+                "truncated extensible audio mix format"
+            );
             let extensible = format.cast::<WAVEFORMATEXTENSIBLE>();
             let sub_format =
                 unsafe { std::ptr::addr_of!((*extensible).SubFormat).read_unaligned() };
@@ -825,7 +823,7 @@ mod windows_capture {
             } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
                 pcm_sample_format(wave_format.wBitsPerSample)?
             } else {
-                eyre::bail!("unsupported extensible microphone sample format")
+                eyre::bail!("unsupported extensible audio sample format");
             }
         } else if wave_format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
             && wave_format.wBitsPerSample == 32
@@ -834,12 +832,24 @@ mod windows_capture {
         } else if wave_format.wFormatTag == WAVE_FORMAT_PCM {
             pcm_sample_format(wave_format.wBitsPerSample)?
         } else {
-            eyre::bail!("unsupported microphone sample format tag")
+            eyre::bail!("unsupported audio sample format tag");
         };
+        let channels = wave_format.nChannels;
+        let sample_rate_hz = wave_format.nSamplesPerSec;
+        let block_align = wave_format.nBlockAlign;
+        eyre::ensure!(
+            channels > 0 && sample_rate_hz > 0,
+            "invalid audio mix format"
+        );
+        eyre::ensure!(
+            u32::from(block_align)
+                == u32::from(channels) * u32::from(wave_format.wBitsPerSample / 8),
+            "invalid audio mix format frame alignment"
+        );
         Ok(AudioCaptureFormat {
-            sample_rate_hz: wave_format.nSamplesPerSec,
-            channels: wave_format.nChannels.max(1),
-            block_align: wave_format.nBlockAlign,
+            sample_rate_hz,
+            channels,
+            block_align,
             sample_format,
         })
     }
@@ -849,7 +859,9 @@ mod windows_capture {
             16 => Ok(AudioSampleFormat::Pcm16),
             24 => Ok(AudioSampleFormat::Pcm24),
             32 => Ok(AudioSampleFormat::Pcm32),
-            _ => eyre::bail!("unsupported microphone PCM bit depth: {bits_per_sample}"),
+            _ => {
+                eyre::bail!("unsupported audio PCM bit depth: {bits_per_sample}");
+            }
         }
     }
 
@@ -857,7 +869,7 @@ mod windows_capture {
         clippy::undocumented_unsafe_blocks,
         reason = "capture packets contain packed native PCM bytes that must be normalized to f32"
     )]
-    unsafe fn capture_frames_as_mono(
+    pub(super) unsafe fn capture_frames_as_mono(
         data: *const u8,
         frame_count: u32,
         capture_format: AudioCaptureFormat,

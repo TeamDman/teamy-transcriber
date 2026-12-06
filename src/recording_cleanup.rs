@@ -1,4 +1,4 @@
-//! Remove only completed microphone windows owned by the recording store.
+//! Remove only completed capture windows owned by the recording store.
 
 use crate::domain::AssetKind;
 use crate::domain::ClipStatus;
@@ -12,9 +12,11 @@ use eyre::Result;
 use eyre::ensure;
 use std::path::Path;
 
-pub(crate) fn is_completed_microphone(store: &RecordingStore, recording: &Recording) -> bool {
-    if recording.source.kind != AssetKind::MicrophoneRecording
-        || recording.status != RecordingStatus::Saved
+pub(crate) fn is_completed_capture(store: &RecordingStore, recording: &Recording) -> bool {
+    if !matches!(
+        recording.source.kind,
+        AssetKind::MicrophoneRecording | AssetKind::PlaybackRecording
+    ) || recording.status != RecordingStatus::Saved
         || recording.failure.is_some()
         || recording
             .clips
@@ -38,13 +40,13 @@ pub(crate) fn is_completed_microphone(store: &RecordingStore, recording: &Record
             .is_file()
 }
 
-pub(crate) fn remove_completed_microphone(store: &RecordingStore, id: RecordingId) -> Result<()> {
+pub(crate) fn remove_completed_capture(store: &RecordingStore, id: RecordingId) -> Result<()> {
     let recording = store
         .load_recording(id)
         .wrap_err_with(|| format!("failed to inspect recording {id} before cleanup"))?;
     ensure!(
-        is_completed_microphone(store, &recording),
-        "recording {id} is not a completed microphone transcription; it was retained"
+        is_completed_capture(store, &recording),
+        "recording {id} is not a completed capture transcription; it was retained"
     );
 
     // Refuse redirected UUID directories. The caller owns only children of
@@ -60,7 +62,7 @@ pub(crate) fn remove_completed_microphone(store: &RecordingStore, id: RecordingI
     if let Ok(source) = source.canonicalize() {
         ensure!(
             source.starts_with(&actual),
-            "refusing cleanup of a microphone recording whose source is outside its directory"
+            "refusing cleanup of a recording whose source is outside its directory"
         );
     }
     std::fs::remove_dir_all(&actual)
@@ -91,7 +93,7 @@ mod tests {
             transcripts: Vec::new(),
             clip_plan: None,
         };
-        assert!(!is_completed_microphone(&store, &recording));
+        assert!(!is_completed_capture(&store, &recording));
         recording.clip_plan = Some(ClipPlan {
             kind: ClipPlanKind::VoiceActivity {
                 weights_sha256: "0".repeat(64),
@@ -99,8 +101,8 @@ mod tests {
             duration_us: 1_000_000,
             clips: Vec::new(),
         });
-        assert!(is_completed_microphone(&store, &recording));
+        assert!(is_completed_capture(&store, &recording));
         recording.status = RecordingStatus::Created;
-        assert!(!is_completed_microphone(&store, &recording));
+        assert!(!is_completed_capture(&store, &recording));
     }
 }

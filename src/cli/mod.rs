@@ -6,14 +6,18 @@ pub mod facet_shape;
 pub mod global_args;
 pub mod gui;
 pub mod home;
+pub(crate) mod live_transcribe_args;
+pub mod live_transcribe_mode;
 pub mod microphone;
 pub mod model;
 pub mod output;
 pub mod phones;
+pub mod playback;
 pub mod positive_milliseconds;
 pub mod recording;
 pub mod recording_chunk_milliseconds;
 pub mod transcribe;
+pub mod transcript;
 pub mod verify;
 use crate::cli::cache::CacheArgs;
 use crate::cli::doctor::DoctorArgs;
@@ -23,6 +27,7 @@ use crate::cli::home::HomeArgs;
 use crate::cli::microphone::MicrophoneArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::output::CliOutput;
+use crate::cli::playback::PlaybackArgs;
 use crate::cli::recording::RecordingArgs;
 use crate::cli::verify::VerifyArgs;
 pub use crate::microphone_chunk_milliseconds;
@@ -104,10 +109,14 @@ pub enum Command {
     Model(ModelArgs),
     /// Local microphone inventory commands.
     Microphone(MicrophoneArgs),
+    /// List playback devices and transcribe Windows computer audio.
+    Playback(PlaybackArgs),
     /// Recording and clip commands.
     Recording(RecordingArgs),
     /// Transcribe a media file, printing text and cleaning up successful work.
     Transcribe(transcribe::TranscribeArgs),
+    /// Transcribe a call live or merge timestamped transcript files.
+    Transcript(transcript::TranscriptArgs),
     /// Reproducible local speech verification commands.
     Verify(VerifyArgs),
     /// Recognize IPA phones directly from a media file.
@@ -144,8 +153,10 @@ impl Command {
             Command::Gui(args) => args.invoke(app_home, cache_home).await,
             Command::Model(args) => args.invoke(app_home, cache_home).await,
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
+            Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Recording(args) => args.invoke(app_home, cache_home).await,
             Command::Transcribe(args) => args.invoke(app_home, cache_home, cancellation),
+            Command::Transcript(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Verify(args) => args.invoke(app_home, cache_home).await,
             Command::Phones(args) => args.invoke(app_home, cancellation),
         }

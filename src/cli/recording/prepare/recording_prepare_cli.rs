@@ -48,7 +48,9 @@ impl RecordingPrepareArgs {
         let source = Path::new(&recording.source.path);
         let output_dir = store.recording_dir(self.recording_id).join("audio");
         let prepared = match recording.source.kind {
-            AssetKind::AudioFile | AssetKind::MicrophoneRecording
+            AssetKind::AudioFile
+            | AssetKind::MicrophoneRecording
+            | AssetKind::PlaybackRecording
                 if source.extension().is_some_and(|extension| {
                     extension.to_string_lossy().eq_ignore_ascii_case("wav")
                 }) =>
@@ -57,11 +59,12 @@ impl RecordingPrepareArgs {
                     .prepare_audio(source, &output_dir)
                     .wrap_err("failed to normalize WAV source")?
             }
-            AssetKind::AudioFile | AssetKind::VideoFile | AssetKind::MicrophoneRecording => {
-                FfmpegMediaAdapter::from_environment()
-                    .prepare_audio(source, &output_dir)
-                    .wrap_err("failed to normalize source through ffmpeg")?
-            }
+            AssetKind::AudioFile
+            | AssetKind::VideoFile
+            | AssetKind::MicrophoneRecording
+            | AssetKind::PlaybackRecording => FfmpegMediaAdapter::from_environment()
+                .prepare_audio(source, &output_dir)
+                .wrap_err("failed to normalize source through ffmpeg")?,
         };
 
         Ok(CliOutput::facet(

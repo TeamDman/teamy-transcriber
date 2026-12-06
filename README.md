@@ -1,6 +1,6 @@
 # teamy-transcriber
 
-Local microphone transcription with Whisper words and PhoneticXeus IPA phonemes.
+Local microphone and Windows playback transcription with Whisper words and PhoneticXeus IPA phonemes.
 
 ## Install
 
@@ -34,6 +34,10 @@ teamy-transcriber.exe model prepare-phones
 teamy-transcriber.exe microphone list
 teamy-transcriber.exe microphone record
 teamy-transcriber.exe microphone transcribe # ⭐
+teamy-transcriber.exe playback list
+teamy-transcriber.exe playback transcribe
+teamy-transcriber.exe transcript live
+teamy-transcriber.exe transcript merge
 teamy-transcriber.exe recording clip add
 teamy-transcriber.exe recording clean
 teamy-transcriber.exe recording create
@@ -110,9 +114,43 @@ Use `--help` after a subcommand for its options. To select a microphone, pass `-
 
 While the Windows GUI is running, `Ctrl+Shift+Space` starts or stops microphone capture. The shortcut is enabled by default. Toggle it with `HOTKEY ON/OFF` in the window or from the tray menu.
 
+## Transcribe a call in one terminal
+
+~~~powershell
+teamy-transcriber transcript live words-and-phonemes
+~~~
+
+The command captures the default Windows microphone and playback device in one process. Both sources share the loaded Whisper and phoneme models. As recognition finishes, each entry prints its UTC capture time and a `Mic` or `Playback` label.
+
+If Discord uses another output, run `teamy-transcriber playback list` and pass its ID with `--playback-device-id`. Use `microphone list` and `--mic-device-id` to select a microphone. Playback captures all audio routed to the selected Windows output device.
+
+Add `--transcript-file call.jsonl` to save a timestamped JSON Lines transcript. Choose a fresh filename for each call. Press `Ctrl+C` to stop both captures and finish processing queued audio.
+
+## Transcribe each source separately
+
+Open three PowerShell terminals in the same working directory. In the first two, start microphone and playback transcription.
+
+~~~powershell
+# Terminal 1
+teamy-transcriber microphone transcribe --transcript-file mic.jsonl
+
+# Terminal 2
+teamy-transcriber playback transcribe --transcript-file playback.jsonl
+~~~
+
+Each command prints live text and writes recognized entries to its own new JSON Lines file. Choose fresh filenames for each call. Playback captures all audio routed to the selected Windows output device. If Discord uses a different device from the Windows default, run `teamy-transcriber playback list` and pass its ID to `playback transcribe --device-id`.
+
+In the third terminal, merge the entries as often as you like. The command interleaves them by UTC audio capture time, labels each entry `Mic` or `Playback`, and copies the result to the clipboard when you use `--copy`.
+
+~~~powershell
+teamy-transcriber transcript merge --mic mic.jsonl --playback playback.jsonl --copy
+~~~
+
+For the complete transcript, press `Ctrl+C` in the first two terminals, wait for them to finish processing queued audio, then run the merge again.
+
 ## PowerShell example
 
-Add this function to `$PROFILE`, then open a new PowerShell window and run `td`. It displays and saves a timestamped transcript in Downloads. Each audio window emits IPA phonemes on `1|` first, then words on `2|`. After a chunk finishes, 10 seconds with no further transcription output triggers one `...` line. Add `--inactivity-ms 5000` in any mode for a five-second gap. Words-only and phonemes-only modes show the marker when you supply this option. Press `Ctrl+C` to stop recording and finish processing queued audio.
+Add this function to `$PROFILE`, then open a new PowerShell window and run `td`. The function displays both sources and saves the transcript to a timestamped text file in Downloads. Each audio window emits IPA phonemes on `1|` first, then words on `2|`. After a chunk finishes, 10 seconds with no further transcription output triggers one `...` line. Add `--inactivity-ms 5000` to use a five-second gap.
 
 ~~~powershell
 function td {
@@ -123,31 +161,10 @@ function td {
     Set-Content -LiteralPath $file -Value "Start: $($start.ToString('o'))"
     Write-Host "Transcription saving to `"$file`""
     try {
-        teamy-transcriber microphone transcribe words-and-phonemes | Tee-Object -FilePath $file -Append | Out-Host
+        teamy-transcriber transcript live words-and-phonemes | Tee-Object -FilePath $file -Append | Out-Host
     }
     finally {
         Add-Content -LiteralPath $file -Value "End: $((Get-Date).ToString('o'))"
     }
 }
 ~~~
-
-
-~~~r
-❯ td
-Transcription saving to "C:\Users\Teamy\Downloads\transcription_20261117_193549.txt"
-Transcribing at speech pauses (320 ms quiet), with a 5000 ms maximum window.
-Completed microphone recordings are removed after output; failed or unfinished recordings are retained for recovery.
-Recording microphone. Ctrl+C stops capture and drains transcription.
-1| tʰʃɛkwəntʰu
-2| Check one, two.
-1| hloʊðɛɹ
-2| Hello there.
-1| aɪlaɪkðætsnɪpɪtðætwihævənmaɪpʰaʊɜ˞ʃɛl̴pʰɹoʊfaɪl̴aɪθɪ̃ŋkwiʃʊdɹiɹaɪtðəɹɛdmifɹəmðəkɹaʊ̃ndəptʰu
-1| vi
-2| I like that snippet that we have in my PowerShell profile. I think we should rewrite the read me from the ground up
-1| ðəpɛɹmɪ̃nəməmɪ̃nstəleɪʃənɪ̃nstɹʌkʃənzpʰlʌs
-2| bare minimum installation instructions plus
-1| ðɪspʰaʊɜ˞ʃɛl̴snɪpɪtæzæ̃nɪɡzæ̃mpəl̴
-2| this PowerShell snippet as an example.
-~~~
-

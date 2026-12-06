@@ -9,7 +9,7 @@ use facet::Facet;
 use figue as args;
 use std::time::Duration;
 
-/// Remove completed microphone recordings, preserving unfinished work and imported media.
+/// Remove completed microphone and playback recordings, preserving unfinished work and imported media.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct RecordingCleanArgs {
     /// Show how many recordings would be removed without deleting anything.
@@ -40,13 +40,13 @@ impl RecordingCleanArgs {
             .wrap_err("failed to inspect recordings before cleanup")?;
         let eligible: Vec<_> = recordings
             .iter()
-            .filter(|recording| recording_cleanup::is_completed_microphone(&store, recording))
+            .filter(|recording| recording_cleanup::is_completed_capture(&store, recording))
             .map(|recording| recording.id)
             .collect();
         let mut removed = 0;
         if !self.dry_run {
             for id in &eligible {
-                recording_cleanup::remove_completed_microphone(&store, *id).wrap_err_with(|| {
+                recording_cleanup::remove_completed_capture(&store, *id).wrap_err_with(|| {
                     format!(
                         "recording clean removed {removed} recording(s) before stopping at {id}; rerun after resolving the error"
                     )

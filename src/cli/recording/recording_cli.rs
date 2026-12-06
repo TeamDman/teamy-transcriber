@@ -27,7 +27,7 @@ pub struct RecordingArgs {
 pub enum RecordingCommand {
     /// Manage immutable recording clips.
     Clip(ClipArgs),
-    /// Remove completed microphone recording intermediates.
+    /// Remove completed microphone and playback recording intermediates.
     Clean(RecordingCleanArgs),
     /// Create a durable recording manifest for an audio, video, or microphone source.
     Create(RecordingCreateArgs),

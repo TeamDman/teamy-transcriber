@@ -1,5 +1,9 @@
 use super::TranscriptStream;
 use super::TranscriptText;
+use crate::transcript::TranscriptSpeaker;
+use chrono::DateTime;
+use chrono::SecondsFormat;
+use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use std::io;
@@ -62,7 +66,7 @@ impl TranscriptOutput<'_, '_> {
                 .join()
                 .map_err(|_panic| eyre::eyre!("inactivity timer panicked"))?;
             result?;
-            marker.wrap_err("could not write microphone inactivity marker")
+            marker.wrap_err("could not write transcript inactivity marker")
         })
     }
 
@@ -73,6 +77,28 @@ impl TranscriptOutput<'_, '_> {
     ) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         emit(state.writer, stream, text)?;
+        state.chunk = ChunkOutput::Writing;
+        Ok(())
+    }
+
+    pub(super) fn write_sourced_line(
+        &self,
+        started_at: DateTime<Utc>,
+        speaker: TranscriptSpeaker,
+        stream: TranscriptStream,
+        text: TranscriptText<'_>,
+    ) -> io::Result<()> {
+        if text.as_str().is_empty() {
+            return Ok(());
+        }
+        let timestamp = started_at.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+        let speaker = speaker.label();
+        let prefix = stream.prefix();
+        let mut state = self.state.lock().unwrap();
+        for line in text.as_str().lines() {
+            writeln!(state.writer, "[{timestamp}] {speaker}: {prefix}{line}")?;
+            state.writer.flush()?;
+        }
         state.chunk = ChunkOutput::Writing;
         Ok(())
     }
@@ -228,5 +254,46 @@ mod tests {
             "1| wʌn\n2| one\n2| two\nunprefixed\n"
         );
         Ok(())
+    }
+
+    #[test]
+    fn sourced_output_stamps_and_flushes_each_line() -> Result<()> {
+        let (lines, received) = channel();
+        let mut output = FlushedOutput {
+            bytes: Vec::new(),
+            lines,
+        };
+        let started_at = "2026-12-05T05:06:07.123456Z".parse()?;
+        let wait = Duration::from_secs(2);
+        CancellationToken::new().with_scope(|cancellation| {
+            TranscriptOutput::run(&mut output, None, &cancellation, |output| {
+                output.write_sourced_line(
+                    started_at,
+                    TranscriptSpeaker::Mic,
+                    TranscriptStream::Phonemes,
+                    TranscriptText::new("wʌn\r\ntu"),
+                )?;
+                assert_eq!(
+                    received.recv_timeout(wait)?,
+                    "[2026-12-05T05:06:07.123456Z] Mic: 1| wʌn\n".as_bytes()
+                );
+                assert_eq!(
+                    received.recv_timeout(wait)?,
+                    b"[2026-12-05T05:06:07.123456Z] Mic: 1| tu\n"
+                );
+                cancellation.request_cancel("simulated Ctrl+C");
+                output.write_sourced_line(
+                    started_at,
+                    TranscriptSpeaker::Playback,
+                    TranscriptStream::Words,
+                    TranscriptText::new("one two"),
+                )?;
+                assert_eq!(
+                    received.recv_timeout(wait)?,
+                    b"[2026-12-05T05:06:07.123456Z] Playback: 2| one two\n"
+                );
+                Ok(())
+            })
+        })
     }
 }

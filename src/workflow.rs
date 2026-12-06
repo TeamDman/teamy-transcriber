@@ -523,7 +523,7 @@ pub fn prepare_recording_with_tools_and_profile(
     let source = Path::new(&recording.source.path);
     let output_dir = store.recording_dir(recording_id).join("audio");
     let normalized = match recording.source.kind {
-        AssetKind::AudioFile | AssetKind::MicrophoneRecording
+        AssetKind::AudioFile | AssetKind::MicrophoneRecording | AssetKind::PlaybackRecording
             if source.extension().is_some_and(|extension| {
                 extension.to_string_lossy().eq_ignore_ascii_case("wav")
             }) && has_riff_wave_header(source).wrap_err("failed to inspect WAV header")? =>
@@ -532,14 +532,15 @@ pub fn prepare_recording_with_tools_and_profile(
                 .prepare_audio(source, &output_dir)
                 .wrap_err("failed to normalize WAV source")?
         }
-        AssetKind::AudioFile | AssetKind::VideoFile | AssetKind::MicrophoneRecording => {
-            FfmpegMediaAdapter {
-                ffmpeg_executable: tools.ffmpeg_executable.clone(),
-                ffprobe_executable: tools.ffprobe_executable.clone(),
-            }
-            .prepare_audio(source, &output_dir)
-            .wrap_err("failed to normalize source through ffmpeg")?
+        AssetKind::AudioFile
+        | AssetKind::VideoFile
+        | AssetKind::MicrophoneRecording
+        | AssetKind::PlaybackRecording => FfmpegMediaAdapter {
+            ffmpeg_executable: tools.ffmpeg_executable.clone(),
+            ffprobe_executable: tools.ffprobe_executable.clone(),
         }
+        .prepare_audio(source, &output_dir)
+        .wrap_err("failed to normalize source through ffmpeg")?,
     };
     let prepared = apply_audio_profile(&normalized.path, &output_dir.join("profiles"), profile)
         .wrap_err("failed to apply audio profile")?;

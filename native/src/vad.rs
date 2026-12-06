@@ -8,6 +8,7 @@ use facet::Facet;
 use safetensors::Dtype;
 use safetensors::SafeTensors;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const WINDOW: usize = 512;
 const HIDDEN: usize = 128;
@@ -135,8 +136,7 @@ impl Conv {
     }
 }
 
-/// One reusable 16 kHz voice-activity model. `reset` separates recordings.
-pub struct Silero {
+struct SileroWeights {
     basis: Vec<f32>,
     conv: [Conv; 4],
     weight_ih: Vec<f32>,
@@ -145,6 +145,11 @@ pub struct Silero {
     bias_hh: Vec<f32>,
     final_weight: Vec<f32>,
     final_bias: f32,
+}
+
+/// A 16 kHz voice-activity stream with shareable weights and independent history.
+pub struct Silero {
+    weights: Arc<SileroWeights>,
     context: [f32; 64],
     hidden: [f32; HIDDEN],
     cell: [f32; HIDDEN],
@@ -314,7 +319,7 @@ impl Silero {
             tensors.len() == 15,
             "expected exactly 15 Silero 16 kHz tensors"
         );
-        Ok(Self {
+        let weights = Arc::new(SileroWeights {
             basis: tensor(&tensors, "stft.forward_basis_buffer", &[258, 1, 256])?,
             conv: [
                 Conv::load(&tensors, 0, 129, 128, 1)?,
@@ -328,11 +333,24 @@ impl Silero {
             bias_hh: tensor(&tensors, "decoder.rnn.bias_hh", &[512])?,
             final_weight: tensor(&tensors, "decoder.decoder.2.weight", &[1, 128, 1])?,
             final_bias: tensor(&tensors, "decoder.decoder.2.bias", &[1])?[0],
+        });
+        Ok(Self::with_weights(weights, Dot::new()))
+    }
+
+    /// Reuse the immutable weights with fresh recurrent state for another input.
+    #[must_use]
+    pub fn new_stream(&self) -> Self {
+        Self::with_weights(Arc::clone(&self.weights), self.dot)
+    }
+
+    fn with_weights(weights: Arc<SileroWeights>, dot: Dot) -> Self {
+        Self {
+            weights,
             context: [0.; 64],
             hidden: [0.; HIDDEN],
             cell: [0.; HIDDEN],
-            dot: Dot::new(),
-        })
+            dot,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -352,6 +370,7 @@ impl Silero {
     }
 
     fn step_validated(&mut self, audio: &[f32; WINDOW]) -> f32 {
+        let weights = &self.weights;
         let mut padded = [0.; 640];
         padded[..64].copy_from_slice(&self.context);
         padded[64..576].copy_from_slice(audio);
@@ -365,10 +384,10 @@ impl Silero {
                 let window = &padded[frame * 128..frame * 128 + 256];
                 let real = self
                     .dot
-                    .run(window, &self.basis[bin * 256..(bin + 1) * 256]);
+                    .run(window, &weights.basis[bin * 256..(bin + 1) * 256]);
                 let imag = self
                     .dot
-                    .run(window, &self.basis[(bin + 129) * 256..(bin + 130) * 256]);
+                    .run(window, &weights.basis[(bin + 129) * 256..(bin + 130) * 256]);
                 spectrum[bin * 4 + frame] = (real * real + imag * imag).sqrt();
             }
         }
@@ -376,15 +395,15 @@ impl Silero {
         let mut x1 = [0.; 64 * 2];
         let mut x2 = [0.; 64];
         let mut x3 = [0.; 128];
-        self.conv[0].run(&spectrum, 4, &mut x0, self.dot);
-        self.conv[1].run(&x0, 4, &mut x1, self.dot);
-        self.conv[2].run(&x1, 2, &mut x2, self.dot);
-        self.conv[3].run(&x2, 1, &mut x3, self.dot);
+        weights.conv[0].run(&spectrum, 4, &mut x0, self.dot);
+        weights.conv[1].run(&x0, 4, &mut x1, self.dot);
+        weights.conv[2].run(&x1, 2, &mut x2, self.dot);
+        weights.conv[3].run(&x2, 1, &mut x3, self.dot);
         let mut gates = [0.; 512];
         for (i, gate) in gates.iter_mut().enumerate() {
             let range = i * HIDDEN..(i + 1) * HIDDEN;
-            *gate = (self.dot.run(&x3, &self.weight_ih[range.clone()]) + self.bias_ih[i])
-                + (self.dot.run(&self.hidden, &self.weight_hh[range]) + self.bias_hh[i]);
+            *gate = (self.dot.run(&x3, &weights.weight_ih[range.clone()]) + weights.bias_ih[i])
+                + (self.dot.run(&self.hidden, &weights.weight_hh[range]) + weights.bias_hh[i]);
         }
         for i in 0..HIDDEN {
             self.cell[i] =
@@ -392,7 +411,7 @@ impl Silero {
             self.hidden[i] = sigmoid(gates[i + 384]) * self.cell[i].tanh();
             x3[i] = self.hidden[i].max(0.);
         }
-        sigmoid(self.dot.run(&x3, &self.final_weight) + self.final_bias)
+        sigmoid(self.dot.run(&x3, &weights.final_weight) + weights.final_bias)
     }
 
     /// Independent complete recording, retaining one probability per 512 samples.
@@ -505,7 +524,15 @@ mod tests {
             padded[..chunk.len()].copy_from_slice(chunk);
             assert_eq!(model.step(&padded)?, first[index]);
         }
+        let mut stream = model.new_stream();
+        assert!(Arc::ptr_eq(&model.weights, &stream.weights));
+        for (index, chunk) in audio.chunks(WINDOW).enumerate() {
+            let mut padded = [0.; WINDOW];
+            padded[..chunk.len()].copy_from_slice(chunk);
+            assert_eq!(stream.step(&padded)?, first[index]);
+        }
         let next = model.step(&[0.; WINDOW])?;
+        assert_eq!(stream.step(&[0.; WINDOW])?, next);
         model.probabilities(&audio)?;
         assert!(model.step(&[f32::NAN; WINDOW]).is_err());
         assert!(model.probabilities(&[2.]).is_err());

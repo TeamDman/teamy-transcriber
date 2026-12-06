@@ -44,15 +44,23 @@ impl Detector {
             tracing::info!("Selected model has no VAD; using fixed maximum windows.");
             return Ok(None);
         }
-        let (model, _) = load_speech_model(&path).wrap_err("loading live microphone VAD")?;
-        Ok(Some(Self {
+        let (model, _) = load_speech_model(&path).wrap_err("loading live audio VAD")?;
+        Ok(Some(Self::new(model)))
+    }
+
+    pub(super) fn new_stream(&self) -> Self {
+        Self::new(self.model.new_stream())
+    }
+
+    fn new(model: Silero) -> Self {
+        Self {
             model,
             window: [0.; WINDOW],
             used: 0,
             phase: 0,
             sum: 0.,
             endpoint: Endpoint::default(),
-        }))
+        }
     }
 
     #[expect(
@@ -118,8 +126,9 @@ mod tests {
     #[ignore = "requires TEST_MODEL with prepared Silero weights"]
     fn detector_resampling_preserves_time_for_microphone_rates() -> Result<()> {
         let model = WhisperModelDir::from(PathBuf::from(std::env::var("TEST_MODEL")?));
+        let detector = Detector::load(&model)?.expect("fixture must include VAD");
         for rate in [8000, 16000, 44100, 48000] {
-            let mut detector = Detector::load(&model)?.expect("fixture must include VAD");
+            let mut detector = detector.new_stream();
             for _ in 0..rate {
                 assert!(!detector.push(0., rate)?);
             }

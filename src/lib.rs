@@ -15,6 +15,7 @@ pub mod paths;
 pub mod presentation;
 mod recording_cleanup;
 pub mod storage;
+pub mod transcript;
 pub mod transcription;
 pub mod verify;
 #[cfg(windows)]
@@ -27,6 +28,8 @@ use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::microphone::MicrophoneCommand;
 use crate::cli::output::OutputFormat;
+use crate::cli::playback::PlaybackCommand;
+use crate::cli::transcript::TranscriptCommand;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use chrono::DateTime;
@@ -119,17 +122,21 @@ pub fn main() -> eyre::Result<()> {
     .run()
     .unwrap();
 
-    // For live microphone transcription cancellation stops the producer; the
+    // For live transcription cancellation stops the producers; the
     // consumer must finish queued audio and return success after draining.
     let drains_capture = matches!(&cli.command, Command::Microphone(args)
-        if matches!(&args.command, MicrophoneCommand::Transcribe(_)));
+        if matches!(&args.command, MicrophoneCommand::Transcribe(_)))
+        || matches!(&cli.command, Command::Playback(args)
+            if matches!(&args.command, PlaybackCommand::Transcribe(_)))
+        || matches!(&cli.command, Command::Transcript(args)
+            if matches!(&args.command, TranscriptCommand::Live(_)));
     if drains_capture
         && cli
             .global_args
             .output_format
             .is_some_and(|format| format != OutputFormat::Text)
     {
-        eyre::bail!("live microphone transcription emits plain text; use --output-format text");
+        eyre::bail!("live transcription emits plain text; use --output-format text");
     }
 
     let _stop_after_duration_thread = cli

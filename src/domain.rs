@@ -107,6 +107,7 @@ pub enum AssetKind {
     AudioFile,
     VideoFile,
     MicrophoneRecording,
+    PlaybackRecording,
 }
 
 #[derive(Clone, Debug, Eq, Facet, PartialEq)]
