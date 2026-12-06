@@ -6,6 +6,7 @@ mod app;
 pub mod audio_player;
 pub mod chrome;
 pub mod control_bar;
+pub mod icons;
 pub mod session;
 pub mod theme;
 pub mod views;

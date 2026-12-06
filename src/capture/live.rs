@@ -218,7 +218,7 @@ impl<'a> CaptureHeartbeat<'a> {
         let device_name = self.device_name.get().map_or("unknown", String::as_str);
         if now >= self.next_heartbeat {
             self.next_heartbeat = now + HEARTBEAT_INTERVAL;
-            tracing::info!(
+            tracing::debug!(
                 source = self.source.name(),
                 device_name,
                 elapsed_secs = %format!("{elapsed_secs:.1}"),

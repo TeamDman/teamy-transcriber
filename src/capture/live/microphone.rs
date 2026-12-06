@@ -2,6 +2,7 @@ use super::CaptureProducer;
 use super::POLL_INTERVAL;
 use super::sample_duration;
 use crate::capture::LiveAudioSource;
+use chrono::DateTime;
 use chrono::TimeDelta;
 use chrono::Utc;
 use cpal::traits::DeviceTrait;
@@ -12,6 +13,110 @@ use eyre::Result;
 use eyre::ensure;
 use std::sync::mpsc;
 use std::time::Duration;
+
+const MAX_QPC_WALL_SKEW: TimeDelta = TimeDelta::seconds(3);
+const FALLBACK_RESYNC_GAP: TimeDelta = TimeDelta::milliseconds(250);
+const BAD_QPC_REANCHOR_THRESHOLD: usize = 5;
+
+trait ClockInstant: Copy + Ord {
+    fn elapsed_since(self, earlier: Self) -> Option<Duration>;
+}
+
+impl ClockInstant for cpal::StreamInstant {
+    fn elapsed_since(self, earlier: Self) -> Option<Duration> {
+        self.duration_since(&earlier)
+    }
+}
+
+/// Correlates CPAL's hardware capture QPC instant with UTC without relying on
+/// `InputStreamTimestamp::callback`, which on WASAPI can start at `0` or lag
+/// behind `capture` by a few microseconds due to coarser `IAudioClock` ticks.
+#[derive(Debug)]
+struct MicrophoneClock<T> {
+    origin: Option<(T, DateTime<Utc>)>,
+    prev_capture: Option<T>,
+    expected_next: Option<DateTime<Utc>>,
+    valid_qpc_packets: usize,
+    consecutive_bad_qpc: usize,
+}
+
+impl<T> Default for MicrophoneClock<T> {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            prev_capture: None,
+            expected_next: None,
+            valid_qpc_packets: 0,
+            consecutive_bad_qpc: 0,
+        }
+    }
+}
+
+impl<T: ClockInstant> MicrophoneClock<T> {
+    fn packet_time(
+        &mut self,
+        capture: T,
+        frames: u32,
+        rate: u32,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        let duration = sample_duration(frames, rate);
+        let wall_captured_at = now - duration;
+        let Some((origin_qpc, origin_utc)) = self.origin else {
+            self.origin = Some((capture, wall_captured_at));
+            self.prev_capture = Some(capture);
+            self.expected_next = Some(wall_captured_at + duration);
+            return wall_captured_at;
+        };
+
+        let advancing = frames == 0 || self.prev_capture.is_none_or(|prev| capture > prev);
+        let qpc_utc = if advancing {
+            signed_delta(capture, origin_qpc)
+                .and_then(|offset| origin_utc.checked_add_signed(offset))
+                .filter(|candidate| (*candidate - wall_captured_at).abs() < MAX_QPC_WALL_SKEW)
+        } else {
+            None
+        };
+
+        if let Some(captured_at) = qpc_utc {
+            self.prev_capture = Some(capture);
+            self.valid_qpc_packets = self.valid_qpc_packets.saturating_add(1);
+            self.consecutive_bad_qpc = 0;
+            self.expected_next = Some(captured_at + duration);
+            return captured_at;
+        }
+
+        self.consecutive_bad_qpc = self.consecutive_bad_qpc.saturating_add(1);
+        let fallback = match self.expected_next {
+            Some(expected) if (wall_captured_at - expected).abs() < FALLBACK_RESYNC_GAP => expected,
+            _ => wall_captured_at,
+        };
+        if advancing
+            && (self.valid_qpc_packets == 0
+                || self.consecutive_bad_qpc >= BAD_QPC_REANCHOR_THRESHOLD)
+        {
+            self.origin = Some((capture, fallback));
+            self.prev_capture = Some(capture);
+            self.consecutive_bad_qpc = 0;
+        } else if self.valid_qpc_packets == 0 {
+            self.prev_capture = Some(capture);
+        }
+        self.expected_next = Some(fallback + duration);
+        fallback
+    }
+}
+
+fn signed_delta<T: ClockInstant>(current: T, origin: T) -> Option<TimeDelta> {
+    current
+        .elapsed_since(origin)
+        .and_then(|elapsed| TimeDelta::from_std(elapsed).ok())
+        .or_else(|| {
+            origin
+                .elapsed_since(current)
+                .and_then(|elapsed| TimeDelta::from_std(elapsed).ok())
+                .map(|elapsed| -elapsed)
+        })
+}
 
 pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>) -> Result<()> {
     let device = select_device(endpoint_id)?;
@@ -28,36 +133,13 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
     macro_rules! stream {
         ($sample:ty) => {{
             let queue = producer.packet_sender.clone();
-            let mut clock_origin = None;
+            let mut clock = MicrophoneClock::default();
             device.build_input_stream(
                 &config,
                 move |data: &[$sample], info| {
-                    let timestamps = info.timestamp();
-                    let (qpc_at_origin, utc_at_origin) =
-                        *clock_origin.get_or_insert_with(|| (timestamps.callback, Utc::now()));
-                    let offset = timestamps
-                        .capture
-                        .duration_since(&qpc_at_origin)
-                        .and_then(|elapsed| TimeDelta::from_std(elapsed).ok())
-                        .or_else(|| {
-                            qpc_at_origin
-                                .duration_since(&timestamps.capture)
-                                .and_then(|elapsed| TimeDelta::from_std(elapsed).ok())
-                                .map(|elapsed| -elapsed)
-                        });
                     let frames = u32::try_from(data.len() / channels).unwrap_or(u32::MAX);
-                    // This backend reports the OS capture clock, but doesn't expose
-                    // WASAPI's timestamp-error flag. Reject clearly invalid latencies.
-                    let captured_at = if timestamps
-                        .callback
-                        .duration_since(&timestamps.capture)
-                        .is_some_and(|age| age < Duration::from_secs(3))
-                    {
-                        offset.and_then(|offset| utc_at_origin.checked_add_signed(offset))
-                    } else {
-                        None
-                    }
-                    .unwrap_or_else(|| Utc::now() - sample_duration(frames, rate));
+                    let captured_at =
+                        clock.packet_time(info.timestamp().capture, frames, rate, Utc::now());
                     let mono = data
                         .chunks_exact(channels)
                         .map(|frame| {
@@ -166,5 +248,103 @@ fn select_device(endpoint_id: Option<&str>) -> Result<cpal::Device> {
     } else {
         host.default_input_device()
             .ok_or_else(|| eyre::eyre!("no default microphone is available"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct TestInstant(u64);
+
+    impl ClockInstant for TestInstant {
+        fn elapsed_since(self, earlier: Self) -> Option<Duration> {
+            self.0.checked_sub(earlier.0).map(Duration::from_nanos)
+        }
+    }
+
+    #[test]
+    fn continuous_wasapi_capture_timestamps_never_trigger_false_gaps() {
+        let mut clock = MicrophoneClock::default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let base_qpc_ns = 14_538_154_182_400_u64;
+        let mut expected_next: Option<DateTime<Utc>> = None;
+
+        for packet in 0..50_u64 {
+            let cap = TestInstant(base_qpc_ns + packet * 10_000_000);
+            let now = start + TimeDelta::milliseconds(i64::try_from((packet + 1) * 10).unwrap());
+            let captured_at = clock.packet_time(cap, 480, 48_000, now);
+            if let Some(expected) = expected_next {
+                assert!(
+                    (captured_at - expected).abs() < TimeDelta::milliseconds(2),
+                    "packet {packet} jumped by {} ms",
+                    (captured_at - expected).num_milliseconds()
+                );
+            }
+            expected_next = Some(captured_at + sample_duration(480, 48_000));
+        }
+    }
+
+    #[test]
+    fn zero_initial_or_stuck_qpc_heals_without_splitting_windows() {
+        let mut clock = MicrophoneClock::default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        // Packet 0 reports 0; packets 1..10 report real uptime QPC.
+        let t0 = clock.packet_time(
+            TestInstant(0),
+            480,
+            48_000,
+            start + TimeDelta::milliseconds(10),
+        );
+        let t1 = clock.packet_time(
+            TestInstant(14_538_010_000_000),
+            480,
+            48_000,
+            start + TimeDelta::milliseconds(20),
+        );
+        let t2 = clock.packet_time(
+            TestInstant(14_538_020_000_000),
+            480,
+            48_000,
+            start + TimeDelta::milliseconds(30),
+        );
+        assert_eq!((t1 - t0).num_milliseconds(), 10);
+        assert_eq!((t2 - t1).num_milliseconds(), 10);
+
+        // Broken driver stuck at 0 on every packet stays monotonic and gap-free.
+        let mut stuck = MicrophoneClock::default();
+        let mut prev = stuck.packet_time(
+            TestInstant(0),
+            480,
+            48_000,
+            start + TimeDelta::milliseconds(10),
+        );
+        for packet in 1..20_u64 {
+            let now = start + TimeDelta::milliseconds(i64::try_from((packet + 1) * 10).unwrap());
+            let next = stuck.packet_time(TestInstant(0), 480, 48_000, now);
+            assert_eq!((next - prev).num_milliseconds(), 10);
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn real_discontinuity_is_preserved() {
+        let mut clock = MicrophoneClock::default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let base_qpc_ns = 14_538_000_000_000_u64;
+        let t0 = clock.packet_time(
+            TestInstant(base_qpc_ns),
+            480,
+            48_000,
+            start + TimeDelta::milliseconds(10),
+        );
+        let t1 = clock.packet_time(
+            TestInstant(base_qpc_ns + 2_000_000_000),
+            480,
+            48_000,
+            start + TimeDelta::milliseconds(2_010),
+        );
+        assert_eq!((t1 - t0).num_milliseconds(), 2_000);
     }
 }

@@ -104,23 +104,47 @@ pub enum ModelStatus {
 }
 
 impl ModelStatus {
-    /// Compact badge text for the control bar.
+    /// Compact badge text for the control bar and diagnostics view.
     #[must_use]
     pub fn badge(&self, name: &str) -> String {
+        let state = self.state_label();
+        if name.is_empty() {
+            state
+        } else {
+            format!("{name} {state}")
+        }
+    }
+
+    /// Short status word without a model prefix.
+    #[must_use]
+    pub fn state_label(&self) -> String {
         match self {
-            Self::Unknown => format!("{name} ?"),
-            Self::Loading => format!("{name} loading..."),
+            Self::Unknown => "standby".to_owned(),
+            Self::Loading => "loading...".to_owned(),
             Self::Ready { elapsed_ms } => {
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "badge shows sub-second load time"
                 )]
                 let secs = *elapsed_ms as f32 / 1000.0;
-                format!("{name} {secs:.1}s")
+                format!("ready ({secs:.1}s)")
             }
-            Self::Transcribing => format!("{name} busy"),
-            Self::Idle => format!("{name} idle"),
-            Self::Failed(error) => format!("{name} failed: {error}"),
+            Self::Transcribing => "busy".to_owned(),
+            Self::Idle => "idle".to_owned(),
+            Self::Failed(error) => format!("failed: {error}"),
+        }
+    }
+
+    /// Compact fixed-length state token suitable for the top meter strip.
+    #[must_use]
+    pub const fn compact_state(&self) -> &'static str {
+        match self {
+            Self::Unknown => "standby",
+            Self::Loading => "loading...",
+            Self::Ready { .. } => "ready",
+            Self::Transcribing => "busy",
+            Self::Idle => "idle",
+            Self::Failed(_) => "failed",
         }
     }
 }
@@ -259,6 +283,15 @@ impl TimelineKind {
     }
 }
 
+/// One transcribed speech utterance retained for the Live transcript area.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TranscriptUtterance {
+    pub at: DateTime<Utc>,
+    pub source: StudioSource,
+    pub words: String,
+    pub phonemes: String,
+}
+
 /// Bounded shared state written by the worker and read by every view.
 #[derive(Debug)]
 pub struct StudioData {
@@ -272,6 +305,7 @@ pub struct StudioData {
     pub silent_secs: f32,
     pub queue: QueueStatus,
     pub timeline: VecDeque<TimelineEntry>,
+    pub utterances: Vec<TranscriptUtterance>,
     pub session: SessionStatus,
     pub last_error: Option<String>,
 }
@@ -289,6 +323,7 @@ impl Default for StudioData {
             silent_secs: 0.0,
             queue: QueueStatus::default(),
             timeline: VecDeque::new(),
+            utterances: Vec::new(),
             session: SessionStatus::Idle,
             last_error: None,
         }
@@ -323,6 +358,27 @@ impl StudioData {
     /// Drop every timeline entry.
     pub fn clear_timeline(&mut self) {
         self.timeline.clear();
+    }
+
+    /// Clear the live transcript utterances shown on the landing view.
+    pub fn clear_transcript(&mut self) {
+        self.utterances.clear();
+    }
+
+    fn mark_starting(&mut self, mode: StudioMode) {
+        self.session = SessionStatus::Starting;
+        self.last_error = None;
+        self.whisper = if mode.includes_words() {
+            ModelStatus::Loading
+        } else {
+            ModelStatus::Unknown
+        };
+        self.phone = if matches!(mode, StudioMode::Phonemes | StudioMode::WordsAndPhonemes) {
+            ModelStatus::Loading
+        } else {
+            ModelStatus::Unknown
+        };
+        self.vad = ModelStatus::Loading;
     }
 
     fn push_timeline(&mut self, entry: TimelineEntry) {
@@ -481,16 +537,40 @@ impl StudioData {
                 }
                 let snippet = words
                     .iter()
-                    .map(|(_, text)| text.as_str())
+                    .map(|(_, text)| text.as_str().trim())
+                    .filter(|text| !text.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
+                let phoneme_snippet = phonemes
+                    .iter()
+                    .map(|(_, text)| text.as_str().trim())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let utterance_at = words
+                    .first()
+                    .or_else(|| phonemes.first())
+                    .and_then(|(elapsed, _)| started_at.checked_add_signed(*elapsed))
+                    .unwrap_or(started_at);
                 self.update_window(recording_id, |window| {
                     window.status = AudioWindowStatus::Done;
                     window.duration_secs = millis_to_secs(duration_ms);
-                    window.snippet.clone_from(&snippet);
+                    window.snippet = if snippet.is_empty() {
+                        phoneme_snippet.clone()
+                    } else {
+                        snippet.clone()
+                    };
                     window.wav_path = retained.then_some(wav_path);
                 });
                 let source = StudioSource::from_live(source);
+                if !snippet.is_empty() || !phoneme_snippet.is_empty() {
+                    self.utterances.push(TranscriptUtterance {
+                        at: utterance_at,
+                        source,
+                        words: snippet,
+                        phonemes: phoneme_snippet,
+                    });
+                }
                 for (elapsed, text) in words {
                     if text.trim().is_empty() {
                         continue;
@@ -855,8 +935,7 @@ impl SessionController {
         let store = RecordingStore::new(self.app_home.as_ref());
         let recognition_name = settings.mode.label();
         let mut data = self.lock();
-        data.session = SessionStatus::Starting;
-        data.last_error = None;
+        data.mark_starting(settings.mode);
         drop(data);
         let thread = std::thread::Builder::new()
             .name("studio-live-session".to_owned())
@@ -1085,6 +1164,9 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry.kind, TimelineKind::MicPhonemes { .. }))
         );
+        assert_eq!(studio.utterances.len(), 1);
+        assert_eq!(studio.utterances[0].words, "hello");
+        assert_eq!(studio.utterances[0].phonemes, "həˈloʊ");
     }
 
     #[test]

@@ -28,9 +28,9 @@ use crate::ui_egui::theme::StudioTheme;
 use crate::ui_egui::views::TabView;
 use crate::ui_egui::views::diagnostics;
 use crate::ui_egui::views::event_log;
+use crate::ui_egui::views::live;
 use crate::ui_egui::views::recordings;
 use crate::ui_egui::views::timeline;
-use crate::ui_egui::views::timeline::TimelinePreset;
 use crate::ui_egui::views::waveforms;
 use eframe::egui::Align2;
 use eframe::egui::CentralPanel;
@@ -233,6 +233,15 @@ impl StudioApp {
                     return;
                 };
                 match view {
+                    TabView::Live(state) => {
+                        live::show(
+                            ui,
+                            state,
+                            self.session.studio(),
+                            &self.diagnostics,
+                            self.settings.mode,
+                        );
+                    }
                     TabView::Timeline(state) => {
                         timeline::show(ui, state, self.session.studio(), &mut self.player);
                     }
@@ -451,42 +460,17 @@ impl eframe::App for StudioApp {
 
 fn build_default_workspace() -> (WorkspaceState, BTreeMap<TabId, TabView>) {
     let mut workspace = WorkspaceState::new();
+    workspace.rail_collapsed = true;
     let mut views = BTreeMap::new();
-    let left = workspace.active_pane;
-    for (title, preset) in [
-        ("Timeline (All)", TimelinePreset::All),
-        ("My Mic", TimelinePreset::MyMic),
-        ("Computer Audio", TimelinePreset::ComputerAudio),
-        ("Joined Speech", TimelinePreset::Speech),
-    ] {
-        if let Some(id) = workspace.open_tab(PageKind::Timeline, title, left) {
-            views.insert(id, TabView::timeline(preset));
-        }
-    }
-    if let Some(first) = workspace
-        .panes
-        .get(&left)
-        .and_then(|pane| pane.tabs.first())
-    {
-        workspace.activate_tab(*first);
-    }
-    let Some(right) = workspace.split_pane(left, SplitSide::Right) else {
-        return (workspace, views);
-    };
-    workspace.set_split_ratio(&[], 0.62);
-    for page in [
-        PageKind::Waveforms,
-        PageKind::EventLog,
-        PageKind::Recordings,
-        PageKind::Diagnostics,
-    ] {
-        if let Some(id) = workspace.open_tab(page, page.label(), right) {
+    let main_pane = workspace.active_pane;
+    for page in PageKind::ALL {
+        if let Some(id) = workspace.open_tab(page, page.label(), main_pane) {
             views.insert(id, TabView::for_page(page));
         }
     }
     if let Some(first) = workspace
         .panes
-        .get(&right)
+        .get(&main_pane)
         .and_then(|pane| pane.tabs.first())
     {
         workspace.activate_tab(*first);
@@ -499,28 +483,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_workspace_has_two_panes_and_eight_tabs() {
+    fn default_workspace_lands_on_clean_live_tab_with_diagnostic_tabs_accessible() {
         let (workspace, views) = build_default_workspace();
-        assert_eq!(workspace.panes.len(), 2);
-        assert_eq!(workspace.tabs.len(), 8);
-        assert_eq!(views.len(), 8);
-        let left = workspace.panes.values().next().unwrap();
-        let right = workspace.panes.values().nth(1).unwrap();
-        assert_eq!(left.tabs.len(), 4);
-        assert_eq!(right.tabs.len(), 4);
+        assert_eq!(workspace.panes.len(), 1);
+        assert!(workspace.rail_collapsed);
+        assert_eq!(workspace.tabs.len(), PageKind::ALL.len());
+        assert_eq!(views.len(), PageKind::ALL.len());
+        let main = workspace.panes.values().next().unwrap();
         assert_eq!(
-            left.active
+            main.active
                 .and_then(|tab| workspace.tabs.get(&tab))
                 .map(|tab| tab.page),
-            Some(PageKind::Timeline)
+            Some(PageKind::Live)
         );
-        assert_eq!(
-            right
-                .active
-                .and_then(|tab| workspace.tabs.get(&tab))
-                .map(|tab| tab.page),
-            Some(PageKind::Waveforms)
-        );
-        assert!((workspace.layout.ratio_at(&[]).unwrap() - 0.62).abs() < f32::EPSILON);
     }
 }

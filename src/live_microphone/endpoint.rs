@@ -19,22 +19,40 @@ pub(super) struct Detector {
 
 #[derive(Default)]
 struct Endpoint {
-    speech_frames: usize,
-    silence_frames: usize,
+    confirmed_speech: usize,
+    soft_speech: usize,
+    silence: usize,
 }
 
 impl Endpoint {
     fn step(&mut self, probability: f32) -> bool {
         if probability >= 0.5 {
-            self.speech_frames += 1;
-            self.silence_frames = 0;
-        } else if probability < 0.35 && self.speech_frames > 0 {
-            self.silence_frames += 1;
+            self.confirmed_speech += 1;
+            self.soft_speech += 1;
+            self.silence = 0;
+        } else if probability >= 0.35 {
+            self.soft_speech += 1;
+            self.silence = 0;
+        } else if self.soft_speech > 0 {
+            self.silence += 1;
         } else {
-            self.silence_frames = 0;
+            self.silence = 0;
         }
         // 96ms of confirmed speech followed by 320ms of quiet.
-        self.speech_frames >= 3 && self.silence_frames >= 10
+        self.confirmed_speech >= 3 && self.silence >= 10
+    }
+
+    const fn should_buffer(&self) -> bool {
+        self.soft_speech > 0
+    }
+
+    const fn has_speech(&self) -> bool {
+        self.confirmed_speech > 0
+    }
+
+    /// Brief sub-96ms acoustic blip followed by 480ms of quiet.
+    const fn is_stale_noise_blip(&self) -> bool {
+        self.soft_speech > 0 && self.confirmed_speech < 3 && self.silence >= 15
     }
 }
 
@@ -67,6 +85,18 @@ impl Detector {
 
     pub(super) const fn last_probability(&self) -> Option<f32> {
         self.last_probability
+    }
+
+    pub(super) const fn should_buffer_speech(&self) -> bool {
+        self.endpoint.should_buffer()
+    }
+
+    pub(super) const fn has_speech(&self) -> bool {
+        self.endpoint.has_speech()
+    }
+
+    pub(super) const fn is_stale_noise_blip(&self) -> bool {
+        self.endpoint.is_stale_noise_blip()
     }
 
     #[expect(
@@ -128,6 +158,21 @@ mod tests {
             assert!(!endpoint.step(0.1));
         }
         assert!(endpoint.step(0.1));
+    }
+
+    #[test]
+    fn brief_noise_blip_is_flagged_as_stale_without_endpointing() {
+        let mut endpoint = Endpoint::default();
+        assert!(!endpoint.should_buffer());
+        assert!(!endpoint.step(0.4));
+        assert!(endpoint.should_buffer());
+        assert!(!endpoint.has_speech());
+        for _ in 0..14 {
+            assert!(!endpoint.step(0.05));
+            assert!(!endpoint.is_stale_noise_blip());
+        }
+        assert!(!endpoint.step(0.05));
+        assert!(endpoint.is_stale_noise_blip());
     }
     #[test]
     #[ignore = "requires TEST_MODEL with prepared Silero weights"]

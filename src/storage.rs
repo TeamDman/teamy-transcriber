@@ -178,6 +178,22 @@ impl RecordingStore {
         Ok(AppState::replay(records)?)
     }
 
+    /// Load a recording's materialized manifest without replaying its event log.
+    ///
+    /// Intended for lightweight directory browsers that only need metadata and
+    /// source paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `manifest.json` is missing, malformed, or uses an
+    /// unsupported schema.
+    pub fn load_manifest_summary(
+        &self,
+        recording_id: RecordingId,
+    ) -> Result<Recording, StorageError> {
+        self.load_manifest(recording_id)
+    }
+
     fn load_manifest(&self, recording_id: RecordingId) -> Result<Recording, StorageError> {
         let path = self.manifest_path(recording_id);
         if !path.is_file() {

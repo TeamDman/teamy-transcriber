@@ -11,13 +11,15 @@ use crate::native_whisper::model::TOKENIZER_FILE_NAME;
 use crate::native_whisper::model::WhisperModelArtifacts;
 use crate::native_whisper::model::inspect_model_dir;
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
-use crate::native_whisper::speech::detect as detect_speech;
+use crate::native_whisper::speech::detect_with_model as detect_speech_with_model;
+use crate::native_whisper::speech::load as load_speech_model;
 use facet::Facet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use teamy_whisper_native::MAX_BATCH_SIZE;
+use teamy_whisper_native::vad::Silero;
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Eq, Facet, PartialEq)]
@@ -191,11 +193,25 @@ pub struct NativeWhisperConfig {
     pub max_decode_tokens: usize,
 }
 
+struct CachedSpeechModel {
+    model: Silero,
+    hash: String,
+}
+
+impl std::fmt::Debug for CachedSpeechModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedSpeechModel")
+            .field("hash", &self.hash)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeWhisperBackend {
     config: NativeWhisperConfig,
     model_artifacts: Arc<OnceLock<Result<WhisperModelArtifacts, String>>>,
     cuda_runtime: Arc<OnceLock<Result<CudaWhisperRuntime, String>>>,
+    speech_model: Arc<OnceLock<Result<CachedSpeechModel, String>>>,
 }
 
 impl NativeWhisperBackend {
@@ -205,6 +221,7 @@ impl NativeWhisperBackend {
             config,
             model_artifacts: Arc::new(OnceLock::new()),
             cuda_runtime: Arc::new(OnceLock::new()),
+            speech_model: Arc::new(OnceLock::new()),
         }
     }
 
@@ -316,11 +333,22 @@ impl TranscriptionBackend for NativeWhisperBackend {
         audio: &Path,
         should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<SpeechPlan, TranscriptionError> {
-        if self.config.model_dir.join(SPEECH_MODEL_DIRECTORY).exists() {
+        let vad_dir = self.config.model_dir.join(SPEECH_MODEL_DIRECTORY);
+        if vad_dir.exists() {
             self.validate_configuration(audio)?;
-            return detect_speech(&self.config.model_dir, audio, should_stop).map_err(|e| {
-                TranscriptionError::Configuration(format!("speech detection: {e:#}"))
-            });
+            let cached = self
+                .speech_model
+                .get_or_init(|| {
+                    load_speech_model(&vad_dir)
+                        .map(|(model, hash)| CachedSpeechModel { model, hash })
+                        .map_err(|error| format!("speech detection: {error:#}"))
+                })
+                .as_ref()
+                .map_err(|error| TranscriptionError::Configuration(error.clone()))?;
+            return detect_speech_with_model(&cached.model, &cached.hash, audio, should_stop)
+                .map_err(|e| {
+                    TranscriptionError::Configuration(format!("speech detection: {e:#}"))
+                });
         }
         Ok(SpeechPlan::Unavailable)
     }

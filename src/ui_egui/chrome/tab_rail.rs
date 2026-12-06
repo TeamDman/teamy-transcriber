@@ -5,8 +5,11 @@ use super::ids::TabId;
 use super::tab::PageKind;
 use super::tab::TabGroup;
 use super::workspace::WorkspaceState;
+use crate::ui_egui::icons::Icon;
+use crate::ui_egui::icons::icon_button;
+use crate::ui_egui::icons::icon_menu_button;
+use crate::ui_egui::icons::inline_icon;
 use crate::ui_egui::theme::StudioTheme;
-use eframe::egui::Button;
 use eframe::egui::RichText;
 use eframe::egui::Sense;
 use eframe::egui::Ui;
@@ -32,11 +35,21 @@ pub fn show_tab_rail(ui: &mut Ui, workspace: &mut WorkspaceState) -> TabRailResp
             );
         }
         let tooltip = "Toggle tab rail (Ctrl+B)";
-        let glyph = if workspace.rail_collapsed { "»" } else { "«" };
-        if ui
-            .add(Button::new(RichText::new(glyph).color(StudioTheme::MUTED)).frame(false))
-            .on_hover_text(tooltip)
-            .clicked()
+        let toggle_icon = if workspace.rail_collapsed {
+            Icon::SidebarExpand
+        } else {
+            Icon::SidebarCollapse
+        };
+        if icon_button(
+            ui,
+            toggle_icon,
+            24.0,
+            15.0,
+            StudioTheme::MUTED,
+            false,
+            tooltip,
+        )
+        .clicked()
         {
             workspace.rail_collapsed = !workspace.rail_collapsed;
         }
@@ -66,23 +79,21 @@ fn show_compact(ui: &mut Ui, workspace: &mut WorkspaceState, response: &mut TabR
                 ui.painter().rect_filled(rect, 1.0, color);
             }
             let active = workspace.active_tab() == Some(tab);
-            let button = Button::new(RichText::new(metadata.page.glyph()).size(16.0).color(
-                if active {
-                    StudioTheme::TEXT
-                } else {
-                    StudioTheme::MUTED
-                },
-            ))
-            .frame(active)
-            .fill(if active {
-                StudioTheme::PANEL_ALT
+            let tooltip = if metadata.title == metadata.page.label() {
+                metadata.title.clone()
             } else {
-                StudioTheme::PANEL
-            });
-            if ui
-                .add(button)
-                .on_hover_text(format!("{} · {}", metadata.title, metadata.page.label()))
-                .clicked()
+                format!("{} - {}", metadata.title, metadata.page.label())
+            };
+            if icon_button(
+                ui,
+                metadata.page.icon(),
+                28.0,
+                16.0,
+                StudioTheme::MUTED,
+                active,
+                &tooltip,
+            )
+            .clicked()
             {
                 response.activate = Some(tab);
             }
@@ -169,10 +180,25 @@ fn show_group(
     let collapsed = group.collapsed;
     let header = ui
         .horizontal(|ui| {
-            let arrow = if collapsed { "▸" } else { "▾" };
-            if ui
-                .add(Button::new(RichText::new(arrow).color(StudioTheme::MUTED)).frame(false))
-                .clicked()
+            let chevron = if collapsed {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            };
+            if icon_button(
+                ui,
+                chevron,
+                18.0,
+                11.0,
+                StudioTheme::MUTED,
+                false,
+                if collapsed {
+                    "Expand group"
+                } else {
+                    "Collapse group"
+                },
+            )
+            .clicked()
             {
                 workspace.toggle_group_collapsed(group_id);
             }
@@ -262,12 +288,21 @@ fn show_tab_row(
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
                 ui.painter().rect_filled(rect, 1.0, color);
             }
-            let label = if metadata.pinned {
-                format!("📌 {}", metadata.title)
+            if metadata.pinned {
+                inline_icon(ui, Icon::Pin, 12.0, StudioTheme::ACCENT);
             } else {
-                metadata.title.clone()
-            };
-            let text = RichText::new(label).color(if active {
+                inline_icon(
+                    ui,
+                    metadata.page.icon(),
+                    13.0,
+                    if active {
+                        StudioTheme::ACCENT
+                    } else {
+                        StudioTheme::MUTED
+                    },
+                );
+            }
+            let text = RichText::new(&metadata.title).color(if active {
                 StudioTheme::TEXT
             } else {
                 StudioTheme::MUTED
@@ -279,12 +314,16 @@ fn show_tab_row(
                 eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
                 |ui| {
                     if metadata.closeable
-                        && ui
-                            .add(
-                                Button::new(RichText::new("×").color(StudioTheme::MUTED))
-                                    .frame(false),
-                            )
-                            .clicked()
+                        && icon_button(
+                            ui,
+                            Icon::Close,
+                            18.0,
+                            10.0,
+                            StudioTheme::MUTED,
+                            false,
+                            "Close tab",
+                        )
+                        .clicked()
                     {
                         workspace.close_tab(tab);
                     }
@@ -334,19 +373,33 @@ fn show_tab_row(
 }
 
 fn new_tab_button(ui: &mut Ui, workspace: &mut WorkspaceState, compact: bool) {
-    let label = if compact {
-        RichText::new("+").size(16.0).color(StudioTheme::MUTED)
+    if compact {
+        icon_menu_button(
+            ui,
+            Icon::Plus,
+            28.0,
+            14.0,
+            StudioTheme::MUTED,
+            "Open a new tab",
+            |ui| {
+                for page in PageKind::ALL {
+                    if ui.button(page.label()).clicked() {
+                        workspace.open_tab_in_active(page, page.label());
+                        ui.close();
+                    }
+                }
+            },
+        );
     } else {
-        RichText::new("+ New Tab").color(StudioTheme::MUTED)
-    };
-    ui.menu_button(label, |ui| {
-        for page in PageKind::ALL {
-            if ui.button(page.label()).clicked() {
-                workspace.open_tab_in_active(page, page.label());
-                ui.close();
+        ui.menu_button(RichText::new("+ New Tab").color(StudioTheme::MUTED), |ui| {
+            for page in PageKind::ALL {
+                if ui.button(page.label()).clicked() {
+                    workspace.open_tab_in_active(page, page.label());
+                    ui.close();
+                }
             }
-        }
-    });
+        });
+    }
     if !compact
         && ui
             .button(RichText::new("+ Group").small().color(StudioTheme::MUTED))

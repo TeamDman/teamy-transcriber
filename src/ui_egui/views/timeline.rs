@@ -93,14 +93,20 @@ pub struct TimelineFilter {
 }
 
 impl TimelineFilter {
-    /// Every category enabled.
+    /// All non-debug categories enabled (speech, audio windows, Info, Warn/Error).
     #[must_use]
     pub fn all() -> Self {
         Self {
-            enabled: TimelineCategory::ALL
-                .iter()
-                .map(|(category, _)| *category)
-                .collect(),
+            enabled: [
+                TimelineCategory::MicWords,
+                TimelineCategory::MicPhonemes,
+                TimelineCategory::SystemAudio,
+                TimelineCategory::AudioWindows,
+                TimelineCategory::Info,
+                TimelineCategory::WarnError,
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 
@@ -315,11 +321,11 @@ fn show_entries_table(
         .striped(true)
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(84.0))
-        .column(Column::exact(54.0))
-        .column(Column::exact(64.0))
-        .column(Column::remainder().at_least(120.0))
-        .column(Column::exact(150.0));
+        .column(Column::initial(108.0).at_least(76.0).clip(true))
+        .column(Column::initial(64.0).at_least(48.0).clip(true))
+        .column(Column::initial(72.0).at_least(52.0).clip(true))
+        .column(Column::remainder().at_least(160.0).clip(true))
+        .column(Column::initial(160.0).at_least(96.0).clip(true));
     if state.follow_tail {
         table = table.scroll_to_row(visible.len().saturating_sub(1), Some(Align::BOTTOM));
     }
@@ -496,6 +502,17 @@ mod tests {
         state.search = "HELLO".to_owned();
         assert!(state.accepts(&words()));
         assert!(!state.accepts(&log(LogLevel::Info)));
+    }
+
+    #[test]
+    fn all_preset_hides_noisy_debug_logs_until_explicitly_enabled() {
+        let mut all = TimelineTabState::new(TimelinePreset::All);
+        let debug = log(LogLevel::Debug);
+        assert!(!all.accepts(&debug));
+        assert!(all.accepts(&words()));
+        assert!(all.accepts(&log(LogLevel::Info)));
+        all.filter.toggle(TimelineCategory::Debug);
+        assert!(all.accepts(&debug));
     }
 
     #[test]

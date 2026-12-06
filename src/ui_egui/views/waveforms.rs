@@ -119,10 +119,21 @@ fn show_device_line(ui: &mut Ui, snapshot: &WaveformSnapshot, state: &mut Wavefo
 }
 
 fn show_waveform(ui: &mut Ui, snapshot: &WaveformSnapshot, show_vad: bool) {
+    paint_waveform_canvas(ui, &snapshot.levels, show_vad, 170.0);
+}
+
+/// Shared peak-waveform and Silero VAD canvas used by both `Live` and `Waveforms`.
+pub(crate) fn paint_waveform_canvas(
+    ui: &mut Ui,
+    levels: &[LevelSample],
+    show_vad: bool,
+    height: f32,
+) {
     let width = ui.available_width().max(120.0);
-    let (response, painter) = ui.allocate_painter(eframe::egui::vec2(width, 170.0), Sense::hover());
+    let (response, painter) =
+        ui.allocate_painter(eframe::egui::vec2(width, height), Sense::hover());
     painter.rect_filled(response.rect, 4.0, StudioTheme::BG);
-    paint_waveform(&painter, response.rect, &snapshot.levels, show_vad);
+    paint_waveform(&painter, response.rect, levels, show_vad);
 }
 
 fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
@@ -174,13 +185,13 @@ fn show_window_table(
         .striped(true)
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(80.0))
-        .column(Column::exact(58.0))
-        .column(Column::exact(70.0))
-        .column(Column::exact(60.0))
-        .column(Column::exact(90.0))
-        .column(Column::remainder().at_least(100.0))
-        .column(Column::exact(150.0))
+        .column(Column::initial(92.0).at_least(68.0).clip(true))
+        .column(Column::initial(64.0).at_least(48.0).clip(true))
+        .column(Column::initial(74.0).at_least(54.0).clip(true))
+        .column(Column::initial(64.0).at_least(48.0).clip(true))
+        .column(Column::initial(98.0).at_least(68.0).clip(true))
+        .column(Column::remainder().at_least(120.0).clip(true))
+        .column(Column::initial(156.0).at_least(96.0).clip(true))
         .header(20.0, |mut header| {
             for label in [
                 "Time", "Source", "Duration", "Peak", "Status", "Snippet", "Audio",

@@ -2,22 +2,26 @@
 
 pub mod diagnostics;
 pub mod event_log;
+pub mod live;
 pub mod recordings;
 pub mod timeline;
 pub mod waveforms;
 
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::chrome::tab::PageKind;
+use crate::ui_egui::icons::Icon;
+use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::theme::StudioTheme;
-use eframe::egui::Button;
 use eframe::egui::ProgressBar;
 use eframe::egui::RichText;
 use eframe::egui::Ui;
+use eframe::egui::vec2;
 use std::path::Path;
 
 /// Independent state owned by one tab.
 #[derive(Debug)]
 pub enum TabView {
+    Live(live::LiveTabState),
     Timeline(timeline::TimelineTabState),
     Waveforms(waveforms::WaveformsTabState),
     EventLog(event_log::EventLogTabState),
@@ -30,6 +34,7 @@ impl TabView {
     #[must_use]
     pub fn for_page(page: PageKind) -> Self {
         match page {
+            PageKind::Live => Self::Live(live::LiveTabState::default()),
             PageKind::Timeline => Self::Timeline(timeline::TimelineTabState::default()),
             PageKind::Waveforms => Self::Waveforms(waveforms::WaveformsTabState::default()),
             PageKind::EventLog => Self::EventLog(event_log::EventLogTabState::default()),
@@ -52,18 +57,15 @@ pub fn playback_controls(ui: &mut Ui, player: &mut AudioPlayer, path: Option<&Pa
     let snapshot = player.state();
     let playing = path
         .is_some_and(|path| snapshot.playing_path.as_deref() == Some(path) && player.is_playing());
-    let label = if playing {
-        RichText::new("■ Stop").color(StudioTheme::DANGER)
+    let (icon, label, color) = if playing {
+        (Icon::Stop, "Stop", StudioTheme::DANGER)
     } else {
-        RichText::new("▶ Play").color(StudioTheme::ACCENT)
+        (Icon::Play, "Play", StudioTheme::ACCENT)
     };
     let mut changed = false;
     ui.horizontal(|ui| {
         let enabled = path.is_some();
-        if ui
-            .add_enabled(enabled, Button::new(label).frame(false))
-            .clicked()
-        {
+        if icon_label_button(ui, icon, label, color, None, vec2(58.0, 20.0), enabled).clicked() {
             if playing {
                 player.stop();
             } else if let Some(path) = path {
@@ -108,7 +110,8 @@ mod tests {
             let view = TabView::for_page(page);
             let matches = matches!(
                 (page, &view),
-                (PageKind::Timeline, TabView::Timeline(_))
+                (PageKind::Live, TabView::Live(_))
+                    | (PageKind::Timeline, TabView::Timeline(_))
                     | (PageKind::Waveforms, TabView::Waveforms(_))
                     | (PageKind::EventLog, TabView::EventLog(_))
                     | (PageKind::Recordings, TabView::Recordings(_))

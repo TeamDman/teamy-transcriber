@@ -21,10 +21,10 @@ use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use eyre::ensure;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
-#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -60,6 +60,12 @@ use transcript_output::TranscriptOutput;
 use transcript_stream::TranscriptStream;
 use transcript_text::TranscriptText;
 pub(crate) use transcription_options::LiveTranscriptionOptions;
+
+#[derive(Clone, Copy)]
+enum EmitKind {
+    Words,
+    Phonemes,
+}
 
 #[derive(Debug)]
 pub enum Recognition {
@@ -154,6 +160,13 @@ pub fn run_live_session(
     let phone_model = load_phone_model(recognition.phone_model_dir(), telemetry)?;
     let detector = load_detector(model_dir, telemetry)?;
     if recognition.includes_words() {
+        telemetry::emit(
+            telemetry,
+            LiveTelemetryEvent::ModelStage {
+                component: ModelComponent::Whisper,
+                stage: ModelLoadStage::Loading,
+            },
+        );
         let options = TranscriptionOptions {
             cuda: options.cuda,
             model_dir: model_dir.to_path_buf(),
@@ -183,6 +196,7 @@ pub fn run_live_session(
             }
         }
     }
+    let persist_windows = !recognition.is_monitor_only() || options.keep_recording;
     let mut transcript_file = options
         .transcript_file
         .as_deref()
@@ -196,7 +210,7 @@ pub fn run_live_session(
         };
     // Capture stops on cancellation while recognition drains saved windows.
     let result = TranscriptOutput::run(output, options.inactivity, cancellation, |output| {
-        pipeline(store, options, detector.as_ref(), cancellation, captures, |window, queue| {
+        pipeline(store, options, detector.as_ref(), persist_windows, cancellation, captures, |window, queue| {
             let id = window.id;
             let source = window.source;
             let started_at = window.started_at;
@@ -206,14 +220,15 @@ pub fn run_live_session(
             let speaker = show_source.then(|| TranscriptSpeaker::from(source));
             let mut words = Vec::new();
             let mut phonemes = Vec::new();
-            let mut emit = |stream, text: &str, elapsed: TimeDelta| -> Result<()> {
+            let mut emit = |kind: EmitKind, stream: TranscriptStream, text: &str, elapsed: TimeDelta| -> Result<()> {
                 if show_source && text.trim().is_empty() {
                     return Ok(());
                 }
-                match stream {
-                    TranscriptStream::Words => words.push((elapsed, text.to_owned())),
-                    TranscriptStream::Phonemes => phonemes.push((elapsed, text.to_owned())),
-                    TranscriptStream::Unnumbered => {}
+                if !text.trim().is_empty() {
+                    match kind {
+                        EmitKind::Words => words.push((elapsed, text.to_owned())),
+                        EmitKind::Phonemes => phonemes.push((elapsed, text.to_owned())),
+                    }
                 }
                 if speaker.is_some() || transcript_file.is_some() {
                     let started_at = started_at
@@ -245,16 +260,30 @@ pub fn run_live_session(
                 if !recognition.is_monitor_only() {
                     let audio = prepare_recording(store, id)?;
                     if let Some(model) = &phone_model {
+                        telemetry::emit(
+                            telemetry,
+                            LiveTelemetryEvent::ModelStage {
+                                component: ModelComponent::Phone,
+                                stage: ModelLoadStage::Transcribing { recording_id: id },
+                            },
+                        );
                         let started = Instant::now();
                         let chunks = crate::phone_runtime::recognize_wav(model, &audio.normalized_path, None)?;
                         phones_ms = Some(elapsed_millis(started.elapsed()));
+                        telemetry::emit(
+                            telemetry,
+                            LiveTelemetryEvent::ModelStage {
+                                component: ModelComponent::Phone,
+                                stage: ModelLoadStage::Idle,
+                            },
+                        );
                         std::fs::write(
                             store.recording_dir(id).join("phones.json"),
                             facet_json::to_string_pretty(&chunks)?,
                         )?;
                         for chunk in chunks {
                             if !chunk.ipa.is_empty() {
-                                emit(phoneme_stream, &chunk.ipa, TimeDelta::milliseconds(i64::try_from(chunk.start_ms)?))?;
+                                emit(EmitKind::Phonemes, phoneme_stream, &chunk.ipa, TimeDelta::milliseconds(i64::try_from(chunk.start_ms)?))?;
                             }
                         }
                     }
@@ -291,7 +320,7 @@ pub fn run_live_session(
                         for chunk in report.chunks {
                             let text = chunk.text.trim();
                             if options.inactivity.is_none() || !text.is_empty() {
-                                emit(word_stream, text, TimeDelta::microseconds(i64::try_from(chunk.source_range.start_us)?))?;
+                                emit(EmitKind::Words, word_stream, text, TimeDelta::microseconds(i64::try_from(chunk.source_range.start_us)?))?;
                             }
                         }
                     }
@@ -320,7 +349,7 @@ pub fn run_live_session(
                             unprocessed_secs: queue.unprocessed_secs,
                         },
                     );
-                    tracing::info!(
+                    tracing::debug!(
                         source = source.name(),
                         recording_id = %id,
                         duration_ms,
@@ -333,7 +362,7 @@ pub fn run_live_session(
                         "Transcribed live audio window"
                     );
                     if let Some(drain) = queue.draining {
-                        tracing::info!(
+                        tracing::debug!(
                             window_index = drain.index,
                             window_count = drain.total,
                             window_duration_ms = duration_ms,
@@ -465,6 +494,7 @@ fn pipeline(
     store: &RecordingStore,
     options: &LiveTranscriptionOptions,
     detector: Option<&endpoint::Detector>,
+    persist_windows: bool,
     cancellation: &CancellationScope,
     captures: Vec<CaptureInput<'_>>,
     mut consume: impl FnMut(SavedWindow, QueueSnapshot) -> Result<()>,
@@ -480,6 +510,7 @@ fn pipeline(
         let producers: Vec<_> = captures
             .into_iter()
             .map(|input| {
+                let vad_gating = detector.is_some() && !options.keep_recording;
                 let mut recorder = WindowRecorder {
                     source: input.source,
                     store,
@@ -488,6 +519,10 @@ fn pipeline(
                     detector: detector.map(endpoint::Detector::new_stream),
                     rate: None,
                     samples: Vec::new(),
+                    pre_roll: VecDeque::new(),
+                    capturing_speech: false,
+                    vad_gating,
+                    persist_windows,
                     started_at: None,
                     next_packet_at: None,
                     queued_windows: Arc::clone(&queued_windows),
@@ -620,6 +655,8 @@ fn millis_to_secs(millis: u64) -> f32 {
     secs
 }
 
+const PRE_ROLL_MILLISECONDS: u64 = 320;
+
 struct WindowRecorder<'a> {
     source: LiveAudioSource,
     store: &'a RecordingStore,
@@ -627,6 +664,10 @@ struct WindowRecorder<'a> {
     sender: Sender<SavedWindow>,
     rate: Option<u32>,
     samples: Vec<f32>,
+    pre_roll: VecDeque<f32>,
+    capturing_speech: bool,
+    vad_gating: bool,
+    persist_windows: bool,
     detector: Option<endpoint::Detector>,
     started_at: Option<DateTime<Utc>>,
     next_packet_at: Option<DateTime<Utc>>,
@@ -656,14 +697,17 @@ impl WindowRecorder<'_> {
             .next_packet_at
             .is_some_and(|expected| (packet_at - expected).abs() >= TimeDelta::milliseconds(50))
         {
-            self.finish()?;
+            if !self.vad_gating || self.capturing_speech {
+                self.finish()?;
+            } else {
+                self.pre_roll.clear();
+            }
         }
         self.next_packet_at = Some(packet_sample_time(packet_at, samples.len(), rate)?);
+        let pre_roll_cap = usize::try_from(u64::from(rate) * PRE_ROLL_MILLISECONDS / 1000)
+            .unwrap_or(0)
+            .min(size);
         for (index, &sample) in samples.iter().enumerate() {
-            if self.samples.is_empty() {
-                self.started_at = Some(packet_sample_time(packet_at, index, rate)?);
-            }
-            self.samples.push(sample);
             let endpoint = match self.detector.as_mut() {
                 Some(detector) => {
                     let endpoint = detector.push(sample, rate)?;
@@ -676,17 +720,97 @@ impl WindowRecorder<'_> {
                 }
                 None => false,
             };
-            if endpoint || self.samples.len() == size {
-                self.finish()?;
+            if !self.persist_windows {
+                continue;
+            }
+            if !self.vad_gating {
+                if self.samples.is_empty() {
+                    self.started_at = Some(packet_sample_time(packet_at, index, rate)?);
+                }
+                self.samples.push(sample);
+                if endpoint || self.samples.len() == size {
+                    self.finish()?;
+                }
+                continue;
+            }
+            if self.capturing_speech {
+                self.samples.push(sample);
+                if endpoint || self.samples.len() == size {
+                    self.finish()?;
+                } else if self
+                    .detector
+                    .as_ref()
+                    .is_some_and(endpoint::Detector::is_stale_noise_blip)
+                {
+                    self.samples.clear();
+                    self.started_at = None;
+                    self.capturing_speech = false;
+                    if let Some(detector) = &mut self.detector {
+                        detector.boundary();
+                    }
+                }
+            } else {
+                if pre_roll_cap > 0 {
+                    if self.pre_roll.len() >= pre_roll_cap {
+                        self.pre_roll.pop_front();
+                    }
+                    self.pre_roll.push_back(sample);
+                }
+                if self
+                    .detector
+                    .as_ref()
+                    .is_some_and(endpoint::Detector::should_buffer_speech)
+                {
+                    self.capturing_speech = true;
+                    self.samples.extend(self.pre_roll.drain(..));
+                    if self.samples.is_empty() {
+                        self.samples.push(sample);
+                    }
+                    let end_at = packet_sample_time(packet_at, index + 1, rate)?;
+                    let span = sample_span_delta(self.samples.len(), rate)?;
+                    self.started_at = Some(
+                        end_at
+                            .checked_sub_signed(span)
+                            .ok_or_else(|| eyre::eyre!("window start time underflow"))?,
+                    );
+                    if endpoint || self.samples.len() >= size {
+                        self.finish()?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
+    fn clear_buffers(&mut self, reset_detector: bool) {
+        self.samples.clear();
+        self.pre_roll.clear();
+        self.capturing_speech = false;
+        self.started_at = None;
+        if reset_detector && let Some(detector) = &mut self.detector {
+            detector.boundary();
+        }
+    }
+
     fn finish(&mut self) -> Result<()> {
-        if self.samples.is_empty() {
+        if !self.persist_windows {
+            self.clear_buffers(false);
             return Ok(());
         }
+        if self.vad_gating
+            && !self
+                .detector
+                .as_ref()
+                .is_some_and(endpoint::Detector::has_speech)
+        {
+            self.clear_buffers(true);
+            return Ok(());
+        }
+        if self.samples.is_empty() {
+            self.capturing_speech = false;
+            return Ok(());
+        }
+        self.capturing_speech = false;
         if let Some(detector) = &mut self.detector {
             detector.boundary();
         }
@@ -702,6 +826,11 @@ impl WindowRecorder<'_> {
         let (peak, _) = telemetry::level_stats(&samples);
         let peak_dbfs = telemetry::amplitude_to_dbfs(peak);
         let duration_ms = u64::try_from(sample_count)? * 1000 / u64::from(rate);
+        let (id, path) = self.persist_window_wav(samples, rate)?;
+        self.enqueue_saved_window(id, started_at, duration_ms, peak_dbfs, path)
+    }
+
+    fn persist_window_wav(&self, samples: Vec<f32>, rate: u32) -> Result<(RecordingId, PathBuf)> {
         let id = RecordingId::new();
         let source = self.source;
         let path = self
@@ -745,13 +874,24 @@ impl WindowRecorder<'_> {
             Ok(())
         })();
         saved.wrap_err_with(|| recovery(id))?;
+        Ok((id, path))
+    }
+
+    fn enqueue_saved_window(
+        &self,
+        id: RecordingId,
+        started_at: DateTime<Utc>,
+        duration_ms: u64,
+        peak_dbfs: f32,
+        path: PathBuf,
+    ) -> Result<()> {
         self.queued_windows.fetch_add(1, Ordering::AcqRel);
         self.queued_audio_ms
             .fetch_add(duration_ms, Ordering::AcqRel);
         let sent = self.sender.send(SavedWindow {
             id,
             started_at,
-            source,
+            source: self.source,
             duration_ms,
             peak_dbfs,
             wav_path: path.clone(),
@@ -771,7 +911,7 @@ impl WindowRecorder<'_> {
             self.options.telemetry.as_ref(),
             LiveTelemetryEvent::WindowQueued {
                 recording_id: id,
-                source,
+                source: self.source,
                 started_at,
                 duration_ms,
                 peak_dbfs,
@@ -784,14 +924,18 @@ impl WindowRecorder<'_> {
     }
 }
 
+fn sample_span_delta(sample_count: usize, rate: u32) -> Result<TimeDelta> {
+    let nanos = (sample_count as u128) * 1_000_000_000 / u128::from(rate);
+    Ok(TimeDelta::nanoseconds(i64::try_from(nanos)?))
+}
+
 fn packet_sample_time(
     packet_at: DateTime<Utc>,
     sample_index: usize,
     rate: u32,
 ) -> Result<DateTime<Utc>> {
-    let nanos = (sample_index as u128) * 1_000_000_000 / u128::from(rate);
     packet_at
-        .checked_add_signed(TimeDelta::nanoseconds(i64::try_from(nanos)?))
+        .checked_add_signed(sample_span_delta(sample_index, rate)?)
         .ok_or_else(|| eyre::eyre!("packet time exceeds the supported range"))
 }
 
@@ -837,6 +981,32 @@ mod tests {
     }
 
     #[test]
+    fn monitor_mode_without_keep_recording_persists_no_windows() -> Result<()> {
+        let fixture = Fixture::new();
+        let store = RecordingStore::new(&fixture.0);
+        let mut consumed = 0usize;
+        CancellationToken::new().with_scope(|cancellation| {
+            pipeline(
+                &store,
+                &pipeline_options(false),
+                None,
+                false,
+                &cancellation,
+                vec![CaptureInput::new(LiveAudioSource::Microphone, |_, sink| {
+                    sink(&vec![0.1; 1_200], 1_000, Utc::now())
+                })],
+                |_, _| {
+                    consumed += 1;
+                    Ok(())
+                },
+            )
+        })?;
+        assert_eq!(consumed, 0);
+        assert_eq!(store.list_recordings()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn consumes_before_stop_and_drains_final_partial_window_in_order() -> Result<()> {
         let fixture = Fixture::new();
         let store = RecordingStore::new(&fixture.0);
@@ -850,6 +1020,7 @@ mod tests {
                 &store,
                 &pipeline_options(true),
                 None,
+                true,
                 &cancellation,
                 vec![CaptureInput::new(
                     LiveAudioSource::Microphone,
@@ -894,6 +1065,7 @@ mod tests {
                     &store,
                     &pipeline_options(false),
                     None,
+                    true,
                     &cancellation,
                     vec![CaptureInput::new(
                         LiveAudioSource::Microphone,
@@ -929,6 +1101,7 @@ mod tests {
                 &store,
                 &pipeline_options(true),
                 None,
+                true,
                 &cancellation,
                 vec![CaptureInput::new(LiveAudioSource::Playback, |_, sink| {
                     sink(&[0.; 100], 1000, first)?;
@@ -973,6 +1146,7 @@ mod tests {
                 &store,
                 &pipeline_options(true),
                 None,
+                true,
                 &cancellation,
                 captures,
                 |window, _queue| {
@@ -1028,6 +1202,7 @@ mod tests {
                     &store,
                     &pipeline_options(true),
                     None,
+                    true,
                     &cancellation,
                     vec![
                         CaptureInput::new(
@@ -1075,6 +1250,7 @@ mod tests {
                 &store,
                 &pipeline_options(false),
                 None,
+                true,
                 &cancellation,
                 vec![CaptureInput::new(LiveAudioSource::Microphone, |_, sink| {
                     sink(&vec![0.; 700], 1000, Utc::now())
@@ -1106,6 +1282,7 @@ mod tests {
                 &store,
                 &pipeline_options(true),
                 None,
+                true,
                 &cancellation,
                 vec![CaptureInput::new(LiveAudioSource::Microphone, |_, sink| {
                     sink(&vec![0.; 10000], 1000, Utc::now())?;

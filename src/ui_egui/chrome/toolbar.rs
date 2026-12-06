@@ -6,8 +6,11 @@ use super::ids::TabId;
 use super::split::split_label;
 use super::tab::PageKind;
 use super::workspace::WorkspaceState;
+use crate::ui_egui::icons::Icon;
+use crate::ui_egui::icons::icon_button;
+use crate::ui_egui::icons::icon_menu_button;
+use crate::ui_egui::icons::inline_icon;
 use crate::ui_egui::theme::StudioTheme;
-use eframe::egui::Button;
 use eframe::egui::CornerRadius;
 use eframe::egui::Frame;
 use eframe::egui::Margin;
@@ -70,23 +73,29 @@ pub fn show_pane_header(
                         eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
                         |ui| {
                             pane_menu_button(ui, workspace, pane);
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("⬓").color(StudioTheme::MUTED))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Split down (Ctrl+Shift+\\)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                Icon::SplitDown,
+                                22.0,
+                                14.0,
+                                StudioTheme::MUTED,
+                                false,
+                                "Split down (Ctrl+Shift+\\)",
+                            )
+                            .clicked()
                             {
                                 split_with_timeline(workspace, pane, SplitSide::Bottom);
                             }
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("◫").color(StudioTheme::MUTED))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Split right (Ctrl+\\)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                Icon::SplitRight,
+                                22.0,
+                                14.0,
+                                StudioTheme::MUTED,
+                                false,
+                                "Split right (Ctrl+\\)",
+                            )
+                            .clicked()
                             {
                                 split_with_timeline(workspace, pane, SplitSide::Right);
                             }
@@ -117,21 +126,20 @@ fn show_tab_chip(
         .group_id
         .and_then(|group| workspace.groups.get(&group))
         .map(|group| group.color);
+    let tint = if active {
+        StudioTheme::TEXT
+    } else {
+        StudioTheme::MUTED
+    };
     ui.horizontal(|ui| {
         if let Some(color) = color {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 14.0), Sense::hover());
             ui.painter().rect_filled(rect, 1.0, color);
         }
-        let title = if metadata.pinned {
-            format!("📌 {}", metadata.title)
-        } else {
-            metadata.title.clone()
-        };
-        let text = RichText::new(title).color(if active {
-            StudioTheme::TEXT
-        } else {
-            StudioTheme::MUTED
-        });
+        if metadata.pinned {
+            inline_icon(ui, Icon::Pin, 12.0, StudioTheme::ACCENT);
+        }
+        let text = RichText::new(&metadata.title).color(tint);
         let chip = ui.selectable_label(active, text);
         if chip.clicked() {
             workspace.activate_tab(tab);
@@ -164,9 +172,16 @@ fn show_tab_chip(
             }
         });
         if metadata.closeable
-            && ui
-                .add(Button::new(RichText::new("×").color(StudioTheme::MUTED)).frame(false))
-                .clicked()
+            && icon_button(
+                ui,
+                Icon::Close,
+                16.0,
+                10.0,
+                StudioTheme::MUTED,
+                false,
+                "Close tab",
+            )
+            .clicked()
         {
             workspace.close_tab(tab);
         }
@@ -176,20 +191,36 @@ fn show_tab_chip(
 }
 
 fn new_tab_menu(ui: &mut Ui, workspace: &mut WorkspaceState, pane: PaneId) {
-    ui.menu_button(RichText::new("+").color(StudioTheme::MUTED), |ui| {
-        for page in PageKind::ALL {
-            if ui.button(page.label()).clicked() {
-                workspace.open_tab(page, page.label(), pane);
-                ui.close();
+    icon_menu_button(
+        ui,
+        Icon::Plus,
+        20.0,
+        12.0,
+        StudioTheme::MUTED,
+        "Open a new tab",
+        |ui| {
+            for page in PageKind::ALL {
+                if ui.button(page.label()).clicked() {
+                    workspace.open_tab(page, page.label(), pane);
+                    ui.close();
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 fn pane_menu_button(ui: &mut Ui, workspace: &mut WorkspaceState, pane: PaneId) {
-    ui.menu_button(RichText::new("⋯").color(StudioTheme::MUTED), |ui| {
-        pane_menu(ui, workspace, pane);
-    });
+    icon_menu_button(
+        ui,
+        Icon::MoreHorizontal,
+        22.0,
+        14.0,
+        StudioTheme::MUTED,
+        "Pane layout options",
+        |ui| {
+            pane_menu(ui, workspace, pane);
+        },
+    );
 }
 
 fn pane_menu(ui: &mut Ui, workspace: &mut WorkspaceState, pane: PaneId) {

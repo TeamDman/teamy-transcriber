@@ -4,12 +4,23 @@ use crate::ui_egui::theme::StudioTheme;
 use eframe::egui::RichText;
 use eframe::egui::Ui;
 use teamy_tracing::capture::LogBuffer;
+use teamy_tracing::capture::LogLevel;
 use teamy_tracing::gui::LogView;
 
 /// State owned by one event-log tab.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EventLogTabState {
     pub view: LogView,
+}
+
+impl Default for EventLogTabState {
+    fn default() -> Self {
+        let view = LogView {
+            minimum_level: LogLevel::Info,
+            ..LogView::default()
+        };
+        Self { view }
+    }
 }
 
 /// Render one event-log tab.
@@ -47,5 +58,11 @@ mod tests {
     #[test]
     fn empty_buffer_formats_as_empty_text() {
         assert_eq!(diagnostic_text(&LogBuffer::new()), "");
+    }
+
+    #[test]
+    fn event_log_defaults_to_info_level() {
+        let state = EventLogTabState::default();
+        assert_eq!(state.view.minimum_level, LogLevel::Info);
     }
 }

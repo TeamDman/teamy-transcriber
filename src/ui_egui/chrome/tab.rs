@@ -2,11 +2,13 @@
 
 use super::ids::TabGroupId;
 use super::ids::TabId;
+use crate::ui_egui::icons::Icon;
 use eframe::egui::Color32;
 
 /// The kind of studio view a tab displays.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PageKind {
+    Live,
     Timeline,
     Waveforms,
     EventLog,
@@ -16,7 +18,8 @@ pub enum PageKind {
 
 impl PageKind {
     /// Every page kind in menu order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Live,
         Self::Timeline,
         Self::Waveforms,
         Self::EventLog,
@@ -28,6 +31,7 @@ impl PageKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Live => "Live",
             Self::Timeline => "Timeline",
             Self::Waveforms => "Audio & Waveforms",
             Self::EventLog => "Event Log",
@@ -36,15 +40,16 @@ impl PageKind {
         }
     }
 
-    /// Compact glyph shown in the vertical tab rail.
+    /// Vector icon shown in the vertical tab rail and tab strip.
     #[must_use]
-    pub const fn glyph(self) -> &'static str {
+    pub const fn icon(self) -> Icon {
         match self {
-            Self::Timeline => "≡",
-            Self::Waveforms => "∿",
-            Self::EventLog => "▤",
-            Self::Recordings => "◉",
-            Self::Diagnostics => "⚙",
+            Self::Live => Icon::Live,
+            Self::Timeline => Icon::Timeline,
+            Self::Waveforms => Icon::Waveforms,
+            Self::EventLog => Icon::EventLog,
+            Self::Recordings => Icon::Recordings,
+            Self::Diagnostics => Icon::Diagnostics,
         }
     }
 }

@@ -112,7 +112,22 @@ pub fn detect(
     if should_stop() {
         return Ok(SpeechPlan::Cancelled);
     }
-    let (mut model, hash) = load(&model_dir.join(DIRECTORY))?;
+    let (model, hash) = load(&model_dir.join(DIRECTORY))?;
+    detect_with_model(&model, &hash, audio, should_stop)
+}
+
+/// Scan normalized audio reusing an already-loaded Silero model's shared
+/// weights with a fresh stream state.
+pub(crate) fn detect_with_model(
+    model: &Silero,
+    hash: &str,
+    audio: &Path,
+    should_stop: &mut dyn FnMut() -> bool,
+) -> Result<SpeechPlan> {
+    if should_stop() {
+        return Ok(SpeechPlan::Cancelled);
+    }
+    let mut stream = model.new_stream();
     let mut wav = hound::WavReader::open(audio)?;
     let spec = wav.spec();
     ensure!(
@@ -120,7 +135,7 @@ pub fn detect(
         "speech detection expects normalized 16 kHz mono audio"
     );
     let samples = match spec.sample_format {
-        hound::SampleFormat::Float => analyze(&mut model, wav.samples::<f32>(), should_stop)?,
+        hound::SampleFormat::Float => analyze(&mut stream, wav.samples::<f32>(), should_stop)?,
         hound::SampleFormat::Int => {
             ensure!(
                 (1..=16).contains(&spec.bits_per_sample),
@@ -128,7 +143,7 @@ pub fn detect(
             );
             let divisor = f32::from(1u16 << (spec.bits_per_sample - 1));
             analyze(
-                &mut model,
+                &mut stream,
                 wav.samples::<i16>()
                     .map(|s| s.map(|v| f32::from(v) / divisor)),
                 should_stop,
@@ -155,7 +170,7 @@ pub fn detect(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(SpeechPlan::Detected {
         ranges,
-        weights_sha256: hash,
+        weights_sha256: hash.to_owned(),
     })
 }
 
