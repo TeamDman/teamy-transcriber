@@ -293,7 +293,7 @@ fn invalid_completion_sequences_never_commit_another_clips_text() -> Result<()> 
     for mode in [Mode::OutOfOrder, Mode::Omit] {
         let f = Fixture::new()?;
         let _ = f.run(&Backend::new(mode), None, None).unwrap_err();
-        assert!(f.store.load_recording(f.id)?.transcripts.is_empty());
+        assert_eq!(f.store.load_recording(f.id)?.transcripts.len(), 0);
         assert!(!f.statuses()?.contains(&ClipStatus::Processing));
     }
     Ok(())
@@ -309,7 +309,7 @@ fn pre_cancel_and_audio_preparation_failure_leave_no_processing_clips() -> Resul
     })?;
     assert!(report.cancelled);
     assert!(backend.calls.borrow().is_empty());
-    assert!(f.statuses()?.is_empty());
+    assert_eq!(f.statuses()?.len(), 0);
     // A file where derived audio's directory belongs makes preparation fail.
     std::fs::write(
         f.store.recording_dir(f.id).join("audio").join("clips"),

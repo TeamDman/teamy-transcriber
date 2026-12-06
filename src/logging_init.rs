@@ -2,19 +2,48 @@ use crate::cli::global_args::GlobalArgs;
 use chrono::Local;
 use eyre::bail;
 use std::fs::File;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use teamy_cancellation::CancellationToken;
+use teamy_tracing::capture::CaptureLayer;
+use teamy_tracing::capture::LogBuffer;
 use tracing::Metadata;
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Registry;
 use tracing_subscriber::filter::FilterExt;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::util::SubscriberInitExt;
+
+const LOG_BUFFER_CAPACITY: usize = 4096;
+
+static SHARED_LOG_BUFFER: OnceLock<LogBuffer> = OnceLock::new();
+
+/// Shared in-memory log capture for GUI event-log and timeline views.
+///
+/// The buffer is bounded so a long-running session cannot grow without limit.
+/// Clones share the same underlying store.
+///
+/// # Panics
+///
+/// Panics only if the compile-time buffer capacity were zero.
+#[must_use]
+pub fn shared_log_buffer() -> LogBuffer {
+    SHARED_LOG_BUFFER
+        .get_or_init(|| {
+            LogBuffer::bounded(
+                NonZeroUsize::new(LOG_BUFFER_CAPACITY)
+                    .expect("log buffer capacity is a nonzero constant"),
+            )
+        })
+        .clone()
+}
 
 fn exclude_tracy_frame_mark(meta: &Metadata<'_>) -> bool {
     meta.fields().field("tracy.frame_mark").is_none()
@@ -78,6 +107,13 @@ pub fn init_logging(
         .without_time()
         .with_filter(default_log_filter(global_args)?.and(filter_fn(exclude_tracy_frame_mark)));
     let subscriber = subscriber.with(stderr_layer);
+    let capture_layer = CaptureLayer::new(
+        &shared_log_buffer(),
+        Arc::new(|| true),
+        |_record: &teamy_tracing::capture::LogRecord| {},
+    )
+    .with_filter(LevelFilter::DEBUG.and(filter_fn(exclude_tracy_frame_mark)));
+    let subscriber = subscriber.with(capture_layer);
     let subscriber = subscriber.with(
         global_args
             .stop_after
@@ -157,6 +193,27 @@ fn report_subscriber_error(message: std::fmt::Arguments<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_log_buffer_is_bounded() {
+        let buffer = shared_log_buffer();
+        assert!(format!("{buffer:?}").contains("capacity: Some(4096)"));
+        assert!(format!("{:?}", shared_log_buffer()).contains("capacity: Some(4096)"));
+    }
+
+    #[test]
+    fn capture_layer_retains_debug_events() {
+        let buffer = teamy_tracing::capture::LogBuffer::new();
+        let subscriber =
+            Registry::default().with(CaptureLayer::new(&buffer, Arc::new(|| true), |_| {}));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(answer = 42, "captured debug");
+        });
+        let mut cursor = 0;
+        let records = buffer.records_since(&mut cursor);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message.as_ref(), "captured debug");
+    }
 
     #[test]
     fn user_log_filter_does_not_change_tracy_trace_filter() {

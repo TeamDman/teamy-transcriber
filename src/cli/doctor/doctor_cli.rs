@@ -43,6 +43,7 @@ impl DoctorArgs {
     /// This function returns an error if the platform application paths cannot be resolved.
     #[expect(
         clippy::unused_async,
+        clippy::unused_async_trait_impl,
         reason = "command invoke methods share the async CLI dispatch shape"
     )]
     pub async fn invoke(self, app_home: &AppHome, cache_home: &CacheHome) -> Result<CliOutput> {

@@ -104,7 +104,9 @@ impl CliOutputValue for Report {
                 Ok(())
             }
             OutputFormat::Json => write_facet(self, format, stdout_is_terminal, writer),
-            OutputFormat::Csv => eyre::bail!("phone output supports text or JSON"),
+            OutputFormat::Csv => {
+                eyre::bail!("phone output supports text or JSON");
+            }
         }
     }
 }

@@ -78,7 +78,9 @@ impl PhoneModelSelectionCodec {
         let selection = match version {
             0 => facet_json::from_slice::<SelectionV0>(bytes)?.upgrade(),
             CURRENT_SCHEMA_VERSION => facet_json::from_slice::<SelectionV1>(bytes)?,
-            _ => bail!("unsupported phone model selection schema_version {version}"),
+            _ => {
+                bail!("unsupported phone model selection schema_version {version}");
+            }
         };
         Ok(PhoneModelDir::from(PathBuf::from(selection.model_dir)))
     }

@@ -2386,7 +2386,7 @@ fn resolve_gui_app_home(app_home: &AppHome) -> Result<AppHome> {
             return Ok(AppHome(candidate));
         }
     }
-    bail!("no writable GUI app home could be created")
+    bail!("no writable GUI app home could be created");
 }
 
 fn compact_text(value: &str, max_chars: usize) -> String {
@@ -3120,7 +3120,7 @@ impl Canvas {
                 state.clip_label(),
                 next_gui_step(state),
                 "KEYS S:SPLIT A:APPEND",
-                &state.recording_source,
+                state.recording_source,
             ),
             (width * 0.26) as i32,
             2,
@@ -3734,7 +3734,7 @@ fn pick_physical_device(
             }
         }
     }
-    bail!("no Vulkan physical device supports graphics presentation")
+    bail!("no Vulkan physical device supports graphics presentation");
 }
 
 fn create_swapchain(
@@ -3852,7 +3852,7 @@ fn find_memory_type(
             return Ok(index);
         }
     }
-    bail!("no Vulkan memory type satisfies GUI staging requirements")
+    bail!("no Vulkan memory type satisfies GUI staging requirements");
 }
 
 #[cfg(test)]

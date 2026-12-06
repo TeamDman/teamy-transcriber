@@ -23,6 +23,7 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
     );
     let channels = usize::from(config.channels);
     let rate = config.sample_rate.0;
+    report_connection(&device, &supported, &config, endpoint_id, producer);
     let (fail, errors) = mpsc::sync_channel(1);
     macro_rules! stream {
         ($sample:ty) => {{
@@ -108,6 +109,39 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
         return Err(error).wrap_err("microphone stream failed");
     }
     Ok(())
+}
+
+fn report_connection(
+    device: &cpal::Device,
+    supported: &cpal::SupportedStreamConfig,
+    config: &cpal::StreamConfig,
+    endpoint_id: Option<&str>,
+    producer: &CaptureProducer<'_>,
+) {
+    let rate = config.sample_rate.0;
+    let device_name = device
+        .name()
+        .unwrap_or_else(|_| "Unknown microphone".to_string());
+    producer.device_connected(
+        LiveAudioSource::Microphone,
+        &device_name,
+        endpoint_id,
+        rate,
+        config.channels,
+        format!(
+            "{:?} {rate} Hz {} ch",
+            supported.sample_format(),
+            config.channels
+        ),
+    );
+    tracing::info!(
+        device_name = %device_name,
+        endpoint_id = ?endpoint_id,
+        sample_rate_hz = rate,
+        channels = config.channels,
+        sample_format = ?supported.sample_format(),
+        "Connected to microphone input"
+    );
 }
 
 fn select_device(endpoint_id: Option<&str>) -> Result<cpal::Device> {

@@ -8,10 +8,12 @@ fn native_phone_logits_match_corrected_reference() {
     let root = PathBuf::from(std::env::var("PHONE_TEST_REFERENCE").unwrap());
     let mut wav = hound::WavReader::open(root.join("input.wav")).unwrap();
     let audio: Vec<f32> = wav.samples::<f32>().collect::<Result<_, _>>().unwrap();
-    let expected: Vec<f32> = std::fs::read(root.join("reference-logits.f32"))
-        .unwrap()
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+    let reference = std::fs::read(root.join("reference-logits.f32")).unwrap();
+    let expected: Vec<f32> = reference
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     let model = PhoneModelDir::from(PathBuf::from(std::env::var("PHONE_TEST_MODEL").unwrap()))
         .load(CudaDeviceIndex::FIRST)
@@ -33,9 +35,11 @@ fn native_phone_logits_match_corrected_reference() {
             .0
     };
     let matches = actual
-        .chunks_exact(428)
-        .zip(expected.chunks_exact(428))
-        .filter(|(a, b)| argmax(a) == argmax(b))
+        .as_chunks::<428>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<428>().0)
+        .filter(|(a, b)| argmax(*a) == argmax(*b))
         .count();
     assert_eq!(matches, frames, "frame-level phone predictions differ");
 }

@@ -89,5 +89,5 @@ fn projection_exposes_selected_transcript_and_clip_diagnostics() {
             .map(|transcript| transcript.text.as_str()),
         Some("locally projected")
     );
-    assert!(projection.diagnostics.is_empty());
+    assert_eq!(projection.diagnostics.len(), 0);
 }

@@ -248,6 +248,10 @@ impl NativeWhisperBackend {
                 audio_path.display()
             )));
         }
+        self.validate_model_configuration()
+    }
+
+    fn validate_model_configuration(&self) -> Result<(), TranscriptionError> {
         if self.config.max_decode_tokens == 0 {
             return Err(TranscriptionError::Configuration(
                 "max decode tokens must be greater than zero".to_string(),
@@ -271,6 +275,29 @@ impl NativeWhisperBackend {
             )));
         }
         self.model_artifacts().map(|_| ())
+    }
+
+    /// Load model artifacts and the resident CUDA runtime without transcribing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model package is incomplete or CUDA cannot
+    /// initialize on the selected device.
+    pub fn warm_up(&self) -> Result<(), TranscriptionError> {
+        self.validate_model_configuration()?;
+        let artifacts = self.model_artifacts()?;
+        self.cuda_runtime
+            .get_or_init(|| {
+                CudaWhisperRuntime::load(
+                    artifacts.root.clone(),
+                    self.config.cuda.device,
+                    self.config.cuda.tf32,
+                    self.config.cuda.batch_size,
+                )
+            })
+            .as_ref()
+            .map(|_runtime| ())
+            .map_err(|error| TranscriptionError::Inference(error.clone()))
     }
 
     fn model_artifacts(&self) -> Result<WhisperModelArtifacts, TranscriptionError> {

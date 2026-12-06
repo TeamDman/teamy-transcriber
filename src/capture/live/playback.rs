@@ -54,6 +54,24 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
     // Safety: the mix format is backed by a non-null buffer from GetMixFormat.
     let format =
         unsafe { audio_capture_format(mix_format.0) }.wrap_err("invalid playback mix format")?;
+    let device_name = crate::capture::device_friendly_name(&device)
+        .unwrap_or_else(|| "Unknown playback device".to_string());
+    producer.device_connected(
+        LiveAudioSource::Playback,
+        &device_name,
+        endpoint_id,
+        format.sample_rate_hz,
+        format.channels,
+        format.label(),
+    );
+    tracing::info!(
+        device_name = %device_name,
+        endpoint_id = ?endpoint_id,
+        sample_rate_hz = format.sample_rate_hz,
+        channels = format.channels,
+        bits_per_sample = format.bits_per_sample,
+        "Connected to playback loopback"
+    );
     // Safety: the format buffer remains live throughout stream initialization. The client
     // uses the endpoint mix in shared mode, as required for WASAPI loopback.
     unsafe {
@@ -230,6 +248,7 @@ mod tests {
     use super::*;
     use crate::capture::live::PacketSender;
     use std::sync::Arc;
+    use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use teamy_cancellation::CancellationScope;
@@ -247,6 +266,8 @@ mod tests {
             stop_requested,
             cancellation: &cancellation,
             duration: None,
+            telemetry: None,
+            device_name: Arc::new(OnceLock::new()),
         };
         let first = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let mut expected_at = first;

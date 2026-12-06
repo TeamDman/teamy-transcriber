@@ -12,7 +12,7 @@ use windows::Win32::Media::Audio::eMultimedia;
 use windows::Win32::Media::Audio::eRender;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum LiveAudioSource {
+pub enum LiveAudioSource {
     Microphone,
     Playback,
 }

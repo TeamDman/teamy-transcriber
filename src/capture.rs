@@ -3,14 +3,18 @@ use std::path::Path;
 use std::time::Duration;
 use teamy_cancellation::CancellationToken;
 #[cfg(windows)]
+use windows::Win32::Foundation::PROPERTYKEY;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::IMMDevice;
+#[cfg(windows)]
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 mod audio_output_device;
 pub(crate) mod live;
 mod live_audio_source;
 
 pub use audio_output_device::AudioOutputDevice;
-pub(crate) use live_audio_source::LiveAudioSource;
+pub use live_audio_source::LiveAudioSource;
 
 #[derive(Clone, Debug, Eq, Facet, PartialEq)]
 pub struct AudioInputDevice {
@@ -38,15 +42,10 @@ pub struct AudioCaptureReport {
     clippy::multiple_unsafe_ops_per_block,
     reason = "Core Audio endpoint metadata is exposed through several related FFI reads"
 )]
-#[expect(
-    clippy::items_after_statements,
-    reason = "the local property-store helper stays adjacent to the Windows inventory operation"
-)]
 fn list_audio_devices(source: LiveAudioSource) -> eyre::Result<Vec<AudioInputDevice>> {
     use self::windows_capture::ComApartment;
     use std::ffi::c_void;
     use windows::Win32::Devices::Properties;
-    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
     use windows::Win32::Media::Audio::IAudioClient;
     use windows::Win32::Media::Audio::IMMDeviceCollection;
@@ -57,9 +56,6 @@ fn list_audio_devices(source: LiveAudioSource) -> eyre::Result<Vec<AudioInputDev
     use windows::Win32::System::Com::CoCreateInstance;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::STGM_READ;
-    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
-    use windows::Win32::System::Variant::VT_LPWSTR;
-    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
     let _com = ComApartment::initialize()?;
     let enumerator: IMMDeviceEnumerator = unsafe {
@@ -116,31 +112,51 @@ fn list_audio_devices(source: LiveAudioSource) -> eyre::Result<Vec<AudioInputDev
             sample_rate_hz,
         });
     }
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "PROPVARIANT string extraction requires a bounded union read and cleanup"
-    )]
-    fn property_store_string_value(
-        properties: &IPropertyStore,
-        key: *const PROPERTYKEY,
-    ) -> eyre::Result<String> {
-        let mut value = unsafe { properties.GetValue(key)? };
-        let variant_type = unsafe { value.Anonymous.Anonymous.vt };
-        if variant_type != VT_LPWSTR {
-            unsafe { PropVariantClear(&raw mut value)? };
-            eyre::bail!("Core Audio property is not a UTF-16 string");
-        }
-        let pwstr = unsafe { value.Anonymous.Anonymous.Anonymous.pwszVal };
-        let name = if pwstr.is_null() {
-            Ok(String::new())
-        } else {
-            unsafe { pwstr.to_string() }
-        };
-        unsafe { PropVariantClear(&raw mut value)? };
-        Ok(name?)
-    }
-
     Ok(devices)
+}
+
+/// Read the friendly endpoint name from a Core Audio device property store.
+#[cfg(windows)]
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "opening the endpoint property store is a single COM read"
+)]
+pub(crate) fn device_friendly_name(device: &IMMDevice) -> Option<String> {
+    use windows::Win32::Devices::Properties;
+    use windows::Win32::System::Com::STGM_READ;
+
+    let properties = unsafe { device.OpenPropertyStore(STGM_READ).ok() }?;
+    let key = std::ptr::from_ref(&Properties::DEVPKEY_Device_FriendlyName).cast::<PROPERTYKEY>();
+    property_store_string_value(&properties, key).ok()
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "PROPVARIANT string extraction requires a bounded union read and cleanup"
+)]
+fn property_store_string_value(
+    properties: &IPropertyStore,
+    key: *const PROPERTYKEY,
+) -> eyre::Result<String> {
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Variant::VT_LPWSTR;
+
+    let mut value = unsafe { properties.GetValue(key)? };
+    let variant_type = unsafe { value.Anonymous.Anonymous.vt };
+    if variant_type != VT_LPWSTR {
+        unsafe { PropVariantClear(&raw mut value)? };
+        eyre::bail!("Core Audio property is not a UTF-16 string");
+    }
+    let pwstr = unsafe { value.Anonymous.Anonymous.Anonymous.pwszVal };
+    let name = if pwstr.is_null() {
+        Ok(String::new())
+    } else {
+        unsafe { pwstr.to_string() }
+    };
+    unsafe { PropVariantClear(&raw mut value)? };
+    Ok(name?)
 }
 
 #[cfg(windows)]
@@ -337,9 +353,19 @@ mod windows_capture {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct AudioCaptureFormat {
         pub(super) sample_rate_hz: u32,
-        channels: u16,
+        pub(super) channels: u16,
+        pub(super) bits_per_sample: u16,
         block_align: u16,
         sample_format: AudioSampleFormat,
+    }
+
+    impl AudioCaptureFormat {
+        pub(super) fn label(&self) -> String {
+            format!(
+                "{} Hz {} ch {} bit {:?}",
+                self.sample_rate_hz, self.channels, self.bits_per_sample, self.sample_format
+            )
+        }
     }
 
     pub(super) struct MixFormat(pub(super) *mut WAVEFORMATEX);
@@ -359,7 +385,7 @@ mod windows_capture {
         duration: Duration,
     ) -> eyre::Result<AudioCaptureReport> {
         if duration.is_zero() {
-            eyre::bail!("capture duration must be greater than zero")
+            eyre::bail!("capture duration must be greater than zero");
         }
         let stop_requested = CancellationToken::new();
         capture_with_recovery(
@@ -431,7 +457,7 @@ mod windows_capture {
                 .wrap_err("failed to read the microphone mix format")?,
         );
         if mix_format.0.is_null() {
-            eyre::bail!("microphone returned a null mix format")
+            eyre::bail!("microphone returned a null mix format");
         }
         let capture_format = unsafe { audio_capture_format(mix_format.0) }
             .wrap_err("invalid microphone mix format")?;
@@ -513,12 +539,7 @@ mod windows_capture {
         let device = if let Some(desired_name) = desired_name {
             host.input_devices()
                 .wrap_err("CPAL could not enumerate input devices")?
-                .find(|device| {
-                    device
-                        .name()
-                        .ok()
-                        .is_some_and(|name| name == desired_name)
-                })
+                .find(|device| device.name().is_ok_and(|name| name == desired_name))
                 .ok_or_else(|| {
                     eyre::eyre!(
                         "CPAL could not find the selected microphone `{desired_name}` by friendly name"
@@ -625,7 +646,9 @@ mod windows_capture {
             cpal::SampleFormat::U64 => build_stream!(u64),
             cpal::SampleFormat::F32 => build_stream!(f32),
             cpal::SampleFormat::F64 => build_stream!(f64),
-            format => eyre::bail!("CPAL returned unsupported microphone sample format {format}"),
+            format => {
+                eyre::bail!("CPAL returned unsupported microphone sample format {format}");
+            }
         }
     }
 
@@ -849,6 +872,7 @@ mod windows_capture {
         Ok(AudioCaptureFormat {
             sample_rate_hz,
             channels,
+            bits_per_sample: wave_format.wBitsPerSample,
             block_align,
             sample_format,
         })

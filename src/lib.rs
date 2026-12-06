@@ -6,7 +6,7 @@ pub mod cli;
 pub mod domain;
 mod elapsed_duration;
 pub mod gui;
-pub(crate) mod live_microphone;
+pub mod live_microphone;
 pub mod logging_init;
 pub mod media;
 pub mod microphone_chunk_milliseconds;
@@ -17,6 +17,7 @@ mod recording_cleanup;
 pub mod storage;
 pub mod transcript;
 pub mod transcription;
+pub mod ui_egui;
 pub mod verify;
 #[cfg(windows)]
 mod windows_startup;

@@ -23,6 +23,7 @@ impl ModelPrepareVadArgs {
     /// Returns an error for incompatible assets or an existing VAD package.
     #[expect(
         clippy::unused_async,
+        clippy::unused_async_trait_impl,
         reason = "CLI dispatch uses async invoke methods"
     )]
     pub async fn invoke(self) -> Result<CliOutput> {

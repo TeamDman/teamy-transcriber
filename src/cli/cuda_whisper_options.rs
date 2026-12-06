@@ -16,7 +16,9 @@ pub(crate) fn resolve_cuda_whisper_options() -> Result<CudaWhisperOptions> {
         Err(env::VarError::NotPresent) => defaults.tf32,
         Ok(value) if value == "tf32" => true,
         Ok(value) if value == "fp32" => false,
-        _ => eyre::bail!("TEAMY_TRANSCRIBER_CUDA_MATH must be tf32 or fp32"),
+        _ => {
+            eyre::bail!("TEAMY_TRANSCRIBER_CUDA_MATH must be tf32 or fp32");
+        }
     };
     let batch_size = match env::var("TEAMY_TRANSCRIBER_CUDA_BATCH_SIZE") {
         Err(env::VarError::NotPresent) => defaults.batch_size,

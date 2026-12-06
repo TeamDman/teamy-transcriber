@@ -98,7 +98,7 @@ pub fn inspect_model_dir(root: &Path) -> eyre::Result<WhisperModelArtifacts> {
     bail!(
         "native CUDA model {} requires model.safetensors or indexed shards, dims.json and tokenizer.json; use model prepare with canonical safetensors. TorchScript, Burnpack and packed-NPY models are no longer supported",
         root.display()
-    )
+    );
 }
 
 #[derive(Debug, Facet)]

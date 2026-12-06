@@ -50,6 +50,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use thiserror::Error;
@@ -188,6 +189,58 @@ impl TranscriptionSession {
             self.backend = None;
         }
         result
+    }
+
+    /// Eagerly load the resident Whisper weights and CUDA runtime.
+    ///
+    /// This surfaces GPU/model load cost before live capture starts instead of
+    /// hiding it inside the first transcription window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when model assets are invalid or CUDA initialization fails.
+    pub fn warm_up(&mut self, options: &TranscriptionOptions) -> Result<Duration> {
+        let config = NativeWhisperConfig {
+            model_dir: options.model_dir.clone(),
+            cuda: options.cuda,
+            max_decode_tokens: options.max_decode_tokens,
+        };
+        if self
+            .backend
+            .as_ref()
+            .is_none_or(|backend| backend.config() != &config)
+        {
+            self.backend = Some(NativeWhisperBackend::new(config));
+        }
+        let backend = self
+            .backend
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("transcription session has no backend"))?;
+        let backend_id = backend.capabilities().backend_id;
+        let model_dir = backend.config().model_dir.display().to_string();
+        tracing::info!(
+            backend_id = %backend_id,
+            model_dir = %model_dir,
+            "Loading Whisper model..."
+        );
+        let started = Instant::now();
+        let result = backend.warm_up();
+        let elapsed = started.elapsed();
+        match result {
+            Ok(()) => {
+                tracing::info!(
+                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    backend_id = %backend_id,
+                    model_dir = %model_dir,
+                    "Whisper model ready"
+                );
+                Ok(elapsed)
+            }
+            Err(error) => {
+                self.backend = None;
+                Err(eyre::eyre!("{error}"))
+            }
+        }
     }
 }
 

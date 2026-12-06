@@ -14,6 +14,7 @@ pub(super) struct Detector {
     phase: u32,
     sum: f64,
     endpoint: Endpoint,
+    last_probability: Option<f32>,
 }
 
 #[derive(Default)]
@@ -60,7 +61,12 @@ impl Detector {
             phase: 0,
             sum: 0.,
             endpoint: Endpoint::default(),
+            last_probability: None,
         }
+    }
+
+    pub(super) const fn last_probability(&self) -> Option<f32> {
+        self.last_probability
     }
 
     #[expect(
@@ -87,6 +93,7 @@ impl Detector {
                         .model
                         .step(&self.window)
                         .map_err(|error| eyre::eyre!(error.to_string()))?;
+                    self.last_probability = Some(probability);
                     submit |= self.endpoint.step(probability);
                     self.used = 0;
                 }

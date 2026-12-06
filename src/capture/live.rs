@@ -1,7 +1,12 @@
 //! Capture timestamped audio on a producer thread while the consumer processes queued packets.
+use crate::live_microphone::LiveTelemetryEvent;
+use crate::live_microphone::LiveTelemetrySink;
+use crate::live_microphone::SharedVadLevel;
+use crate::live_microphone::telemetry;
 use chrono::DateTime;
 use chrono::Utc;
 use eyre::Result;
+use std::sync::OnceLock;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 
@@ -30,6 +35,24 @@ pub(crate) type SampleSink<'a> = dyn FnMut(&[f32], u32, DateTime<Utc>) -> Result
 
 #[cfg(windows)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(windows)]
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
+const SILENCE_WARNING_THRESHOLD_SECS: f32 = 3.0;
+
+#[cfg(windows)]
+const SILENCE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+#[cfg(windows)]
+const SILENT_PEAK_THRESHOLD: f32 = 0.001;
+
+#[cfg(windows)]
+const AUDIO_LEVEL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+const WAVEFORM_BUCKETS: usize = 64;
 
 #[cfg(windows)]
 struct AudioPacket {
@@ -67,10 +90,33 @@ struct CaptureProducer<'a> {
     stop_requested: mpsc::Receiver<()>,
     cancellation: &'a CancellationScope,
     duration: Option<Duration>,
+    telemetry: Option<LiveTelemetrySink>,
+    device_name: Arc<OnceLock<String>>,
 }
 
 #[cfg(windows)]
 impl CaptureProducer<'_> {
+    fn device_connected(
+        &self,
+        source: LiveAudioSource,
+        device_name: &str,
+        endpoint_id: Option<&str>,
+        sample_rate_hz: u32,
+        channels: u16,
+        format_label: String,
+    ) {
+        let _ = self.device_name.set(device_name.to_owned());
+        LiveTelemetryEvent::DeviceConnected {
+            source,
+            device_name: device_name.to_owned(),
+            endpoint_id: endpoint_id.map(str::to_owned),
+            sample_rate_hz,
+            channels,
+            format_label,
+        }
+        .send(self.telemetry.as_ref());
+    }
+
     fn start(
         &self,
         source: LiveAudioSource,
@@ -114,15 +160,127 @@ impl CaptureProducer<'_> {
 }
 
 #[cfg(windows)]
+struct CaptureHeartbeat<'a> {
+    source: LiveAudioSource,
+    device_name: &'a Arc<OnceLock<String>>,
+    telemetry: Option<&'a LiveTelemetrySink>,
+    vad_level: Option<&'a SharedVadLevel>,
+    started_at: Instant,
+    next_heartbeat: Instant,
+    sample_rate_hz: u32,
+    captured_samples: u64,
+    silent_samples: usize,
+    last_silence_warning: Option<Instant>,
+    last_audio_level: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl<'a> CaptureHeartbeat<'a> {
+    fn new(
+        source: LiveAudioSource,
+        device_name: &'a Arc<OnceLock<String>>,
+        telemetry: Option<&'a LiveTelemetrySink>,
+        vad_level: Option<&'a SharedVadLevel>,
+        sample_rate_hz: u32,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            source,
+            device_name,
+            telemetry,
+            vad_level,
+            started_at: now,
+            next_heartbeat: now + HEARTBEAT_INTERVAL,
+            sample_rate_hz,
+            captured_samples: 0,
+            silent_samples: 0,
+            last_silence_warning: None,
+            last_audio_level: None,
+        }
+    }
+
+    fn observe(&mut self, packet: &AudioPacket, queued_samples: usize) {
+        let (peak, rms) = telemetry::level_stats(&packet.samples);
+        let peak_dbfs = telemetry::amplitude_to_dbfs(peak);
+        let rms_dbfs = telemetry::amplitude_to_dbfs(rms);
+        self.captured_samples = self
+            .captured_samples
+            .saturating_add(u64::try_from(packet.samples.len()).unwrap_or(u64::MAX));
+        if peak < SILENT_PEAK_THRESHOLD {
+            self.silent_samples = self.silent_samples.saturating_add(packet.samples.len());
+        } else {
+            self.silent_samples = 0;
+        }
+        let silent_secs = telemetry::samples_to_secs(self.silent_samples, self.sample_rate_hz);
+        let queued_capture_secs = telemetry::samples_to_secs(queued_samples, self.sample_rate_hz);
+        let now = Instant::now();
+        let elapsed_secs = now.duration_since(self.started_at).as_secs_f32();
+        let device_name = self.device_name.get().map_or("unknown", String::as_str);
+        if now >= self.next_heartbeat {
+            self.next_heartbeat = now + HEARTBEAT_INTERVAL;
+            tracing::info!(
+                source = self.source.name(),
+                device_name,
+                elapsed_secs = %format!("{elapsed_secs:.1}"),
+                peak_dbfs = %format!("{peak_dbfs:.1}"),
+                rms_dbfs = %format!("{rms_dbfs:.1}"),
+                queued_audio_secs = %format!("{queued_capture_secs:.1}"),
+                "Live audio capture heartbeat"
+            );
+        }
+        if matches!(self.source, LiveAudioSource::Microphone)
+            && silent_secs >= SILENCE_WARNING_THRESHOLD_SECS
+            && self
+                .last_silence_warning
+                .is_none_or(|last| now.duration_since(last) >= SILENCE_WARNING_INTERVAL)
+        {
+            self.last_silence_warning = Some(now);
+            tracing::warn!(
+                device_name,
+                silent_secs = %format!("{silent_secs:.1}"),
+                peak_dbfs = %format!("{peak_dbfs:.1}"),
+                "Microphone input appears silent; check hardware mute switch, Windows input gain, or selected device"
+            );
+        }
+        if self
+            .last_audio_level
+            .is_none_or(|last| now.duration_since(last) >= AUDIO_LEVEL_INTERVAL)
+        {
+            self.last_audio_level = Some(now);
+            LiveTelemetryEvent::AudioLevel {
+                source: self.source,
+                captured_at: packet.captured_at,
+                sample_rate_hz: self.sample_rate_hz,
+                peak,
+                rms,
+                peak_dbfs,
+                rms_dbfs,
+                vad_probability: self.vad_level.map(SharedVadLevel::probability),
+                speech_active: self
+                    .vad_level
+                    .map_or(peak >= SILENT_PEAK_THRESHOLD, SharedVadLevel::speech_active),
+                waveform_peaks: telemetry::waveform_peaks(&packet.samples, WAVEFORM_BUCKETS),
+                queued_capture_secs,
+                silent_secs,
+            }
+            .send(self.telemetry);
+        }
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn capture(
     source: LiveAudioSource,
     endpoint_id: Option<&str>,
     duration: Option<Duration>,
     cancellation: &CancellationScope,
     on_samples: &mut SampleSink<'_>,
+    telemetry: Option<&LiveTelemetrySink>,
+    vad_level: Option<&SharedVadLevel>,
 ) -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let queued_samples = Arc::new(AtomicUsize::new(0));
+    let device_name = Arc::new(OnceLock::new());
     std::thread::scope(|scope| {
         let (stop, stop_requested) = mpsc::channel();
         let producer = CaptureProducer {
@@ -133,13 +291,28 @@ pub(crate) fn capture(
             stop_requested,
             cancellation,
             duration,
+            telemetry: telemetry.cloned(),
+            device_name: Arc::clone(&device_name),
         };
         let capture_thread = scope.spawn(move || match source {
             LiveAudioSource::Microphone => microphone::capture(endpoint_id, &producer),
             LiveAudioSource::Playback => playback::capture(endpoint_id, &producer),
         });
+        let mut heartbeat = None;
         let result = receiver.into_iter().try_for_each(|packet| {
-            queued_samples.fetch_sub(packet.samples.len(), Ordering::AcqRel);
+            let queued = queued_samples
+                .fetch_sub(packet.samples.len(), Ordering::AcqRel)
+                .saturating_sub(packet.samples.len());
+            let heartbeat = heartbeat.get_or_insert_with(|| {
+                CaptureHeartbeat::new(
+                    source,
+                    &device_name,
+                    telemetry,
+                    vad_level,
+                    packet.sample_rate,
+                )
+            });
+            heartbeat.observe(&packet, queued);
             on_samples(&packet.samples, packet.sample_rate, packet.captured_at)
         });
         drop(stop);
@@ -158,6 +331,8 @@ pub(crate) fn capture(
     _duration: Option<Duration>,
     _cancellation: &CancellationScope,
     _on_samples: &mut SampleSink<'_>,
+    _telemetry: Option<&LiveTelemetrySink>,
+    _vad_level: Option<&SharedVadLevel>,
 ) -> Result<()> {
     eyre::bail!(
         "live {} capture is currently implemented for Windows only",

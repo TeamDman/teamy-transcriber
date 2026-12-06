@@ -213,7 +213,7 @@ fn live_microphone_rejects_invalid_options_before_capture() {
     ] {
         let output = run(&root, &args);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout.len(), 0);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(expected), "{error}");
     }
@@ -246,7 +246,7 @@ fn inactivity_option_is_accepted_by_single_stream_modes() {
         let output = run(&root, &args);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout.len(), 0);
         assert!(error.contains(expected), "{error}");
         assert!(!error.contains("--inactivity-ms"), "{error}");
     }
@@ -283,7 +283,7 @@ fn rejects_invalid_recording_and_decode_inputs_during_parsing() {
     ] {
         let output = run(&root, &args);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout.len(), 0);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
             error.contains("<cli>") && error.contains(expected),
@@ -304,7 +304,7 @@ fn phone_model_option_requires_phone_mode_without_opening_microphone() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("requires phonemes or words-and-phonemes")
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.len(), 0);
     assert!(!root.exists());
 }
 
