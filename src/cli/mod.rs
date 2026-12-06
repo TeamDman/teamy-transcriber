@@ -20,6 +20,7 @@ pub mod transcribe;
 pub mod transcript;
 pub mod verify;
 use crate::cli::cache::CacheArgs;
+use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::doctor::DoctorArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::gui::GuiArgs;
@@ -58,9 +59,9 @@ pub struct Cli {
     #[arbitrary(default)]
     pub builtins: FigueBuiltins,
 
-    /// The command to run.
+    /// The command to run; omitted opens the studio window.
     #[facet(args::subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 impl PartialEq for Cli {
@@ -80,15 +81,20 @@ impl Cli {
         cache_home: &CacheHome,
         cancellation: &CancellationScope,
     ) -> eyre::Result<CliOutput> {
+        let Some(command) = self.command else {
+            return crate::ui_egui::run(
+                app_home,
+                cache_home,
+                resolve_cuda_whisper_options()?,
+                cancellation,
+            )
+            .map(|()| CliOutput::none(None));
+        };
         let runtime = RuntimeBuilder::new_multi_thread()
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(async move {
-            self.command
-                .invoke(app_home, cache_home, cancellation)
-                .await
-        })
+        runtime.block_on(async move { command.invoke(app_home, cache_home, cancellation).await })
     }
 }
 
@@ -150,7 +156,7 @@ impl Command {
             Command::Cache(args) => args.invoke(cache_home).await,
             Command::Doctor(args) => args.invoke(app_home, cache_home).await,
             Command::Home(args) => args.invoke(app_home).await,
-            Command::Gui(args) => args.invoke(app_home, cache_home).await,
+            Command::Gui(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Model(args) => args.invoke(app_home, cache_home).await,
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),

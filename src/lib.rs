@@ -25,8 +25,6 @@ pub mod workflow;
 
 use crate::cli::Cli;
 use crate::cli::Command;
-use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
-use crate::cli::global_args::GlobalArgs;
 use crate::cli::microphone::MicrophoneCommand;
 use crate::cli::output::OutputFormat;
 use crate::cli::playback::PlaybackCommand;
@@ -97,13 +95,6 @@ pub fn main() -> eyre::Result<()> {
     let command_line_arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     let app_home = AppHome::resolve()?;
     let cache_home = CacheHome::resolve()?;
-    if launch_gui_without_command(&command_line_arguments) {
-        let global_args = GlobalArgs::default();
-        logging_init::init_logging(&global_args, cancellation_token.clone())?;
-        gui::run(&app_home, &cache_home, resolve_cuda_whisper_options()?)?;
-        cancellation_token.with_scope(|scope| scope.bail_if_cancelled())?;
-        return Ok(());
-    }
     let version = version();
 
     let cli: Cli = figue::Driver::new(
@@ -125,11 +116,11 @@ pub fn main() -> eyre::Result<()> {
 
     // For live transcription cancellation stops the producers; the
     // consumer must finish queued audio and return success after draining.
-    let drains_capture = matches!(&cli.command, Command::Microphone(args)
+    let drains_capture = matches!(cli.command.as_ref(), Some(Command::Microphone(args))
         if matches!(&args.command, MicrophoneCommand::Transcribe(_)))
-        || matches!(&cli.command, Command::Playback(args)
+        || matches!(cli.command.as_ref(), Some(Command::Playback(args))
             if matches!(&args.command, PlaybackCommand::Transcribe(_)))
-        || matches!(&cli.command, Command::Transcript(args)
+        || matches!(cli.command.as_ref(), Some(Command::Transcript(args))
             if matches!(&args.command, TranscriptCommand::Live(_)));
     if drains_capture
         && cli
@@ -148,7 +139,7 @@ pub fn main() -> eyre::Result<()> {
     // Initialize logging
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
-    let command_name = cli.command.name()?;
+    let command_name = cli.command.as_ref().map_or(Ok("gui"), Command::name)?;
     tracing::debug!(command = command_name, "Dispatching command");
     let result = cancellation_token.with_scope(|cancellation| -> eyre::Result<()> {
         let _span = tracing::info_span!("command", command = command_name).entered();
@@ -172,19 +163,42 @@ pub fn main() -> eyre::Result<()> {
     result
 }
 
-fn launch_gui_without_command(arguments: &[OsString]) -> bool {
-    arguments.is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::gui::GuiArgs;
 
     #[test]
-    fn no_command_arguments_request_the_gui() {
-        let arguments: Vec<OsString> = Vec::new();
-        assert!(launch_gui_without_command(&arguments));
-        assert!(!launch_gui_without_command(&[OsString::from("doctor")]));
+    fn no_command_arguments_open_the_gui() {
+        let cli: Cli = figue::from_slice(&[]).into_result().unwrap().value;
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn gui_subcommand_parses_with_and_without_the_legacy_flag() {
+        let cli: Cli = figue::from_slice(&["gui"]).into_result().unwrap().value;
+        assert_eq!(
+            cli.command,
+            Some(Command::Gui(GuiArgs {
+                legacy_vulkan: false
+            }))
+        );
+        let cli: Cli = figue::from_slice(&["gui", "--legacy-vulkan"])
+            .into_result()
+            .unwrap()
+            .value;
+        assert_eq!(
+            cli.command,
+            Some(Command::Gui(GuiArgs {
+                legacy_vulkan: true
+            }))
+        );
+    }
+
+    #[test]
+    fn explicit_subcommands_still_parse() {
+        let cli: Cli = figue::from_slice(&["doctor"]).into_result().unwrap().value;
+        assert!(matches!(cli.command, Some(Command::Doctor(_))));
     }
 }
 pub(crate) mod phone_runtime;
