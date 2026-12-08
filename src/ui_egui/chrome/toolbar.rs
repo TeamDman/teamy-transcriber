@@ -11,13 +11,11 @@ use crate::ui_egui::icons::icon_button;
 use crate::ui_egui::icons::icon_menu_button;
 use crate::ui_egui::icons::inline_icon;
 use crate::ui_egui::theme::StudioTheme;
-use eframe::egui::CornerRadius;
 use eframe::egui::Frame;
 use eframe::egui::Margin;
 use eframe::egui::Rect;
 use eframe::egui::RichText;
 use eframe::egui::Sense;
-use eframe::egui::Stroke;
 use eframe::egui::Ui;
 use eframe::egui::Vec2;
 
@@ -54,9 +52,7 @@ pub fn show_pane_header(
     let mut response = PaneHeaderResponse::default();
     Frame::new()
         .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
         .inner_margin(Margin::symmetric(6, 4))
-        .corner_radius(CornerRadius::same(4))
         .show(ui, |ui| {
             let strip = ui
                 .horizontal(|ui| {
@@ -108,6 +104,7 @@ pub fn show_pane_header(
                 pane_menu(ui, workspace, pane);
             });
         });
+    ui.separator();
     response
 }
 

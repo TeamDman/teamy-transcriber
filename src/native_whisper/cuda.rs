@@ -9,7 +9,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use teamy_whisper_native::CudaDeviceIndex;
 use teamy_whisper_native::Engine;
+use teamy_whisper_native::LoadProgress;
 use teamy_whisper_native::MAX_BATCH_SIZE;
+
+/// Progress callback invoked from the CUDA loader thread during engine startup.
+pub type LoadProgressCallback = Arc<dyn Fn(LoadProgress) + Send + Sync>;
 use teamy_whisper_native::decoding::GreedySuppression;
 use teamy_whisper_native::frontend::Frontend;
 
@@ -79,6 +83,21 @@ impl CudaWhisperRuntime {
         tf32: bool,
         batch_size: usize,
     ) -> Result<Self, String> {
+        Self::load_with_progress(path, device, tf32, batch_size, None)
+    }
+
+    /// Create the resident model on its dedicated inference thread while
+    /// reporting fractional loading progress.
+    ///
+    /// # Errors
+    /// Returns an error for invalid model assets, unavailable CUDA, or a failed worker.
+    pub fn load_with_progress(
+        path: PathBuf,
+        device: CudaDeviceIndex,
+        tf32: bool,
+        batch_size: usize,
+        on_progress: Option<LoadProgressCallback>,
+    ) -> Result<Self, String> {
         if !(1..=MAX_BATCH_SIZE).contains(&batch_size) {
             return Err(format!("CUDA batch size must be 1..={MAX_BATCH_SIZE}"));
         }
@@ -99,8 +118,12 @@ impl CudaWhisperRuntime {
             .name("whisper-cuda-inference".into())
             .spawn(move || {
                 let initialized = (|| {
-                    let mut engine =
-                        Engine::load(&path, device, tf32).map_err(|error| error.to_string())?;
+                    let mut engine = Engine::load_with_progress(&path, device, tf32, &mut |step| {
+                        if let Some(callback) = &on_progress {
+                            callback(step);
+                        }
+                    })
+                    .map_err(|error| error.to_string())?;
                     if let Some(policy) = policy {
                         engine
                             .configure_greedy(&policy)

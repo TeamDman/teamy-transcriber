@@ -1,7 +1,9 @@
 //! Unified, filterable, virtualized studio timeline.
 
+use super::fixed_slot;
 use super::pill;
 use super::playback_controls;
+use super::slot_ltr;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::session::AudioWindowStatus;
 use crate::ui_egui::session::StudioData;
@@ -325,7 +327,7 @@ fn show_entries_table(
         .column(Column::initial(64.0).at_least(48.0).clip(true))
         .column(Column::initial(72.0).at_least(52.0).clip(true))
         .column(Column::remainder().at_least(160.0).clip(true))
-        .column(Column::initial(160.0).at_least(96.0).clip(true));
+        .column(Column::initial(220.0).at_least(150.0).clip(true));
     if state.follow_tail {
         table = table.scroll_to_row(visible.len().saturating_sub(1), Some(Align::BOTTOM));
     }
@@ -373,7 +375,13 @@ fn show_entries_table(
 fn show_entry_audio(ui: &mut Ui, entry: &TimelineEntry, player: &mut AudioPlayer) {
     match &entry.kind {
         TimelineKind::AudioWindow(window) => {
-            pill(ui, window.status.label(), status_color(&window.status));
+            fixed_slot(ui, 82.0, 20.0, slot_ltr(), |ui| {
+                if matches!(window.status, AudioWindowStatus::Done) {
+                    ui.label(RichText::new("Done").small().color(StudioTheme::MUTED));
+                } else {
+                    pill(ui, window.status.label(), status_color(&window.status));
+                }
+            });
             playback_controls(ui, player, window.wav_path.as_deref());
         }
         TimelineKind::MicWords { window, .. }

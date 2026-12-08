@@ -1,7 +1,5 @@
 //! Dedicated tracing event log powered by `teamy_tracing`'s live buffer.
 
-use crate::ui_egui::theme::StudioTheme;
-use eframe::egui::RichText;
 use eframe::egui::Ui;
 use teamy_tracing::capture::LogBuffer;
 use teamy_tracing::capture::LogLevel;
@@ -34,11 +32,6 @@ pub fn show(ui: &mut Ui, state: &mut EventLogTabState, buffer: &LogBuffer) {
             let _ = buffer.records_since(&mut cursor);
             buffer.acknowledge_through(cursor);
         }
-        ui.label(
-            RichText::new("Captured tracing records, retained in memory.")
-                .small()
-                .color(StudioTheme::MUTED),
-        );
     });
     ui.separator();
     state.view.show(ui, buffer);

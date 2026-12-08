@@ -1,5 +1,11 @@
-//! Clean default landing view: model readiness, live waveform, and copyable transcript.
+//! Clean default landing view: live model progress, waveform, and copyable transcript.
 
+use super::fixed_slot;
+use super::format_count;
+use super::format_percent_u8;
+use super::format_vad_probability;
+use super::slot_ltr;
+use super::slot_rtl;
 use super::waveforms::paint_waveform_canvas;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_label_button;
@@ -7,6 +13,7 @@ use crate::ui_egui::session::DeviceInfo;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::LevelSample;
 use crate::ui_egui::session::ModelStatus;
+use crate::ui_egui::session::OverallModelLoadProgress;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::StudioData;
 use crate::ui_egui::session::StudioMode;
@@ -18,9 +25,9 @@ use eframe::egui::Color32;
 use eframe::egui::CornerRadius;
 use eframe::egui::Frame;
 use eframe::egui::Margin;
+use eframe::egui::ProgressBar;
 use eframe::egui::RichText;
 use eframe::egui::ScrollArea;
-use eframe::egui::Sense;
 use eframe::egui::Stroke;
 use eframe::egui::TextEdit;
 use eframe::egui::TextStyle;
@@ -31,6 +38,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
+
+/// Fixed slot widths keep dynamic VAD, status, and line counts from shifting neighbors.
+pub const LIVE_STATUS_SLOT_WIDTH: f32 = 120.0;
+pub const LIVE_VAD_SLOT_WIDTH: f32 = 76.0;
+pub const LIVE_COUNT_SLOT_WIDTH: f32 = 76.0;
+const LOADING_PCT_SLOT_WIDTH: f32 = 40.0;
+const COPY_BUTTON_WIDTH: f32 = 86.0;
+const TOOLBAR_ROW_HEIGHT: f32 = 20.0;
 
 /// Display options for the live transcript text area.
 #[derive(Debug)]
@@ -74,9 +89,11 @@ struct LiveSnapshot {
     whisper: ModelStatus,
     phone: ModelStatus,
     vad: ModelStatus,
+    loading: Option<OverallModelLoadProgress>,
+    queued_windows: usize,
     levels: Vec<LevelSample>,
     speech_active: bool,
-    vad_probability: f32,
+    vad_probability: Option<f32>,
     utterances: Vec<TranscriptUtterance>,
 }
 
@@ -101,6 +118,8 @@ pub fn show(
             whisper: data.whisper.clone(),
             phone: data.phone.clone(),
             vad: data.vad.clone(),
+            loading: data.overall_loading_progress(),
+            queued_windows: data.queue.queued_windows,
             levels: data.levels.iter().cloned().collect(),
             speech_active: data.speech_active,
             vad_probability: data.vad_probability,
@@ -108,228 +127,195 @@ pub fn show(
         }
     };
 
-    show_model_status_bar(ui, &snapshot, diagnostics, mode);
-    ui.add_space(6.0);
-    show_waveform_card(ui, &snapshot, state);
-    ui.add_space(6.0);
-    show_transcript_card(ui, &snapshot, state, &mut clear_requested);
+    Frame::new()
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            if let Some(loading) = &snapshot.loading {
+                show_loading_strip(ui, loading, snapshot.session, snapshot.queued_windows);
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
+            let issues = collect_model_issues(&snapshot, diagnostics, mode);
+            if !issues.is_empty() {
+                for (summary, detail) in issues {
+                    ui.colored_label(StudioTheme::DANGER, summary)
+                        .on_hover_text(detail);
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
+            show_waveform_section(ui, &snapshot, state);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            show_transcript_section(ui, &snapshot, state, &mut clear_requested);
+        });
 
     if clear_requested && let Ok(mut data) = studio.lock() {
         data.clear_transcript();
     }
 }
 
-fn show_model_status_bar(
+fn show_loading_strip(
     ui: &mut Ui,
+    loading: &OverallModelLoadProgress,
+    session: SessionStatus,
+    queued_windows: usize,
+) {
+    ui.horizontal_wrapped(|ui| {
+        fixed_slot(
+            ui,
+            LOADING_PCT_SLOT_WIDTH,
+            TOOLBAR_ROW_HEIGHT,
+            slot_rtl(),
+            |ui| {
+                ui.label(
+                    RichText::new(format_percent_u8(loading.percent()))
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(StudioTheme::ACCENT),
+                );
+            },
+        );
+        ui.add(
+            ProgressBar::new(loading.fraction())
+                .desired_width(180.0)
+                .fill(StudioTheme::ACCENT),
+        );
+        ui.label(
+            RichText::new(&loading.stage_label)
+                .small()
+                .color(StudioTheme::TEXT),
+        );
+        if queued_windows > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "· {} buffered",
+                    format_count(queued_windows, "utterance", "utterances")
+                ))
+                .small()
+                .color(StudioTheme::ACCENT),
+            );
+        } else if session == SessionStatus::Live {
+            ui.label(
+                RichText::new("· early speech is buffered")
+                    .small()
+                    .color(StudioTheme::MUTED),
+            );
+        }
+    });
+}
+
+fn collect_model_issues(
     snapshot: &LiveSnapshot,
     diagnostics: &DiagnosticsInfo,
     mode: StudioMode,
-) {
-    Frame::new()
-        .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("MODELS")
-                        .small()
-                        .strong()
-                        .color(StudioTheme::MUTED),
-                );
-                let whisper_enabled =
-                    matches!(mode, StudioMode::Words | StudioMode::WordsAndPhonemes);
-                let phone_enabled =
-                    matches!(mode, StudioMode::Phonemes | StudioMode::WordsAndPhonemes);
-                model_badge(
-                    ui,
-                    "Whisper CUDA",
-                    &snapshot.whisper,
-                    diagnostics.whisper_model.is_ok(),
-                    whisper_enabled,
-                    snapshot.session,
-                    match &diagnostics.whisper_model {
-                        Ok(path) => format!("Model path: {}", path.display()),
-                        Err(error) => error.clone(),
-                    },
-                );
-                ui.separator();
-                model_badge(
-                    ui,
-                    "PhoneticXeus",
-                    &snapshot.phone,
-                    diagnostics.phone_model.is_ok(),
-                    phone_enabled,
-                    snapshot.session,
-                    match &diagnostics.phone_model {
-                        Ok(path) => format!("Phone model path: {}", path.display()),
-                        Err(error) => error.clone(),
-                    },
-                );
-                ui.separator();
-                model_badge(
-                    ui,
-                    "Silero VAD",
-                    &snapshot.vad,
-                    diagnostics.vad_present,
-                    true,
-                    snapshot.session,
-                    if diagnostics.vad_present {
-                        "Silero 16 kHz voice-activity detector found in the Whisper model folder"
-                            .to_owned()
-                    } else {
-                        "Silero VAD weights not found; fixed-duration windows will be used"
-                            .to_owned()
-                    },
-                );
-                ui.separator();
-                if let Some(device) = &snapshot.device {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {} Hz · {} ch",
-                            device.name, device.sample_rate_hz, device.channels
-                        ))
-                        .small()
-                        .color(StudioTheme::MUTED),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(session_hint(snapshot.session))
-                            .small()
-                            .color(StudioTheme::MUTED),
-                    );
-                }
-            });
-        });
-}
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+    let whisper_enabled = matches!(mode, StudioMode::Words | StudioMode::WordsAndPhonemes);
+    let phone_enabled = matches!(mode, StudioMode::Phonemes | StudioMode::WordsAndPhonemes);
 
-fn model_badge(
-    ui: &mut Ui,
-    name: &str,
-    runtime: &ModelStatus,
-    on_disk: bool,
-    enabled_in_mode: bool,
-    session: SessionStatus,
-    tooltip: String,
-) {
-    let (label, color, detail) = resolve_model_display(runtime, on_disk, enabled_in_mode, session);
-    let hover = if let Some(detail) = detail {
-        format!("{detail}\n{tooltip}")
-    } else {
-        tooltip
-    };
-    let response = ui
-        .horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 3.5, color);
-            ui.label(
-                RichText::new(name)
-                    .small()
-                    .strong()
-                    .color(StudioTheme::TEXT),
-            );
-            ui.label(RichText::new(label).small().color(color));
-        })
-        .response;
-    response.on_hover_text(hover);
-}
-
-fn resolve_model_display(
-    runtime: &ModelStatus,
-    on_disk: bool,
-    enabled_in_mode: bool,
-    session: SessionStatus,
-) -> (String, Color32, Option<String>) {
-    match runtime {
-        ModelStatus::Loading => ("loading...".to_owned(), StudioTheme::ACCENT, None),
-        ModelStatus::Transcribing => ("active".to_owned(), StudioTheme::ACCENT, None),
-        ModelStatus::Ready { elapsed_ms } => {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "model load duration displayed with one decimal place"
-            )]
-            let secs = *elapsed_ms as f32 / 1000.0;
-            (format!("ready ({secs:.1}s)"), StudioTheme::SUCCESS, None)
-        }
-        ModelStatus::Idle => ("ready".to_owned(), StudioTheme::SUCCESS, None),
-        ModelStatus::Failed(error) => (
-            "failed".to_owned(),
-            StudioTheme::DANGER,
-            Some(error.clone()),
-        ),
-        ModelStatus::Unknown => {
-            if !enabled_in_mode {
-                ("off".to_owned(), StudioTheme::MUTED, None)
-            } else if !on_disk {
-                ("missing".to_owned(), StudioTheme::DANGER, None)
-            } else if session.is_active() {
-                ("standby".to_owned(), StudioTheme::MUTED, None)
-            } else {
-                ("ready on disk".to_owned(), StudioTheme::SUCCESS, None)
+    if whisper_enabled {
+        match &snapshot.whisper {
+            ModelStatus::Failed(error) => {
+                issues.push((format!("Whisper failed: {error}"), error.clone()));
             }
+            ModelStatus::Unknown if diagnostics.whisper_model.is_err() => {
+                if let Err(error) = &diagnostics.whisper_model {
+                    issues.push(("Whisper model missing".to_owned(), error.clone()));
+                }
+            }
+            _ => {}
         }
     }
-}
-
-fn session_hint(session: SessionStatus) -> &'static str {
-    match session {
-        SessionStatus::Idle => "Press Start to load models and begin live transcription",
-        SessionStatus::Starting => "Loading models and opening microphone...",
-        SessionStatus::Live => "Live session active",
-        SessionStatus::Draining => "Stopping capture and draining queued audio...",
+    if phone_enabled {
+        match &snapshot.phone {
+            ModelStatus::Failed(error) => {
+                issues.push((format!("PhoneticXeus failed: {error}"), error.clone()));
+            }
+            ModelStatus::Unknown if diagnostics.phone_model.is_err() => {
+                if let Err(error) = &diagnostics.phone_model {
+                    issues.push(("PhoneticXeus model missing".to_owned(), error.clone()));
+                }
+            }
+            _ => {}
+        }
     }
+    if let ModelStatus::Failed(error) = &snapshot.vad {
+        issues.push((format!("Silero VAD failed: {error}"), error.clone()));
+    }
+    issues
 }
 
-fn show_waveform_card(ui: &mut Ui, snapshot: &LiveSnapshot, state: &mut LiveTabState) {
-    Frame::new()
-        .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Microphone Waveform");
-                ui.separator();
-                ui.checkbox(&mut state.show_vad, "VAD overlay");
-                ui.with_layout(
-                    eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
-                    |ui| {
-                        let (status_text, status_color) = match snapshot.session {
-                            SessionStatus::Idle => ("Idle", StudioTheme::MUTED),
-                            SessionStatus::Starting => ("Loading models...", StudioTheme::ACCENT),
-                            SessionStatus::Draining => ("Draining...", StudioTheme::WARNING),
-                            SessionStatus::Live if snapshot.speech_active => {
-                                ("Speech detected", StudioTheme::SPEECH)
-                            }
-                            SessionStatus::Live => ("Listening", StudioTheme::SUCCESS),
-                        };
+fn show_waveform_section(ui: &mut Ui, snapshot: &LiveSnapshot, state: &mut LiveTabState) {
+    ui.horizontal(|ui| {
+        ui.strong("Microphone");
+        if let Some(device) = &snapshot.device {
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} Hz · {} ch",
+                    device.name, device.sample_rate_hz, device.channels
+                ))
+                .small()
+                .color(StudioTheme::MUTED),
+            );
+        }
+        ui.separator();
+        ui.checkbox(&mut state.show_vad, "VAD overlay");
+        ui.with_layout(slot_rtl(), |ui| {
+            let (status_text, status_color) =
+                live_waveform_status(snapshot.session, snapshot.speech_active);
+            fixed_slot(
+                ui,
+                LIVE_STATUS_SLOT_WIDTH,
+                TOOLBAR_ROW_HEIGHT,
+                slot_rtl(),
+                |ui| {
+                    ui.label(
+                        RichText::new(status_text)
+                            .small()
+                            .strong()
+                            .color(status_color),
+                    );
+                },
+            );
+            fixed_slot(
+                ui,
+                LIVE_VAD_SLOT_WIDTH,
+                TOOLBAR_ROW_HEIGHT,
+                slot_rtl(),
+                |ui| {
+                    if snapshot.session == SessionStatus::Live {
                         ui.label(
-                            RichText::new(status_text)
-                                .small()
-                                .strong()
-                                .color(status_color),
-                        );
-                        if snapshot.session == SessionStatus::Live {
-                            ui.label(
-                                RichText::new(format!(
-                                    "VAD {:3.0}%",
-                                    (snapshot.vad_probability * 100.0).clamp(0.0, 100.0)
-                                ))
+                            RichText::new(format_vad_probability(snapshot.vad_probability))
                                 .monospace()
                                 .small()
                                 .color(StudioTheme::MUTED),
-                            );
-                        }
-                    },
-                );
-            });
-            ui.add_space(4.0);
-            paint_waveform_canvas(ui, &snapshot.levels, state.show_vad, 148.0);
+                        );
+                    }
+                },
+            );
         });
+    });
+    ui.add_space(4.0);
+    paint_waveform_canvas(ui, &snapshot.levels, state.show_vad, 148.0);
 }
 
-fn show_transcript_card(
+fn live_waveform_status(session: SessionStatus, speech_active: bool) -> (&'static str, Color32) {
+    match session {
+        SessionStatus::Idle => ("Idle", StudioTheme::MUTED),
+        SessionStatus::Starting => ("Opening mic...", StudioTheme::ACCENT),
+        SessionStatus::Draining => ("Draining...", StudioTheme::WARNING),
+        SessionStatus::Live if speech_active => ("Speech detected", StudioTheme::SPEECH),
+        SessionStatus::Live => ("Listening", StudioTheme::SUCCESS),
+    }
+}
+
+fn show_transcript_section(
     ui: &mut Ui,
     snapshot: &LiveSnapshot,
     state: &mut LiveTabState,
@@ -341,22 +327,16 @@ fn show_transcript_card(
         state.transcript.show_timestamps,
     );
 
-    Frame::new()
-        .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            show_transcript_toolbar(ui, snapshot, state, &transcript, clear_requested);
-            ui.add_space(6.0);
-            show_transcript_body(
-                ui,
-                snapshot.session,
-                &transcript,
-                state.transcript.auto_scroll,
-            );
-        });
+    show_transcript_toolbar(ui, snapshot, state, &transcript, clear_requested);
+    ui.add_space(6.0);
+    show_transcript_body(
+        ui,
+        snapshot.session,
+        snapshot.loading.is_some(),
+        snapshot.queued_windows,
+        &transcript,
+        state.transcript.auto_scroll,
+    );
 }
 
 fn show_transcript_toolbar(
@@ -370,54 +350,77 @@ fn show_transcript_toolbar(
         .copied_at
         .is_some_and(|at| at.elapsed() < Duration::from_millis(1_500));
     ui.horizontal_wrapped(|ui| {
-        ui.strong("Live Transcript");
-        ui.label(
-            RichText::new(format!("{} utterance(s)", snapshot.utterances.len()))
-                .small()
-                .color(StudioTheme::MUTED),
-        );
-        ui.separator();
-        ui.checkbox(&mut state.transcript.show_phonemes, "Show phonemes (IPA)");
-        ui.checkbox(&mut state.transcript.show_timestamps, "Timestamps");
-        ui.checkbox(&mut state.transcript.auto_scroll, "Auto-scroll");
-        ui.with_layout(
-            eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+        ui.strong("Transcript");
+        fixed_slot(
+            ui,
+            LIVE_COUNT_SLOT_WIDTH,
+            TOOLBAR_ROW_HEIGHT,
+            slot_ltr(),
             |ui| {
-                if ui
-                    .add_enabled(
-                        !snapshot.utterances.is_empty(),
-                        eframe::egui::Button::new("Clear"),
-                    )
-                    .clicked()
-                {
-                    *clear_requested = true;
-                }
-                let copy_label = if just_copied { "Copied!" } else { "Copy" };
-                let copy_fg = if just_copied {
-                    StudioTheme::SUCCESS
-                } else {
-                    StudioTheme::TEXT
-                };
-                if icon_label_button(
-                    ui,
-                    Icon::Copy,
-                    copy_label,
-                    copy_fg,
-                    Some(StudioTheme::PANEL),
-                    vec2(74.0, 22.0),
-                    !transcript.is_empty(),
-                )
-                .clicked()
-                {
-                    ui.ctx().copy_text(transcript.to_owned());
-                    state.copied_at = Some(Instant::now());
+                if !snapshot.utterances.is_empty() {
+                    ui.label(
+                        RichText::new(format_utterance_count(snapshot.utterances.len()))
+                            .monospace()
+                            .small()
+                            .color(StudioTheme::MUTED),
+                    );
                 }
             },
         );
+        ui.separator();
+        ui.checkbox(&mut state.transcript.show_phonemes, "Show IPA");
+        ui.checkbox(&mut state.transcript.show_timestamps, "Timestamps");
+        ui.checkbox(&mut state.transcript.auto_scroll, "Auto-scroll");
+        ui.with_layout(slot_rtl(), |ui| {
+            if ui
+                .add_enabled(
+                    !snapshot.utterances.is_empty(),
+                    eframe::egui::Button::new("Clear"),
+                )
+                .clicked()
+            {
+                *clear_requested = true;
+            }
+            let copy_label = if just_copied { "Copied" } else { "Copy" };
+            let copy_fg = if just_copied {
+                StudioTheme::SUCCESS
+            } else {
+                StudioTheme::TEXT
+            };
+            if icon_label_button(
+                ui,
+                Icon::Copy,
+                copy_label,
+                copy_fg,
+                Some(StudioTheme::PANEL_ALT),
+                vec2(COPY_BUTTON_WIDTH, 22.0),
+                !transcript.is_empty(),
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(transcript.to_owned());
+                state.copied_at = Some(Instant::now());
+            }
+        });
     });
 }
 
-fn show_transcript_body(ui: &mut Ui, session: SessionStatus, transcript: &str, auto_scroll: bool) {
+fn format_utterance_count(count: usize) -> String {
+    if count == 1 {
+        format!("{count:>3} line ")
+    } else {
+        format!("{count:>3} lines")
+    }
+}
+
+fn show_transcript_body(
+    ui: &mut Ui,
+    session: SessionStatus,
+    models_loading: bool,
+    queued_windows: usize,
+    transcript: &str,
+    auto_scroll: bool,
+) {
     Frame::new()
         .fill(StudioTheme::BG)
         .stroke(Stroke::new(1.0, StudioTheme::BORDER))
@@ -433,16 +436,16 @@ fn show_transcript_body(ui: &mut Ui, session: SessionStatus, transcript: &str, a
                     if transcript.is_empty() {
                         ui.add_space(12.0);
                         let placeholder = match session {
-                            SessionStatus::Idle => {
-                                "Click Start above and speak into your microphone. Recognized text will appear here so you can select and copy it directly."
+                            SessionStatus::Idle => "Press Start and speak into your microphone.",
+                            SessionStatus::Starting => "Opening microphone...",
+                            SessionStatus::Live if models_loading && queued_windows > 0 => {
+                                "Speech captured. Transcribing as soon as models finish loading..."
                             }
-                            SessionStatus::Starting => {
-                                "Loading models and preparing audio capture..."
+                            SessionStatus::Live if models_loading => {
+                                "Listening. Early speech is buffered while models load."
                             }
-                            SessionStatus::Live => {
-                                "Listening... speak into your microphone to see live transcription here."
-                            }
-                            SessionStatus::Draining => "Draining remaining captured audio...",
+                            SessionStatus::Live => "Listening...",
+                            SessionStatus::Draining => "Finishing queued audio...",
                         };
                         ui.label(RichText::new(placeholder).color(StudioTheme::MUTED));
                     } else {
@@ -512,6 +515,7 @@ pub fn format_transcript(
 mod tests {
     use super::*;
     use chrono::Utc;
+    use std::path::PathBuf;
 
     fn utterance(source: StudioSource, words: &str, phonemes: &str) -> TranscriptUtterance {
         TranscriptUtterance {
@@ -557,20 +561,53 @@ mod tests {
     }
 
     #[test]
-    fn model_display_reports_disk_readiness_before_start() {
-        let (label, color, _) =
-            resolve_model_display(&ModelStatus::Unknown, true, true, SessionStatus::Idle);
-        assert_eq!(label, "ready on disk");
-        assert_eq!(color, StudioTheme::SUCCESS);
+    fn model_issues_stay_quiet_when_models_are_healthy_and_report_failures() {
+        let healthy_diag = DiagnosticsInfo {
+            whisper_model: Ok(PathBuf::from("whisper")),
+            phone_model: Ok(PathBuf::from("phone")),
+            vad_present: true,
+            cuda_label: "CUDA".to_owned(),
+        };
+        let snapshot = LiveSnapshot {
+            session: SessionStatus::Live,
+            device: None,
+            whisper: ModelStatus::Ready { elapsed_ms: 1_000 },
+            phone: ModelStatus::Ready { elapsed_ms: 1_200 },
+            vad: ModelStatus::Ready { elapsed_ms: 20 },
+            loading: None,
+            queued_windows: 0,
+            levels: Vec::new(),
+            speech_active: false,
+            vad_probability: Some(0.1),
+            utterances: Vec::new(),
+        };
+        assert_eq!(
+            collect_model_issues(&snapshot, &healthy_diag, StudioMode::WordsAndPhonemes),
+            Vec::<(String, String)>::new()
+        );
 
-        let (label, color, _) =
-            resolve_model_display(&ModelStatus::Loading, true, true, SessionStatus::Starting);
-        assert_eq!(label, "loading...");
-        assert_eq!(color, StudioTheme::ACCENT);
+        let failed = LiveSnapshot {
+            whisper: ModelStatus::Failed("out of VRAM".to_owned()),
+            ..snapshot
+        };
+        let issues = collect_model_issues(&failed, &healthy_diag, StudioMode::WordsAndPhonemes);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].0.contains("Whisper failed"));
+    }
 
-        let (label, color, _) =
-            resolve_model_display(&ModelStatus::Unknown, false, true, SessionStatus::Idle);
-        assert_eq!(label, "missing");
-        assert_eq!(color, StudioTheme::DANGER);
+    #[test]
+    fn utterance_count_label_keeps_constant_width_across_singular_and_plural() {
+        assert_eq!(
+            format_utterance_count(1).len(),
+            format_utterance_count(2).len()
+        );
+        assert_eq!(
+            format_utterance_count(1).len(),
+            format_utterance_count(99).len()
+        );
+        assert_eq!(
+            format_utterance_count(1).len(),
+            format_utterance_count(100).len()
+        );
     }
 }

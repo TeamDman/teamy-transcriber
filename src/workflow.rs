@@ -31,6 +31,7 @@ use crate::media::WavMediaAdapter;
 use crate::media::apply_audio_profile;
 use crate::media::plan_time_chunks;
 use crate::native_whisper::cuda::CudaWhisperOptions;
+use crate::native_whisper::cuda::LoadProgressCallback;
 use crate::storage::RecordingStore;
 use crate::transcription::NativeWhisperBackend;
 use crate::transcription::NativeWhisperConfig;
@@ -193,13 +194,24 @@ impl TranscriptionSession {
 
     /// Eagerly load the resident Whisper weights and CUDA runtime.
     ///
-    /// This surfaces GPU/model load cost before live capture starts instead of
-    /// hiding it inside the first transcription window.
-    ///
     /// # Errors
     ///
     /// Returns an error when model assets are invalid or CUDA initialization fails.
     pub fn warm_up(&mut self, options: &TranscriptionOptions) -> Result<Duration> {
+        self.warm_up_with_progress(options, None)
+    }
+
+    /// Eagerly load the resident Whisper weights and CUDA runtime while
+    /// forwarding real loading progress updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when model assets are invalid or CUDA initialization fails.
+    pub fn warm_up_with_progress(
+        &mut self,
+        options: &TranscriptionOptions,
+        on_progress: Option<LoadProgressCallback>,
+    ) -> Result<Duration> {
         let config = NativeWhisperConfig {
             model_dir: options.model_dir.clone(),
             cuda: options.cuda,
@@ -224,7 +236,7 @@ impl TranscriptionSession {
             "Loading Whisper model..."
         );
         let started = Instant::now();
-        let result = backend.warm_up();
+        let result = backend.warm_up_with_progress(on_progress);
         let elapsed = started.elapsed();
         match result {
             Ok(()) => {

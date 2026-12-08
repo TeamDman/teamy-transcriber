@@ -5,6 +5,7 @@ use super::Buffer;
 use super::CudaDeviceIndex;
 use super::Device;
 use super::Linear;
+use super::LoadProgress;
 use super::Norm;
 use super::Weights;
 use anyhow::Result;
@@ -213,11 +214,32 @@ pub struct PhoneModel {
 impl PhoneModel {
     /// Load validated PhoneticXeus weights onto the requested CUDA device.
     pub fn load(model_dir: &PhoneModelDir, device: CudaDeviceIndex) -> Result<Self> {
+        Self::load_with_progress(model_dir, device, &mut |_| {})
+    }
+
+    /// Load validated PhoneticXeus weights while reporting fractional progress.
+    pub fn load_with_progress(
+        model_dir: &PhoneModelDir,
+        device: CudaDeviceIndex,
+        on_progress: &mut dyn FnMut(LoadProgress),
+    ) -> Result<Self> {
+        on_progress(LoadProgress {
+            fraction: 0.02,
+            stage: "reading vocabulary",
+        });
         PhoneticXeusConfigCodec::validate_file(&model_dir.join("config.json"))?;
         let (tokens, blank) =
             IpaVocabularyCodec::read(&model_dir.join("ipa_vocab.json"))?.into_decoder_tokens();
+        on_progress(LoadProgress {
+            fraction: 0.05,
+            stage: "initializing CUDA",
+        });
         let d = Device::new(device, false)?;
-        let mut w = Weights::open(model_dir, &d)?;
+        let mut w = Weights::open_with_progress(model_dir, &d, 0.08, 0.88, on_progress)?;
+        on_progress(LoadProgress {
+            fraction: 0.90,
+            stage: "binding layers",
+        });
         let mut frontend = Vec::new();
         let mut input = 1;
         for (i, (kernel, stride)) in [(10, 5), (3, 2), (3, 2), (3, 2), (3, 2), (2, 2), (2, 2)]
@@ -280,11 +302,22 @@ impl PhoneModel {
         let mut blocks = Vec::new();
         for i in 0..19 {
             blocks.push(Block::load(&mut w, &format!("model.encoder.encoders.{i}"))?);
+            if i % 4 == 3 {
+                let ratio = (i + 1) as f32 / 19.0;
+                on_progress(LoadProgress {
+                    fraction: 0.90 + 0.08 * ratio,
+                    stage: "binding layers",
+                });
+            }
         }
         let after = w.norm("model.encoder.after_norm", D)?;
         let ctc = w.linear("model.ctc.ctc_lo", D, VOCAB, true)?;
         let condition = w.linear("model.encoder.conditioning_layer", VOCAB, D, true)?;
         ensure!(w.0.is_empty(), "unrecognized phone model tensors");
+        on_progress(LoadProgress {
+            fraction: 1.0,
+            stage: "ready",
+        });
         Ok(Self {
             d,
             frontend,

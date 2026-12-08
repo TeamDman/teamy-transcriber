@@ -1,7 +1,11 @@
 //! Live waveform, level meters, VAD overlay, and captured-window queue.
 
+use super::fixed_slot;
+use super::format_dbfs;
+use super::format_vad_compact;
 use super::pill;
 use super::playback_controls;
+use super::slot_ltr;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::session::AudioWindowEntry;
 use crate::ui_egui::session::AudioWindowStatus;
@@ -75,12 +79,15 @@ pub fn show(
         }
     };
     show_device_line(ui, &snapshot, state);
-    queue_card(ui, snapshot.queue, snapshot.silent_secs);
+    ui.add_space(4.0);
+    queue_summary_row(ui, snapshot.queue, snapshot.silent_secs);
     ui.add_space(6.0);
     show_waveform(ui, &snapshot, state.show_vad);
     ui.add_space(4.0);
     show_level_meters(ui, &snapshot);
     ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
     ui.strong("Captured audio windows");
     show_window_table(ui, &snapshot.windows, player);
 }
@@ -89,7 +96,7 @@ struct WaveformSnapshot {
     device: Option<DeviceInfo>,
     levels: Vec<LevelSample>,
     queue: QueueStatus,
-    vad_probability: f32,
+    vad_probability: Option<f32>,
     speech_active: bool,
     silent_secs: f32,
     windows: Vec<(DateTime<Utc>, AudioWindowEntry)>,
@@ -145,27 +152,35 @@ fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
             ProgressBar::new(dbfs_fraction(peak))
                 .desired_width(180.0)
                 .fill(StudioTheme::level_color(peak))
-                .text(format!("Peak {peak:.1} dBFS")),
+                .text(RichText::new(format_dbfs("Peak", peak)).monospace().small()),
         );
         ui.add(
             ProgressBar::new(dbfs_fraction(rms))
                 .desired_width(180.0)
                 .fill(StudioTheme::ACCENT)
-                .text(format!("RMS {rms:.1} dBFS")),
+                .text(RichText::new(format_dbfs("RMS", rms)).monospace().small()),
         );
-        let vad_text = if snapshot.speech_active {
-            format!("SPEECH {:.0}%", snapshot.vad_probability * 100.0)
-        } else {
-            format!("quiet {:.0}%", snapshot.vad_probability * 100.0)
-        };
-        pill(ui, vad_text, probability_color(snapshot.vad_probability));
-        if snapshot.silent_secs >= 3.0 {
-            pill(
-                ui,
-                format!("MIC SILENT {:.1}s", snapshot.silent_secs),
-                StudioTheme::DANGER,
+        fixed_slot(ui, 104.0, 20.0, slot_ltr(), |ui| {
+            let vad_text = format_vad_compact(snapshot.speech_active, snapshot.vad_probability);
+            ui.label(
+                RichText::new(vad_text)
+                    .monospace()
+                    .small()
+                    .strong()
+                    .color(probability_color(snapshot.vad_probability.unwrap_or(0.0))),
             );
-        }
+        });
+        fixed_slot(ui, 148.0, 20.0, slot_ltr(), |ui| {
+            if snapshot.silent_secs >= 3.0 {
+                ui.label(
+                    RichText::new(format!("Mic silent {:4.1}s", snapshot.silent_secs))
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(StudioTheme::DANGER),
+                );
+            }
+        });
     });
 }
 
@@ -217,10 +232,10 @@ fn show_window_table(
                     ui.label(RichText::new(window.source.label()).small());
                 });
                 row.col(|ui| {
-                    ui.monospace(format!("{:.2}s", window.duration_secs));
+                    ui.monospace(format!("{:5.2}s", window.duration_secs));
                 });
                 row.col(|ui| {
-                    ui.monospace(format!("{:.0}", window.peak_dbfs));
+                    ui.monospace(format!("{:5.1}", window.peak_dbfs));
                 });
                 row.col(|ui| show_window_status(ui, &window.status));
                 row.col(|ui| {
@@ -249,7 +264,7 @@ fn show_window_status(ui: &mut Ui, status: &AudioWindowStatus) {
             pill(ui, "Transcribing", StudioTheme::ACCENT);
         }
         AudioWindowStatus::Done => {
-            pill(ui, "Done", StudioTheme::SUCCESS);
+            ui.label(RichText::new("Done").small().color(StudioTheme::MUTED));
         }
         AudioWindowStatus::Failed(error) => {
             pill(ui, "Failed", StudioTheme::DANGER).on_hover_text(error);
@@ -257,7 +272,7 @@ fn show_window_status(ui: &mut Ui, status: &AudioWindowStatus) {
     }
 }
 
-fn queue_card(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
+fn queue_summary_row(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
     let backlog_color = if queue.draining {
         StudioTheme::WARNING
     } else if queue.unprocessed_audio_secs >= 5.0 || queue.queued_windows >= 3 {
@@ -265,44 +280,53 @@ fn queue_card(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
     } else if queue.unprocessed_audio_secs > 0.0 || queue.queued_windows > 0 {
         StudioTheme::WARNING
     } else {
-        StudioTheme::SUCCESS
+        StudioTheme::MUTED
     };
-    eframe::egui::Frame::group(ui.style())
-        .fill(StudioTheme::PANEL_ALT)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Unprocessed audio");
-                pill(
-                    ui,
-                    format!(
-                        "{:.2}s · {} win",
-                        queue.unprocessed_audio_secs, queue.queued_windows
-                    ),
-                    backlog_color,
-                );
-                if queue.draining {
-                    pill(
-                        ui,
-                        format!("Draining · {} left", queue.remaining_windows),
-                        StudioTheme::WARNING,
-                    );
-                }
-                if silent_secs >= 3.0 {
-                    pill(ui, "MIC SILENT", StudioTheme::DANGER);
-                }
-            });
+    ui.horizontal_wrapped(|ui| {
+        fixed_slot(ui, 152.0, 20.0, slot_ltr(), |ui| {
             ui.label(
-                RichText::new(format!(
-                    "Unprocessed audio: {:.2}s   Queued windows: {}   Capture lag: {:.2}s   Draining: {}",
-                    queue.unprocessed_audio_secs,
-                    queue.queued_windows,
-                    queue.queued_capture_secs,
-                    if queue.draining { "yes" } else { "no" },
-                ))
-                .small()
-                .color(StudioTheme::MUTED),
+                RichText::new(format!("Unprocessed {:5.2}s", queue.unprocessed_audio_secs))
+                    .monospace()
+                    .small()
+                    .color(backlog_color),
             );
         });
+        fixed_slot(ui, 112.0, 20.0, slot_ltr(), |ui| {
+            ui.label(
+                RichText::new(format!("Queued {:>3}", queue.queued_windows))
+                    .monospace()
+                    .small()
+                    .color(backlog_color),
+            );
+        });
+        fixed_slot(ui, 148.0, 20.0, slot_ltr(), |ui| {
+            ui.label(
+                RichText::new(format!("Capture lag {:5.2}s", queue.queued_capture_secs))
+                    .monospace()
+                    .small()
+                    .color(StudioTheme::MUTED),
+            );
+        });
+        fixed_slot(ui, 140.0, 20.0, slot_ltr(), |ui| {
+            if queue.draining {
+                ui.label(
+                    RichText::new(format!("Draining ({:>3} left)", queue.remaining_windows))
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(StudioTheme::WARNING),
+                );
+            } else if silent_secs >= 3.0 {
+                ui.label(
+                    RichText::new(format!("Mic silent {silent_secs:4.1}s"))
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(StudioTheme::DANGER),
+                );
+            }
+        });
+    });
 }
 
 fn dbfs_fraction(dbfs: f32) -> f32 {
@@ -355,9 +379,9 @@ fn paint_waveform(painter: &Painter, rect: Rect, levels: &[LevelSample], show_va
         rect.left_top() + eframe::egui::vec2(8.0, 6.0),
         Align2::LEFT_TOP,
         if levels.is_empty() {
-            "Waiting for live audio…"
+            "Waiting for audio..."
         } else {
-            "last 15 s · peak waveform"
+            "Last 15 s"
         },
         FontId::proportional(11.0),
         StudioTheme::MUTED,

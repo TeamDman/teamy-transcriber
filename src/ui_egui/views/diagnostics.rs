@@ -68,10 +68,10 @@ pub fn show(
             if let Ok(data) = studio.lock() {
                 for (component, name) in [
                     (ModelComponent::Whisper, "Whisper"),
-                    (ModelComponent::Phone, "Phone"),
+                    (ModelComponent::Phone, "PhoneticXeus"),
                     (ModelComponent::Vad, "Silero VAD"),
                 ] {
-                    ui.label(format!("  {name}: {}", data.model(component).badge(name)));
+                    ui.label(format!("  {name}: {}", data.model(component).state_label()));
                 }
             }
         });
@@ -94,7 +94,7 @@ fn device_list(ui: &mut Ui, devices: &[InputDevice], show_ids: bool, empty: &str
         ui.horizontal_wrapped(|ui| {
             if device.is_default {
                 ui.label(
-                    RichText::new("DEFAULT")
+                    RichText::new("Default")
                         .small()
                         .strong()
                         .color(StudioTheme::ACCENT),

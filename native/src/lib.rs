@@ -35,6 +35,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
+/// Progress snapshot emitted while loading a native model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadProgress {
+    pub fraction: f32,
+    pub stage: &'static str,
+}
+
 #[derive(Clone, Debug, Facet)]
 pub struct Dims {
     pub audio: AudioDims,
@@ -136,7 +143,18 @@ impl Weights {
         values.clear();
         Ok(())
     }
+    #[cfg(test)]
     fn open(root: &Path, device: &Rc<Device>) -> Result<Self> {
+        Self::open_with_progress(root, device, 0.0, 1.0, &mut |_| {})
+    }
+
+    fn open_with_progress(
+        root: &Path,
+        device: &Rc<Device>,
+        start_fraction: f32,
+        end_fraction: f32,
+        on_progress: &mut dyn FnMut(LoadProgress),
+    ) -> Result<Self> {
         let single = root.join("model.safetensors");
         let index_path = root.join("model.safetensors.index.json");
         ensure!(
@@ -171,6 +189,26 @@ impl Weights {
             names.into_iter().map(|n| root.join(n)).collect()
         };
         ensure!(!paths.is_empty(), "model has no shards");
+        let mut total_bytes: u64 = 0;
+        for path in &paths {
+            total_bytes = total_bytes.saturating_add(std::fs::metadata(path)?.len());
+        }
+        let total_bytes = total_bytes.max(1);
+        let mut loaded_bytes: u64 = 0;
+        let mut last_percent: i32 = -1;
+        let mut emit_weight_progress = |bytes: u64| {
+            let ratio = (bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32;
+            let fraction = start_fraction + (end_fraction - start_fraction) * ratio;
+            let percent = (fraction * 100.0).round() as i32;
+            if percent != last_percent {
+                last_percent = percent;
+                on_progress(LoadProgress {
+                    fraction,
+                    stage: "loading weights",
+                });
+            }
+        };
+        emit_weight_progress(0);
         let mut weights = HashMap::new();
         // Bounded staging groups amortize allocation/transfer/synchronization
         // overhead. Large individual tensors get their own group. Subranges
@@ -201,6 +239,7 @@ impl Weights {
                     "unsupported dtype {:?} for {name}",
                     view.dtype()
                 );
+                let byte_len = view.data().len() as u64;
                 let len = view.data().len() / (view.dtype().bitsize() / 8);
                 if values.len() + len > GROUP_FLOATS {
                     Self::upload_group(&mut weights, device, &mut values, &mut entries)?;
@@ -223,6 +262,8 @@ impl Weights {
                     "non-finite weight {name}"
                 );
                 entries.push((name, view.shape().to_vec(), offset, len));
+                loaded_bytes = loaded_bytes.saturating_add(byte_len);
+                emit_weight_progress(loaded_bytes);
             }
         }
         ensure!(
@@ -230,6 +271,7 @@ impl Weights {
             "index references missing tensors"
         );
         Self::upload_group(&mut weights, device, &mut values, &mut entries)?;
+        emit_weight_progress(total_bytes);
         Ok(Self(weights))
     }
     fn take(&mut self, name: &str, shape: &[usize]) -> Result<Buffer> {
@@ -427,11 +469,32 @@ impl std::fmt::Debug for Engine {
 }
 impl Engine {
     pub fn load(root: &Path, device_index: CudaDeviceIndex, tf32: bool) -> Result<Self> {
+        Self::load_with_progress(root, device_index, tf32, &mut |_| {})
+    }
+
+    pub fn load_with_progress(
+        root: &Path,
+        device_index: CudaDeviceIndex,
+        tf32: bool,
+        on_progress: &mut dyn FnMut(LoadProgress),
+    ) -> Result<Self> {
+        on_progress(LoadProgress {
+            fraction: 0.02,
+            stage: "reading metadata",
+        });
         let dims: Dims = facet_json::from_slice(&std::fs::read(root.join("dims.json"))?)?;
         dims.validate()?;
+        on_progress(LoadProgress {
+            fraction: 0.05,
+            stage: "initializing CUDA",
+        });
         let device = Device::new(device_index, tf32)?;
-        let mut weights = Weights::open(root, &device)?;
+        let mut weights = Weights::open_with_progress(root, &device, 0.08, 0.88, on_progress)?;
         let d = dims.audio.n_audio_state;
+        on_progress(LoadProgress {
+            fraction: 0.90,
+            stage: "loading tokenizer",
+        });
         let tokenizer = tokenizers::Tokenizer::from_file(root.join("tokenizer.json"))
             .map_err(|e| anyhow!(e.to_string()))?;
         let id = |s: &str| {
@@ -473,6 +536,10 @@ impl Engine {
                 }
             }
         }
+        on_progress(LoadProgress {
+            fraction: 0.94,
+            stage: "binding layers",
+        });
         let allowed = device.upload(&allowed)?;
         let conv1 = (
             weights.take("model.encoder.conv1.weight", &[d, dims.audio.n_mels, 3])?,
@@ -504,6 +571,10 @@ impl Engine {
             .collect::<Result<Vec<_>>>()?;
         let encoder_norm = weights.norm("model.encoder.layer_norm", d)?;
         let decoder_norm = weights.norm("model.decoder.layer_norm", d)?;
+        on_progress(LoadProgress {
+            fraction: 0.97,
+            stage: "allocating workspace",
+        });
         let cache = (0..dims.text.n_text_layer)
             .map(|_| {
                 Ok(Cache {
@@ -516,6 +587,10 @@ impl Engine {
             .collect::<Result<Vec<_>>>()?;
         let work = Workspace::new(&device, &dims)?;
         device.sync()?;
+        on_progress(LoadProgress {
+            fraction: 1.0,
+            stage: "ready",
+        });
         Ok(Self {
             device,
             dims,

@@ -4,6 +4,7 @@ use crate::domain::TimeRange;
 use crate::domain::TranscriptProvenance;
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::native_whisper::cuda::CudaWhisperRuntime;
+use crate::native_whisper::cuda::LoadProgressCallback;
 use crate::native_whisper::model::MODEL_DIMS_FILE_NAME;
 use crate::native_whisper::model::MODEL_SAFETENSORS_FILE_NAME;
 use crate::native_whisper::model::MODEL_SAFETENSORS_INDEX_FILE_NAME;
@@ -301,15 +302,30 @@ impl NativeWhisperBackend {
     /// Returns an error when the model package is incomplete or CUDA cannot
     /// initialize on the selected device.
     pub fn warm_up(&self) -> Result<(), TranscriptionError> {
+        self.warm_up_with_progress(None)
+    }
+
+    /// Load model artifacts and the resident CUDA runtime while emitting
+    /// fractional progress updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model package is incomplete or CUDA cannot
+    /// initialize on the selected device.
+    pub fn warm_up_with_progress(
+        &self,
+        on_progress: Option<LoadProgressCallback>,
+    ) -> Result<(), TranscriptionError> {
         self.validate_model_configuration()?;
         let artifacts = self.model_artifacts()?;
         self.cuda_runtime
             .get_or_init(|| {
-                CudaWhisperRuntime::load(
+                CudaWhisperRuntime::load_with_progress(
                     artifacts.root.clone(),
                     self.config.cuda.device,
                     self.config.cuda.tf32,
                     self.config.cuda.batch_size,
+                    on_progress,
                 )
             })
             .as_ref()

@@ -2,38 +2,39 @@
 
 use crate::live_microphone::ModelComponent;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
-use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_button;
 use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::ModelStatus;
+use crate::ui_egui::session::OverallModelLoadProgress;
 use crate::ui_egui::session::QueueStatus;
 use crate::ui_egui::session::SessionController;
 use crate::ui_egui::session::SessionSettings;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::StudioMode;
 use crate::ui_egui::theme::StudioTheme;
-use eframe::egui::Align;
+use crate::ui_egui::views::fixed_slot;
+use crate::ui_egui::views::format_dbfs;
+use crate::ui_egui::views::format_percent_u8;
+use crate::ui_egui::views::format_vad_compact;
+use crate::ui_egui::views::slot_ltr;
 use eframe::egui::ComboBox;
-use eframe::egui::Frame;
-use eframe::egui::Layout;
-use eframe::egui::Margin;
 use eframe::egui::ProgressBar;
 use eframe::egui::RichText;
-use eframe::egui::Stroke;
 use eframe::egui::Ui;
 use eframe::egui::vec2;
 
 /// Fixed slot widths keep telemetry elements from shifting horizontally as
-/// values update between `idle`/`busy`, `quiet`/`SPEECH`, or multi-digit counts.
-pub const PEAK_BAR_WIDTH: f32 = 148.0;
-pub const RMS_BAR_WIDTH: f32 = 148.0;
-pub const VAD_SLOT_WIDTH: f32 = 96.0;
-pub const WHISPER_SLOT_WIDTH: f32 = 210.0;
-pub const QUEUE_SLOT_WIDTH: f32 = 186.0;
+/// values update between states or digit counts.
+pub const PEAK_BAR_WIDTH: f32 = 152.0;
+pub const RMS_BAR_WIDTH: f32 = 152.0;
+pub const VAD_SLOT_WIDTH: f32 = 104.0;
+pub const ACTIVITY_SLOT_WIDTH: f32 = 248.0;
+pub const QUEUE_SLOT_WIDTH: f32 = 156.0;
 pub const ALERT_SLOT_WIDTH: f32 = 148.0;
 const METER_ROW_HEIGHT: f32 = 20.0;
+const TRANSPORT_BUTTON_WIDTH: f32 = 112.0;
 
 /// Telemetry snapshot read once per frame before rendering controls.
 #[derive(Clone, Debug)]
@@ -41,11 +42,14 @@ struct ControlTelemetry {
     session: SessionStatus,
     peak_dbfs: f32,
     rms_dbfs: f32,
-    vad_probability: f32,
+    vad_probability: Option<f32>,
     speech_active: bool,
     silent_secs: f32,
     queue: QueueStatus,
-    whisper: ModelStatus,
+    loading: Option<OverallModelLoadProgress>,
+    transcribing: bool,
+    model_failure: Option<String>,
+    startup_notice: Option<String>,
     last_error: Option<String>,
 }
 
@@ -53,6 +57,12 @@ impl ControlTelemetry {
     fn read(session: &SessionController) -> Self {
         let data = session.lock();
         let latest = data.levels.back();
+        let model_failure = [&data.whisper, &data.phone, &data.vad]
+            .into_iter()
+            .find_map(|status| match status {
+                ModelStatus::Failed(error) => Some(error.clone()),
+                _ => None,
+            });
         Self {
             session: data.session,
             peak_dbfs: latest.map_or(-96.0, |sample| sample.peak_dbfs),
@@ -61,7 +71,10 @@ impl ControlTelemetry {
             speech_active: data.speech_active,
             silent_secs: data.silent_secs,
             queue: data.queue,
-            whisper: data.whisper.clone(),
+            loading: data.overall_loading_progress(),
+            transcribing: data.is_transcribing(),
+            model_failure,
+            startup_notice: data.startup_notice.clone(),
             last_error: data.last_error.clone(),
         }
     }
@@ -73,21 +86,18 @@ pub fn show(
     settings: &mut SessionSettings,
     devices: &mut DeviceInventory,
     session: &mut SessionController,
-    cuda: CudaWhisperOptions,
 ) {
     let telemetry = ControlTelemetry::read(session);
-    Frame::new()
-        .fill(StudioTheme::PANEL)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
-        .inner_margin(Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            show_session_controls(ui, settings, devices, session, &telemetry);
-            ui.add_space(4.0);
-            show_meters(ui, &telemetry, cuda);
-            if let Some(error) = &telemetry.last_error {
-                ui.colored_label(StudioTheme::DANGER, error);
-            }
-        });
+    show_session_controls(ui, settings, devices, session, &telemetry);
+    ui.add_space(4.0);
+    show_meters(ui, &telemetry);
+    if let Some(error) = &telemetry.last_error {
+        ui.add_space(2.0);
+        ui.colored_label(StudioTheme::DANGER, error);
+    } else if let Some(notice) = &telemetry.startup_notice {
+        ui.add_space(2.0);
+        ui.colored_label(StudioTheme::WARNING, notice);
+    }
 }
 
 fn show_session_controls(
@@ -120,9 +130,8 @@ fn show_device_selectors(
     devices: &mut DeviceInventory,
 ) {
     ui.label(
-        RichText::new("MIC")
+        RichText::new("Microphone")
             .small()
-            .strong()
             .color(StudioTheme::MUTED),
     );
     ComboBox::from_id_salt("studio-mic")
@@ -187,7 +196,7 @@ fn show_transport_controls(
         label,
         StudioTheme::BG,
         Some(fill),
-        vec2(102.0, 24.0),
+        vec2(TRANSPORT_BUTTON_WIDTH, 24.0),
         !draining,
     )
     .clicked()
@@ -198,7 +207,7 @@ fn show_transport_controls(
             session.lock().last_error = Some(error);
         }
     }
-    if !running {
+    ui.add_enabled_ui(!running, |ui| {
         ComboBox::from_id_salt("studio-chunk")
             .width(90.0)
             .selected_text(format!("{} ms", settings.chunk_ms.get()))
@@ -213,17 +222,17 @@ fn show_transport_controls(
                     }
                 }
             });
-    }
+    });
 }
 
-fn show_meters(ui: &mut Ui, telemetry: &ControlTelemetry, cuda: CudaWhisperOptions) {
+fn show_meters(ui: &mut Ui, telemetry: &ControlTelemetry) {
     ui.horizontal_wrapped(|ui| {
         ui.add(
             ProgressBar::new(dbfs_fraction(telemetry.peak_dbfs))
                 .desired_width(PEAK_BAR_WIDTH)
                 .fill(StudioTheme::level_color(telemetry.peak_dbfs))
                 .text(
-                    RichText::new(format!("Peak {:5.1} dBFS", telemetry.peak_dbfs))
+                    RichText::new(format_dbfs("Peak", telemetry.peak_dbfs))
                         .monospace()
                         .small(),
                 ),
@@ -233,13 +242,13 @@ fn show_meters(ui: &mut Ui, telemetry: &ControlTelemetry, cuda: CudaWhisperOptio
                 .desired_width(RMS_BAR_WIDTH)
                 .fill(StudioTheme::ACCENT)
                 .text(
-                    RichText::new(format!("RMS  {:5.1} dBFS", telemetry.rms_dbfs))
+                    RichText::new(format_dbfs("RMS", telemetry.rms_dbfs))
                         .monospace()
                         .small(),
                 ),
         );
-        fixed_slot(ui, VAD_SLOT_WIDTH, |ui| {
-            let vad = format_vad_slot(telemetry.speech_active, telemetry.vad_probability);
+        fixed_slot(ui, VAD_SLOT_WIDTH, METER_ROW_HEIGHT, slot_ltr(), |ui| {
+            let vad = format_vad_compact(telemetry.speech_active, telemetry.vad_probability);
             ui.label(RichText::new(vad).monospace().small().strong().color(
                 if telemetry.speech_active {
                     StudioTheme::SPEECH
@@ -249,44 +258,30 @@ fn show_meters(ui: &mut Ui, telemetry: &ControlTelemetry, cuda: CudaWhisperOptio
             ));
         });
         ui.separator();
-        fixed_slot(ui, WHISPER_SLOT_WIDTH, |ui| {
-            let label = format_whisper_slot(&telemetry.whisper, cuda);
-            let response = ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .small()
-                    .color(model_color(&telemetry.whisper)),
-            );
-            if let ModelStatus::Failed(error) = &telemetry.whisper {
-                response.on_hover_text(error);
+        fixed_slot(
+            ui,
+            ACTIVITY_SLOT_WIDTH,
+            METER_ROW_HEIGHT,
+            slot_ltr(),
+            |ui| {
+                show_activity_slot(ui, telemetry);
+            },
+        );
+        fixed_slot(ui, QUEUE_SLOT_WIDTH, METER_ROW_HEIGHT, slot_ltr(), |ui| {
+            if let Some(queue_text) = format_queue_slot(telemetry.queue) {
+                ui.label(
+                    RichText::new(queue_text)
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(queue_color(telemetry.queue)),
+                );
             }
         });
-        ui.separator();
-        fixed_slot(ui, QUEUE_SLOT_WIDTH, |ui| {
-            let queue_color = queue_color(telemetry.queue);
-            ui.label(
-                RichText::new(format_queue_slot(telemetry.queue))
-                    .monospace()
-                    .small()
-                    .strong()
-                    .color(queue_color),
-            );
-        });
-        fixed_slot(ui, ALERT_SLOT_WIDTH, |ui| {
-            if telemetry.queue.draining {
+        fixed_slot(ui, ALERT_SLOT_WIDTH, METER_ROW_HEIGHT, slot_ltr(), |ui| {
+            if telemetry.silent_secs >= 3.0 {
                 ui.label(
-                    RichText::new(format!(
-                        "DRAIN {:>3} win",
-                        telemetry.queue.remaining_windows
-                    ))
-                    .monospace()
-                    .small()
-                    .strong()
-                    .color(StudioTheme::WARNING),
-                );
-            } else if telemetry.silent_secs >= 3.0 {
-                ui.label(
-                    RichText::new(format!("MIC SILENT {:4.1}s", telemetry.silent_secs))
+                    RichText::new(format!("Mic silent {:4.1}s", telemetry.silent_secs))
                         .monospace()
                         .small()
                         .strong()
@@ -297,41 +292,54 @@ fn show_meters(ui: &mut Ui, telemetry: &ControlTelemetry, cuda: CudaWhisperOptio
     });
 }
 
-fn fixed_slot(ui: &mut Ui, width: f32, add_contents: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(
-        vec2(width, METER_ROW_HEIGHT),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_width(width);
-            ui.set_max_width(width);
-            add_contents(ui);
-        },
-    );
-}
-
-fn format_vad_slot(speech_active: bool, vad_probability: f32) -> String {
-    let pct = (vad_probability * 100.0).clamp(0.0, 100.0);
-    if speech_active {
-        format!("SPEECH {pct:3.0}%")
-    } else {
-        format!("quiet  {pct:3.0}%")
+fn show_activity_slot(ui: &mut Ui, telemetry: &ControlTelemetry) {
+    if let Some(loading) = &telemetry.loading {
+        ui.add(
+            ProgressBar::new(loading.fraction())
+                .desired_width(88.0)
+                .fill(StudioTheme::ACCENT),
+        );
+        ui.label(
+            RichText::new(format_percent_u8(loading.percent()))
+                .monospace()
+                .small()
+                .strong()
+                .color(StudioTheme::ACCENT),
+        );
+        ui.label(
+            RichText::new("Loading models")
+                .small()
+                .color(StudioTheme::MUTED),
+        )
+        .on_hover_text(&loading.stage_label);
+    } else if let Some(error) = &telemetry.model_failure {
+        ui.label(
+            RichText::new("Model error")
+                .small()
+                .strong()
+                .color(StudioTheme::DANGER),
+        )
+        .on_hover_text(error);
+    } else if telemetry.transcribing {
+        ui.label(
+            RichText::new("Transcribing...")
+                .small()
+                .color(StudioTheme::ACCENT),
+        );
     }
 }
 
-fn format_whisper_slot(status: &ModelStatus, cuda: CudaWhisperOptions) -> String {
-    format!(
-        "Whisper {:<10} ({}/{})",
-        status.compact_state(),
-        cuda.device,
-        cuda.batch_size
-    )
-}
-
-fn format_queue_slot(queue: QueueStatus) -> String {
-    format!(
-        "Queue: {:5.2}s ({:>3} win)",
-        queue.unprocessed_audio_secs, queue.queued_windows
-    )
+fn format_queue_slot(queue: QueueStatus) -> Option<String> {
+    if queue.draining {
+        Some(format!("Draining ({:>3} left)", queue.remaining_windows))
+    } else if queue.queued_windows > 0 || queue.unprocessed_audio_secs > 0.0 {
+        Some(format!(
+            "Queue {:5.1}s ({:>3})",
+            queue.unprocessed_audio_secs, queue.queued_windows
+        ))
+    } else {
+        None
+    }
 }
 
 fn dbfs_fraction(dbfs: f32) -> f32 {
@@ -347,15 +355,6 @@ fn queue_color(queue: QueueStatus) -> eframe::egui::Color32 {
         StudioTheme::WARNING
     } else {
         StudioTheme::SUCCESS
-    }
-}
-
-fn model_color(status: &ModelStatus) -> eframe::egui::Color32 {
-    match status {
-        ModelStatus::Ready { .. } | ModelStatus::Idle => StudioTheme::SUCCESS,
-        ModelStatus::Loading | ModelStatus::Transcribing => StudioTheme::ACCENT,
-        ModelStatus::Failed(_) => StudioTheme::DANGER,
-        ModelStatus::Unknown => StudioTheme::MUTED,
     }
 }
 
@@ -397,18 +396,20 @@ mod tests {
     }
 
     #[test]
-    fn whisper_and_vad_slot_labels_have_constant_character_widths() {
-        let cuda = CudaWhisperOptions::default();
-        let idle = format_whisper_slot(&ModelStatus::Idle, cuda);
-        let busy = format_whisper_slot(&ModelStatus::Transcribing, cuda);
-        let loading = format_whisper_slot(&ModelStatus::Loading, cuda);
-        let ready = format_whisper_slot(&ModelStatus::Ready { elapsed_ms: 1200 }, cuda);
-        assert_eq!(idle.len(), busy.len());
-        assert_eq!(idle.len(), loading.len());
-        assert_eq!(idle.len(), ready.len());
-
-        let quiet = format_vad_slot(false, 0.0);
-        let speech = format_vad_slot(true, 1.0);
-        assert_eq!(quiet.len(), speech.len());
+    fn queue_slot_hides_when_empty_and_keeps_fixed_width_when_active() {
+        assert_eq!(format_queue_slot(QueueStatus::default()), None);
+        let one = format_queue_slot(QueueStatus {
+            unprocessed_audio_secs: 1.2,
+            queued_windows: 1,
+            ..QueueStatus::default()
+        })
+        .unwrap();
+        let many = format_queue_slot(QueueStatus {
+            unprocessed_audio_secs: 12.4,
+            queued_windows: 42,
+            ..QueueStatus::default()
+        })
+        .unwrap();
+        assert_eq!(one.len(), many.len());
     }
 }

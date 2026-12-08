@@ -1,5 +1,6 @@
 //! Dark studio palette and `egui` style used by every view.
 
+use crate::ui_egui::fonts;
 use eframe::egui::Color32;
 use eframe::egui::Context;
 use eframe::egui::FontFamily;
@@ -24,11 +25,12 @@ impl StudioTheme {
     pub const SUCCESS: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x8a);
     pub const WARNING: Color32 = Color32::from_rgb(0xe0, 0xa8, 0x3e);
     pub const DANGER: Color32 = Color32::from_rgb(0xe0, 0x5c, 0x5c);
-    pub const SPEECH: Color32 = Color32::from_rgb(0xb4, 0x8c, 0xf0);
+    pub const SPEECH: Color32 = Color32::from_rgb(0xf2, 0xb9, 0x4b);
     pub const WAVE: Color32 = Color32::from_rgb(0x4c, 0xc9, 0xf0);
 
     /// Install the studio visuals and typography.
     pub fn apply(context: &Context) {
+        fonts::configure_studio_fonts(context);
         let mut visuals = Visuals::dark();
         visuals.override_text_color = Some(Self::TEXT);
         visuals.panel_fill = Self::PANEL;

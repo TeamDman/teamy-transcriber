@@ -6,6 +6,7 @@ use crate::domain::Command;
 use crate::domain::RecordingId;
 use crate::domain::SourceAsset;
 use crate::media::AudioProfile;
+use crate::native_whisper::cuda::LoadProgressCallback;
 use crate::paths::PhoneModelDir;
 #[cfg(test)]
 use crate::paths::PhoneModelDirSelection;
@@ -31,7 +32,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
+use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 use std::time::Instant;
@@ -53,6 +56,7 @@ use saved_window::SavedWindow;
 pub use telemetry::LiveTelemetryEvent;
 pub use telemetry::LiveTelemetrySink;
 pub use telemetry::ModelComponent;
+pub use telemetry::ModelLoadProgress;
 pub use telemetry::ModelLoadStage;
 pub use telemetry::SharedVadLevel;
 use transcript_file::TranscriptFile;
@@ -132,7 +136,16 @@ pub(crate) fn transcribe(
     )
 }
 
+struct LoadedModels {
+    session: TranscriptionSession,
+    phone_model: Option<teamy_whisper_native::phones::PhoneModel>,
+}
+
 /// Run a live capture/transcription session with optional telemetry.
+///
+/// Audio capture starts immediately while Silero VAD, Whisper, and `PhoneticXeus`
+/// load asynchronously in parallel. Speech captured before models finish loading
+/// is buffered in the session queue and transcribed automatically once ready.
 ///
 /// This is the entry point used by the `egui` front end through
 /// [`LiveTranscriptionOptions::telemetry`].
@@ -142,7 +155,7 @@ pub(crate) fn transcribe(
 /// Returns an error when capture, model loading, transcription, or output fails.
 #[expect(
     clippy::too_many_lines,
-    reason = "the live session keeps model warm-up, capture, output routing, and telemetry ordering visible in one place"
+    reason = "the live session keeps parallel model loading, capture, output routing, and telemetry ordering visible in one place"
 )]
 pub fn run_live_session(
     store: &RecordingStore,
@@ -155,47 +168,6 @@ pub fn run_live_session(
 ) -> Result<()> {
     let telemetry = options.telemetry.as_ref();
     let show_source = captures.len() > 1;
-    // Both sources use this session and the same resident phone model.
-    let mut session = TranscriptionSession::default();
-    let phone_model = load_phone_model(recognition.phone_model_dir(), telemetry)?;
-    let detector = load_detector(model_dir, telemetry)?;
-    if recognition.includes_words() {
-        telemetry::emit(
-            telemetry,
-            LiveTelemetryEvent::ModelStage {
-                component: ModelComponent::Whisper,
-                stage: ModelLoadStage::Loading,
-            },
-        );
-        let options = TranscriptionOptions {
-            cuda: options.cuda,
-            model_dir: model_dir.to_path_buf(),
-            max_decode_tokens: 448,
-            chunk_duration_us: None,
-            profile: AudioProfile::Original,
-        };
-        match session.warm_up(&options) {
-            Ok(elapsed) => telemetry::emit(
-                telemetry,
-                LiveTelemetryEvent::ModelStage {
-                    component: ModelComponent::Whisper,
-                    stage: ModelLoadStage::Ready {
-                        elapsed_ms: elapsed_millis(elapsed),
-                    },
-                },
-            ),
-            Err(error) => {
-                telemetry::emit(
-                    telemetry,
-                    LiveTelemetryEvent::ModelStage {
-                        component: ModelComponent::Whisper,
-                        stage: ModelLoadStage::Failed(format!("{error:#}")),
-                    },
-                );
-                return Err(error);
-            }
-        }
-    }
     let persist_windows = !recognition.is_monitor_only() || options.keep_recording;
     let mut transcript_file = options
         .transcript_file
@@ -208,195 +180,310 @@ pub fn run_live_session(
         } else {
             (TranscriptStream::Unnumbered, TranscriptStream::Unnumbered)
         };
-    // Capture stops on cancellation while recognition drains saved windows.
+    // Capture starts immediately while models load concurrently; cancellation
+    // stops capture while recognition drains saved windows.
     let result = TranscriptOutput::run(output, options.inactivity, cancellation, |output| {
-        pipeline(store, options, detector.as_ref(), persist_windows, cancellation, captures, |window, queue| {
-            let id = window.id;
-            let source = window.source;
-            let started_at = window.started_at;
-            let duration_ms = window.duration_ms;
-            let peak_dbfs = window.peak_dbfs;
-            let wav_path = window.wav_path.clone();
-            let speaker = show_source.then(|| TranscriptSpeaker::from(source));
-            let mut words = Vec::new();
-            let mut phonemes = Vec::new();
-            let mut emit = |kind: EmitKind, stream: TranscriptStream, text: &str, elapsed: TimeDelta| -> Result<()> {
-                if show_source && text.trim().is_empty() {
-                    return Ok(());
-                }
-                if !text.trim().is_empty() {
-                    match kind {
-                        EmitKind::Words => words.push((elapsed, text.to_owned())),
-                        EmitKind::Phonemes => phonemes.push((elapsed, text.to_owned())),
-                    }
-                }
-                if speaker.is_some() || transcript_file.is_some() {
-                    let started_at = started_at
-                        .checked_add_signed(elapsed)
-                        .ok_or_else(|| eyre::eyre!("transcript timestamp exceeds the supported range"))?;
-                    if let Some(file) = &mut transcript_file {
-                        file.write_entry(started_at, speaker, stream, text)?;
-                    }
-                    if let Some(speaker) = speaker {
-                        output.write_sourced_line(started_at, speaker, stream, TranscriptText::new(text))?;
+        std::thread::scope(|vad_scope| {
+            let detector_states = spawn_vad_loader(vad_scope, captures.len(), model_dir, telemetry);
+            pipeline_with_setup(
+                store,
+                options,
+                detector_states,
+                persist_windows,
+                cancellation,
+                captures,
+                || load_recognition_models(model_dir, recognition, options, telemetry),
+                |models, window, queue| {
+                let id = window.id;
+                let source = window.source;
+                let started_at = window.started_at;
+                let duration_ms = window.duration_ms;
+                let peak_dbfs = window.peak_dbfs;
+                let wav_path = window.wav_path.clone();
+                let speaker = show_source.then(|| TranscriptSpeaker::from(source));
+                let mut words = Vec::new();
+                let mut phonemes = Vec::new();
+                let mut emit = |kind: EmitKind, stream: TranscriptStream, text: &str, elapsed: TimeDelta| -> Result<()> {
+                    if show_source && text.trim().is_empty() {
                         return Ok(());
                     }
-                }
-                output.write_line(stream, TranscriptText::new(text))?;
-                Ok(())
-            };
-            telemetry::emit(
-                telemetry,
-                LiveTelemetryEvent::WindowTranscribing {
-                    recording_id: id,
-                    source,
-                    queued_windows: queue.queued_windows,
-                    unprocessed_secs: queue.unprocessed_secs,
-                },
-            );
-            let mut phones_ms = None;
-            let mut whisper_ms = None;
-            let run = (|| -> Result<()> {
-                if !recognition.is_monitor_only() {
-                    let audio = prepare_recording(store, id)?;
-                    if let Some(model) = &phone_model {
-                        telemetry::emit(
-                            telemetry,
-                            LiveTelemetryEvent::ModelStage {
-                                component: ModelComponent::Phone,
-                                stage: ModelLoadStage::Transcribing { recording_id: id },
-                            },
-                        );
-                        let started = Instant::now();
-                        let chunks = crate::phone_runtime::recognize_wav(model, &audio.normalized_path, None)?;
-                        phones_ms = Some(elapsed_millis(started.elapsed()));
-                        telemetry::emit(
-                            telemetry,
-                            LiveTelemetryEvent::ModelStage {
-                                component: ModelComponent::Phone,
-                                stage: ModelLoadStage::Idle,
-                            },
-                        );
-                        std::fs::write(
-                            store.recording_dir(id).join("phones.json"),
-                            facet_json::to_string_pretty(&chunks)?,
-                        )?;
-                        for chunk in chunks {
-                            if !chunk.ipa.is_empty() {
-                                emit(EmitKind::Phonemes, phoneme_stream, &chunk.ipa, TimeDelta::milliseconds(i64::try_from(chunk.start_ms)?))?;
+                    if !text.trim().is_empty() {
+                        match kind {
+                            EmitKind::Words => words.push((elapsed, text.to_owned())),
+                            EmitKind::Phonemes => phonemes.push((elapsed, text.to_owned())),
+                        }
+                    }
+                    if speaker.is_some() || transcript_file.is_some() {
+                        let started_at = started_at
+                            .checked_add_signed(elapsed)
+                            .ok_or_else(|| eyre::eyre!("transcript timestamp exceeds the supported range"))?;
+                        if let Some(file) = &mut transcript_file {
+                            file.write_entry(started_at, speaker, stream, text)?;
+                        }
+                        if let Some(speaker) = speaker {
+                            output.write_sourced_line(started_at, speaker, stream, TranscriptText::new(text))?;
+                            return Ok(());
+                        }
+                    }
+                    output.write_line(stream, TranscriptText::new(text))?;
+                    Ok(())
+                };
+                telemetry::emit(
+                    telemetry,
+                    LiveTelemetryEvent::WindowTranscribing {
+                        recording_id: id,
+                        source,
+                        queued_windows: queue.queued_windows,
+                        unprocessed_secs: queue.unprocessed_secs,
+                    },
+                );
+                let mut phones_ms = None;
+                let mut whisper_ms = None;
+                let run = (|| -> Result<()> {
+                    if !recognition.is_monitor_only() {
+                        let audio = prepare_recording(store, id)?;
+                        if let Some(model) = &models.phone_model {
+                            telemetry::emit(
+                                telemetry,
+                                LiveTelemetryEvent::ModelStage {
+                                    component: ModelComponent::Phone,
+                                    stage: ModelLoadStage::Transcribing { recording_id: id },
+                                },
+                            );
+                            let started = Instant::now();
+                            let chunks = crate::phone_runtime::recognize_wav(model, &audio.normalized_path, None)?;
+                            phones_ms = Some(elapsed_millis(started.elapsed()));
+                            telemetry::emit(
+                                telemetry,
+                                LiveTelemetryEvent::ModelStage {
+                                    component: ModelComponent::Phone,
+                                    stage: ModelLoadStage::Idle,
+                                },
+                            );
+                            std::fs::write(
+                                store.recording_dir(id).join("phones.json"),
+                                facet_json::to_string_pretty(&chunks)?,
+                            )?;
+                            for chunk in chunks {
+                                if !chunk.ipa.is_empty() {
+                                    emit(EmitKind::Phonemes, phoneme_stream, &chunk.ipa, TimeDelta::milliseconds(i64::try_from(chunk.start_ms)?))?;
+                                }
+                            }
+                        }
+                        if recognition.includes_words() {
+                            telemetry::emit(
+                                telemetry,
+                                LiveTelemetryEvent::ModelStage {
+                                    component: ModelComponent::Whisper,
+                                    stage: ModelLoadStage::Transcribing { recording_id: id },
+                                },
+                            );
+                            let started = Instant::now();
+                            let report = models.session.transcribe(
+                                store,
+                                id,
+                                TranscriptionOptions {
+                                    cuda: options.cuda,
+                                    model_dir: model_dir.to_path_buf(),
+                                    max_decode_tokens: 448,
+                                    chunk_duration_us: None,
+                                    profile: AudioProfile::Original,
+                                },
+                                None,
+                                None,
+                            )?;
+                            whisper_ms = Some(elapsed_millis(started.elapsed()));
+                            telemetry::emit(
+                                telemetry,
+                                LiveTelemetryEvent::ModelStage {
+                                    component: ModelComponent::Whisper,
+                                    stage: ModelLoadStage::Idle,
+                                },
+                            );
+                            for chunk in report.chunks {
+                                let text = chunk.text.trim();
+                                if options.inactivity.is_none() || !text.is_empty() {
+                                    emit(EmitKind::Words, word_stream, text, TimeDelta::microseconds(i64::try_from(chunk.source_range.start_us)?))?;
+                                }
                             }
                         }
                     }
-                    if recognition.includes_words() {
+                    output.finish_chunk();
+                    Ok(())
+                })();
+                drop(emit);
+                match &run {
+                    Ok(()) => {
+                        let words_count = words.len();
                         telemetry::emit(
                             telemetry,
-                            LiveTelemetryEvent::ModelStage {
-                                component: ModelComponent::Whisper,
-                                stage: ModelLoadStage::Transcribing { recording_id: id },
+                            LiveTelemetryEvent::WindowTranscribed {
+                                recording_id: id,
+                                source,
+                                started_at,
+                                duration_ms,
+                                phones_ms,
+                                whisper_ms,
+                                words,
+                                phonemes,
+                                wav_path,
+                                retained: options.keep_recording,
+                                queued_windows: queue.queued_windows,
+                                unprocessed_secs: queue.unprocessed_secs,
                             },
                         );
-                        let started = Instant::now();
-                        let report = session.transcribe(
-                            store,
-                            id,
-                            TranscriptionOptions {
-                                cuda: options.cuda,
-                                model_dir: model_dir.to_path_buf(),
-                                max_decode_tokens: 448,
-                                chunk_duration_us: None,
-                                profile: AudioProfile::Original,
-                            },
-                            None,
-                            None,
-                        )?;
-                        whisper_ms = Some(elapsed_millis(started.elapsed()));
-                        telemetry::emit(
-                            telemetry,
-                            LiveTelemetryEvent::ModelStage {
-                                component: ModelComponent::Whisper,
-                                stage: ModelLoadStage::Idle,
-                            },
-                        );
-                        for chunk in report.chunks {
-                            let text = chunk.text.trim();
-                            if options.inactivity.is_none() || !text.is_empty() {
-                                emit(EmitKind::Words, word_stream, text, TimeDelta::microseconds(i64::try_from(chunk.source_range.start_us)?))?;
-                            }
-                        }
-                    }
-                }
-                output.finish_chunk();
-                Ok(())
-            })();
-            drop(emit);
-            match &run {
-                Ok(()) => {
-                    let words_count = words.len();
-                    telemetry::emit(
-                        telemetry,
-                        LiveTelemetryEvent::WindowTranscribed {
-                            recording_id: id,
-                            source,
-                            started_at,
-                            duration_ms,
-                            phones_ms,
-                            whisper_ms,
-                            words,
-                            phonemes,
-                            wav_path,
-                            retained: options.keep_recording,
-                            queued_windows: queue.queued_windows,
-                            unprocessed_secs: queue.unprocessed_secs,
-                        },
-                    );
-                    tracing::debug!(
-                        source = source.name(),
-                        recording_id = %id,
-                        duration_ms,
-                        peak_dbfs = %format!("{peak_dbfs:.1}"),
-                        phones_ms = ?phones_ms,
-                        whisper_ms = ?whisper_ms,
-                        words_count,
-                        unprocessed_secs = %format!("{:.1}", queue.unprocessed_secs),
-                        queued_windows = queue.queued_windows,
-                        "Transcribed live audio window"
-                    );
-                    if let Some(drain) = queue.draining {
                         tracing::debug!(
-                            window_index = drain.index,
-                            window_count = drain.total,
-                            window_duration_ms = duration_ms,
+                            source = source.name(),
+                            recording_id = %id,
+                            duration_ms,
+                            peak_dbfs = %format!("{peak_dbfs:.1}"),
                             phones_ms = ?phones_ms,
                             whisper_ms = ?whisper_ms,
-                            peak_dbfs = %format!("{peak_dbfs:.1}"),
-                            "Draining window {}/{}...",
-                            drain.index,
-                            drain.total
+                            words_count,
+                            unprocessed_secs = %format!("{:.1}", queue.unprocessed_secs),
+                            queued_windows = queue.queued_windows,
+                            "Transcribed live audio window"
+                        );
+                        if let Some(drain) = queue.draining {
+                            tracing::debug!(
+                                window_index = drain.index,
+                                window_count = drain.total,
+                                window_duration_ms = duration_ms,
+                                phones_ms = ?phones_ms,
+                                whisper_ms = ?whisper_ms,
+                                peak_dbfs = %format!("{peak_dbfs:.1}"),
+                                "Draining window {}/{}...",
+                                drain.index,
+                                drain.total
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        telemetry::emit(
+                            telemetry,
+                            LiveTelemetryEvent::WindowFailed {
+                                recording_id: id,
+                                source,
+                                error: format!("{error:#}"),
+                                wav_path,
+                            },
                         );
                     }
                 }
-                Err(error) => {
-                    telemetry::emit(
-                        telemetry,
-                        LiveTelemetryEvent::WindowFailed {
-                            recording_id: id,
-                            source,
-                            error: format!("{error:#}"),
-                            wav_path,
-                        },
-                    );
-                }
-            }
-            run.wrap_err_with(|| match recognition {
-                Recognition::Words => recovery(id),
-                Recognition::Phonemes(_) => format!("Phone recording {id} retained. Retry with teamy-transcriber phones <saved-source-wav> --model-dir <phone-model-folder>."),
-                Recognition::WordsAndPhonemes(_) => format!("{} To retry phones, use teamy-transcriber phones <saved-source-wav> --model-dir <phone-model-folder>.", recovery(id)),
-                Recognition::MonitorOnly => format!("Monitor-only recording {id} was retained."),
-            })
-        }).wrap_err("live transcription stopped; failed or unprocessed windows remain available through recording list")
+                run.wrap_err_with(|| match recognition {
+                    Recognition::Words => recovery(id),
+                    Recognition::Phonemes(_) => format!("Phone recording {id} retained. Retry with teamy-transcriber phones <saved-source-wav> --model-dir <phone-model-folder>."),
+                    Recognition::WordsAndPhonemes(_) => format!("{} To retry phones, use teamy-transcriber phones <saved-source-wav> --model-dir <phone-model-folder>.", recovery(id)),
+                    Recognition::MonitorOnly => format!("Monitor-only recording {id} was retained."),
+                })
+            },
+        )
+        })
+        .wrap_err("live transcription stopped; failed or unprocessed windows remain available through recording list")
     });
     telemetry::emit(telemetry, LiveTelemetryEvent::SessionStopped);
     result
+}
+
+fn load_recognition_models(
+    model_dir: &WhisperModelDir,
+    recognition: &Recognition,
+    options: &LiveTranscriptionOptions,
+    telemetry: Option<&LiveTelemetrySink>,
+) -> Result<LoadedModels> {
+    let mut session = TranscriptionSession::default();
+    if recognition.includes_words() && recognition.includes_phonemes() {
+        let mut whisper_result = None;
+        let mut phone_result = None;
+        std::thread::scope(|scope| {
+            let whisper_thread = scope.spawn(|| {
+                let mut whisper_session = TranscriptionSession::default();
+                let outcome =
+                    load_whisper_model(&mut whisper_session, model_dir, options, telemetry);
+                outcome.map(|()| whisper_session)
+            });
+            phone_result = Some(load_phone_model(recognition.phone_model_dir(), telemetry));
+            whisper_result = Some(
+                whisper_thread
+                    .join()
+                    .map_err(|_panic| eyre::eyre!("Whisper model loader thread panicked"))
+                    .flatten(),
+            );
+        });
+        let phone_model = phone_result.transpose()?.flatten();
+        session = whisper_result
+            .ok_or_else(|| eyre::eyre!("Whisper model loader returned no result"))??;
+        return Ok(LoadedModels {
+            session,
+            phone_model,
+        });
+    }
+    let phone_model = load_phone_model(recognition.phone_model_dir(), telemetry)?;
+    if recognition.includes_words() {
+        load_whisper_model(&mut session, model_dir, options, telemetry)?;
+    }
+    Ok(LoadedModels {
+        session,
+        phone_model,
+    })
+}
+
+fn load_whisper_model(
+    session: &mut TranscriptionSession,
+    model_dir: &WhisperModelDir,
+    options: &LiveTranscriptionOptions,
+    telemetry: Option<&LiveTelemetrySink>,
+) -> Result<()> {
+    telemetry::emit(
+        telemetry,
+        LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Whisper,
+            stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(0.0, "starting")),
+        },
+    );
+    let whisper_options = TranscriptionOptions {
+        cuda: options.cuda,
+        model_dir: model_dir.to_path_buf(),
+        max_decode_tokens: 448,
+        chunk_duration_us: None,
+        profile: AudioProfile::Original,
+    };
+    let progress_callback = telemetry.cloned().map(|sink| {
+        Arc::new(move |step: teamy_whisper_native::LoadProgress| {
+            LiveTelemetryEvent::ModelStage {
+                component: ModelComponent::Whisper,
+                stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(
+                    step.fraction,
+                    step.stage,
+                )),
+            }
+            .send(Some(&sink));
+        }) as LoadProgressCallback
+    });
+    match session.warm_up_with_progress(&whisper_options, progress_callback) {
+        Ok(elapsed) => {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Whisper,
+                    stage: ModelLoadStage::Ready {
+                        elapsed_ms: elapsed_millis(elapsed),
+                    },
+                },
+            );
+            Ok(())
+        }
+        Err(error) => {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Whisper,
+                    stage: ModelLoadStage::Failed(format!("{error:#}")),
+                },
+            );
+            Err(error)
+        }
+    }
 }
 
 fn load_phone_model(
@@ -411,11 +498,22 @@ fn load_phone_model(
         telemetry,
         LiveTelemetryEvent::ModelStage {
             component: ModelComponent::Phone,
-            stage: ModelLoadStage::Loading,
+            stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(0.0, "starting")),
         },
     );
     let started = Instant::now();
-    match model_dir.load(CudaDeviceIndex::FIRST) {
+    match model_dir.load_with_progress(CudaDeviceIndex::FIRST, &mut |step| {
+        telemetry::emit(
+            telemetry,
+            LiveTelemetryEvent::ModelStage {
+                component: ModelComponent::Phone,
+                stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(
+                    step.fraction,
+                    step.stage,
+                )),
+            },
+        );
+    }) {
         Ok(model) => {
             let elapsed_ms = elapsed_millis(started.elapsed());
             tracing::info!(
@@ -455,11 +553,34 @@ fn load_detector(
         telemetry,
         LiveTelemetryEvent::ModelStage {
             component: ModelComponent::Vad,
-            stage: ModelLoadStage::Loading,
+            stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(0.0, "starting")),
         },
     );
     let started = Instant::now();
-    let detector = endpoint::Detector::load(model_dir)?;
+    let detector =
+        match endpoint::Detector::load_with_progress(model_dir, &mut |fraction, stage| {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Vad,
+                    stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(
+                        fraction, stage,
+                    )),
+                },
+            );
+        }) {
+            Ok(detector) => detector,
+            Err(error) => {
+                telemetry::emit(
+                    telemetry,
+                    LiveTelemetryEvent::ModelStage {
+                        component: ModelComponent::Vad,
+                        stage: ModelLoadStage::Failed(format!("{error:#}")),
+                    },
+                );
+                return Err(error);
+            }
+        };
     let elapsed_ms = elapsed_millis(started.elapsed());
     tracing::info!(elapsed_ms, "Silero VAD ready");
     telemetry::emit(
@@ -486,10 +607,63 @@ fn recovery(id: RecordingId) -> String {
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the pipeline coordinates producers, queue accounting, draining, and cleanup in one scoped flow"
-)]
+enum DetectorState {
+    Loading {
+        receiver: Receiver<Result<Option<Box<endpoint::Detector>>>>,
+        pending: Vec<(Vec<f32>, u32, DateTime<Utc>)>,
+    },
+    Ready(Option<Box<endpoint::Detector>>),
+}
+
+impl DetectorState {
+    fn ready_mut(&mut self) -> Option<&mut endpoint::Detector> {
+        match self {
+            Self::Ready(detector) => detector.as_deref_mut(),
+            Self::Loading { .. } => None,
+        }
+    }
+
+    fn ready_ref(&self) -> Option<&endpoint::Detector> {
+        match self {
+            Self::Ready(detector) => detector.as_deref(),
+            Self::Loading { .. } => None,
+        }
+    }
+}
+
+fn spawn_vad_loader<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    capture_count: usize,
+    model_dir: &'env WhisperModelDir,
+    telemetry: Option<&'env LiveTelemetrySink>,
+) -> Vec<DetectorState> {
+    let mut senders = Vec::with_capacity(capture_count);
+    let mut states = Vec::with_capacity(capture_count);
+    for _ in 0..capture_count {
+        let (vad_tx, vad_rx) = channel();
+        senders.push(vad_tx);
+        states.push(DetectorState::Loading {
+            receiver: vad_rx,
+            pending: Vec::new(),
+        });
+    }
+    scope.spawn(move || match load_detector(model_dir, telemetry) {
+        Ok(detector) => {
+            for vad_tx in senders {
+                let _ = vad_tx.send(Ok(detector.as_ref().map(|det| Box::new(det.new_stream()))));
+            }
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            for vad_tx in senders {
+                let _ = vad_tx.send(Err(eyre::eyre!("{message}")));
+            }
+        }
+    });
+    states
+}
+
+#[cfg(test)]
 fn pipeline(
     store: &RecordingStore,
     options: &LiveTranscriptionOptions,
@@ -499,24 +673,55 @@ fn pipeline(
     captures: Vec<CaptureInput<'_>>,
     mut consume: impl FnMut(SavedWindow, QueueSnapshot) -> Result<()>,
 ) -> Result<()> {
-    // Each source saves its own windows. A single consumer owns recognition and
-    // drains saved audio from both sources even after capture is cancelled.
+    let detector_states = (0..captures.len())
+        .map(|_| DetectorState::Ready(detector.map(|det| Box::new(det.new_stream()))))
+        .collect();
+    pipeline_with_setup(
+        store,
+        options,
+        detector_states,
+        persist_windows,
+        cancellation,
+        captures,
+        || Ok(()),
+        |(), window, queue| consume(window, queue),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the pipeline coordinates immediate capture, async VAD/model loading, queue accounting, draining, and cleanup in one scoped flow"
+)]
+fn pipeline_with_setup<T>(
+    store: &RecordingStore,
+    options: &LiveTranscriptionOptions,
+    detector_states: Vec<DetectorState>,
+    persist_windows: bool,
+    cancellation: &CancellationScope,
+    captures: Vec<CaptureInput<'_>>,
+    setup_consumer: impl FnOnce() -> Result<T>,
+    mut consume: impl FnMut(&mut T, SavedWindow, QueueSnapshot) -> Result<()>,
+) -> Result<()> {
+    // Each source saves its own windows. Capture starts immediately while
+    // Silero VAD and recognition models load in parallel; the single consumer
+    // drains every buffered and live window even after capture is cancelled.
     let (sender, receiver) = channel();
     let queued_windows = Arc::new(AtomicUsize::new(0));
     let queued_audio_ms = Arc::new(AtomicU64::new(0));
     let drain_announced = Arc::new(AtomicBool::new(false));
-    let vad_level = detector.map(|_| SharedVadLevel::default());
     std::thread::scope(|scope| {
         let producers: Vec<_> = captures
             .into_iter()
-            .map(|input| {
-                let vad_gating = detector.is_some() && !options.keep_recording;
+            .zip(detector_states)
+            .map(|(input, detector_state)| {
+                let vad_gating = detector_state.ready_ref().is_some() && !options.keep_recording;
                 let mut recorder = WindowRecorder {
                     source: input.source,
                     store,
                     options,
                     sender: sender.clone(),
-                    detector: detector.map(endpoint::Detector::new_stream),
+                    detector: detector_state,
                     rate: None,
                     samples: Vec::new(),
                     pre_roll: VecDeque::new(),
@@ -527,7 +732,7 @@ fn pipeline(
                     next_packet_at: None,
                     queued_windows: Arc::clone(&queued_windows),
                     queued_audio_ms: Arc::clone(&queued_audio_ms),
-                    vad_level: vad_level.clone(),
+                    vad_level: Some(SharedVadLevel::default()),
                 };
                 let source = input.source.name();
                 let queued_windows = Arc::clone(&queued_windows);
@@ -583,6 +788,7 @@ fn pipeline(
         let mut drain_total = None;
         let mut drained = 0_usize;
         let consumed = catch_unwind(AssertUnwindSafe(|| {
+            let mut consumer_state = setup_consumer()?;
             for window in &receiver {
                 let remaining_windows = queued_windows
                     .fetch_sub(1, Ordering::AcqRel)
@@ -615,6 +821,7 @@ fn pipeline(
                 });
                 let id = window.id;
                 consume(
+                    &mut consumer_state,
                     window,
                     QueueSnapshot {
                         queued_windows: remaining_windows,
@@ -668,7 +875,7 @@ struct WindowRecorder<'a> {
     capturing_speech: bool,
     vad_gating: bool,
     persist_windows: bool,
-    detector: Option<endpoint::Detector>,
+    detector: DetectorState,
     started_at: Option<DateTime<Utc>>,
     next_packet_at: Option<DateTime<Utc>>,
     queued_windows: Arc<AtomicUsize>,
@@ -677,6 +884,42 @@ struct WindowRecorder<'a> {
 }
 
 impl WindowRecorder<'_> {
+    fn poll_detector(&mut self, wait: bool) -> Result<bool> {
+        let resolved = match &mut self.detector {
+            DetectorState::Ready(_) => return Ok(true),
+            DetectorState::Loading { receiver, .. } => {
+                if wait {
+                    match receiver.recv() {
+                        Ok(detector) => Some(detector?),
+                        Err(_) => {
+                            return Err(eyre::eyre!("VAD loader stopped before finishing"));
+                        }
+                    }
+                } else {
+                    match receiver.try_recv() {
+                        Ok(detector) => Some(detector?),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(eyre::eyre!("VAD loader stopped before finishing"));
+                        }
+                    }
+                }
+            }
+        };
+        let Some(detector) = resolved else {
+            return Ok(false);
+        };
+        self.vad_gating = detector.is_some() && !self.options.keep_recording;
+        let pending = match std::mem::replace(&mut self.detector, DetectorState::Ready(detector)) {
+            DetectorState::Loading { pending, .. } => pending,
+            DetectorState::Ready(_) => Vec::new(),
+        };
+        for (samples, rate, packet_at) in pending {
+            self.push_ready(&samples, rate, packet_at)?;
+        }
+        Ok(true)
+    }
+
     fn push(&mut self, samples: &[f32], rate: u32, packet_at: DateTime<Utc>) -> Result<()> {
         ensure!(
             rate > 0 && samples.iter().all(|sample| sample.is_finite()),
@@ -686,6 +929,21 @@ impl WindowRecorder<'_> {
             *self.rate.get_or_insert(rate) == rate,
             "audio sample rate changed during capture"
         );
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !self.poll_detector(false)? {
+            if let DetectorState::Loading { pending, .. } = &mut self.detector
+                && (self.persist_windows || pending.len() < 128)
+            {
+                pending.push((samples.to_vec(), rate, packet_at));
+            }
+            return Ok(());
+        }
+        self.push_ready(samples, rate, packet_at)
+    }
+
+    fn push_ready(&mut self, samples: &[f32], rate: u32, packet_at: DateTime<Utc>) -> Result<()> {
         let size = usize::try_from(u64::from(rate) * self.options.chunk_ms.get() / 1000)?;
         ensure!(size > 0, "audio window is empty");
         if samples.is_empty() {
@@ -698,7 +956,7 @@ impl WindowRecorder<'_> {
             .is_some_and(|expected| (packet_at - expected).abs() >= TimeDelta::milliseconds(50))
         {
             if !self.vad_gating || self.capturing_speech {
-                self.finish()?;
+                self.finish_ready()?;
             } else {
                 self.pre_roll.clear();
             }
@@ -708,7 +966,7 @@ impl WindowRecorder<'_> {
             .unwrap_or(0)
             .min(size);
         for (index, &sample) in samples.iter().enumerate() {
-            let endpoint = match self.detector.as_mut() {
+            let endpoint = match self.detector.ready_mut() {
                 Some(detector) => {
                     let endpoint = detector.push(sample, rate)?;
                     if let Some(probability) = detector.last_probability()
@@ -729,23 +987,23 @@ impl WindowRecorder<'_> {
                 }
                 self.samples.push(sample);
                 if endpoint || self.samples.len() == size {
-                    self.finish()?;
+                    self.finish_ready()?;
                 }
                 continue;
             }
             if self.capturing_speech {
                 self.samples.push(sample);
                 if endpoint || self.samples.len() == size {
-                    self.finish()?;
+                    self.finish_ready()?;
                 } else if self
                     .detector
-                    .as_ref()
+                    .ready_ref()
                     .is_some_and(endpoint::Detector::is_stale_noise_blip)
                 {
                     self.samples.clear();
                     self.started_at = None;
                     self.capturing_speech = false;
-                    if let Some(detector) = &mut self.detector {
+                    if let Some(detector) = self.detector.ready_mut() {
                         detector.boundary();
                     }
                 }
@@ -758,7 +1016,7 @@ impl WindowRecorder<'_> {
                 }
                 if self
                     .detector
-                    .as_ref()
+                    .ready_ref()
                     .is_some_and(endpoint::Detector::should_buffer_speech)
                 {
                     self.capturing_speech = true;
@@ -774,7 +1032,7 @@ impl WindowRecorder<'_> {
                             .ok_or_else(|| eyre::eyre!("window start time underflow"))?,
                     );
                     if endpoint || self.samples.len() >= size {
-                        self.finish()?;
+                        self.finish_ready()?;
                     }
                 }
             }
@@ -787,12 +1045,17 @@ impl WindowRecorder<'_> {
         self.pre_roll.clear();
         self.capturing_speech = false;
         self.started_at = None;
-        if reset_detector && let Some(detector) = &mut self.detector {
+        if reset_detector && let Some(detector) = self.detector.ready_mut() {
             detector.boundary();
         }
     }
 
     fn finish(&mut self) -> Result<()> {
+        let _ = self.poll_detector(true)?;
+        self.finish_ready()
+    }
+
+    fn finish_ready(&mut self) -> Result<()> {
         if !self.persist_windows {
             self.clear_buffers(false);
             return Ok(());
@@ -800,7 +1063,7 @@ impl WindowRecorder<'_> {
         if self.vad_gating
             && !self
                 .detector
-                .as_ref()
+                .ready_ref()
                 .is_some_and(endpoint::Detector::has_speech)
         {
             self.clear_buffers(true);
@@ -811,7 +1074,7 @@ impl WindowRecorder<'_> {
             return Ok(());
         }
         self.capturing_speech = false;
-        if let Some(detector) = &mut self.detector {
+        if let Some(detector) = self.detector.ready_mut() {
             detector.boundary();
         }
         let samples = std::mem::take(&mut self.samples);
@@ -1301,6 +1564,111 @@ mod tests {
         })?;
         assert_eq!(consumed, 20);
         assert_eq!(store.list_recordings()?.len(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn early_audio_captured_before_models_finish_loading_is_buffered_and_transcribed_in_order()
+    -> Result<()> {
+        let fixture = Fixture::new();
+        let store = RecordingStore::new(&fixture.0);
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let models_ready = Arc::new(AtomicBool::new(false));
+        let models_ready_in_capture = Arc::clone(&models_ready);
+        let start = Utc::now();
+        let mut transcribed_lengths = Vec::new();
+        let mut transcribed_starts = Vec::new();
+        CancellationToken::new().with_scope(|cancellation| {
+            pipeline_with_setup(
+                &store,
+                &pipeline_options(true),
+                vec![DetectorState::Ready(None)],
+                true,
+                &cancellation,
+                vec![CaptureInput::new(
+                    LiveAudioSource::Microphone,
+                    move |_, sink| {
+                        ensure!(
+                            !models_ready_in_capture.load(Ordering::Acquire),
+                            "capture should begin before models finish loading"
+                        );
+                        sink(&vec![0.25; 1_200], 1_000, start)?;
+                        captured_tx.send(())?;
+                        Ok(())
+                    },
+                )],
+                || {
+                    // Simulate slow Whisper/PhoneticXeus loading completing AFTER early speech.
+                    captured_rx.recv_timeout(Duration::from_secs(5))?;
+                    models_ready.store(true, Ordering::Release);
+                    Ok("loaded-model")
+                },
+                |model, window, _queue| {
+                    ensure!(*model == "loaded-model");
+                    let recording = store.load_recording(window.id)?;
+                    transcribed_lengths
+                        .push(hound::WavReader::open(recording.source.path)?.duration());
+                    transcribed_starts.push((window.started_at - start).num_milliseconds());
+                    Ok(())
+                },
+            )
+        })?;
+        assert_eq!(transcribed_lengths, [500, 500, 200]);
+        assert_eq!(transcribed_starts, [0, 500, 1_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_arriving_before_async_detector_resolves_is_buffered_and_replayed() -> Result<()> {
+        let fixture = Fixture::new();
+        let store = RecordingStore::new(&fixture.0);
+        let (vad_tx, vad_rx) = channel();
+        let (early_pushed_tx, early_pushed_rx) = channel();
+        let start = Utc::now();
+        let mut durations = Vec::new();
+        let mut starts = Vec::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let loader = scope.spawn(move || -> Result<()> {
+                early_pushed_rx.recv_timeout(Duration::from_secs(5))?;
+                vad_tx.send(Ok(None))?;
+                Ok(())
+            });
+            CancellationToken::new().with_scope(|cancellation| {
+                pipeline_with_setup(
+                    &store,
+                    &pipeline_options(true),
+                    vec![DetectorState::Loading {
+                        receiver: vad_rx,
+                        pending: Vec::new(),
+                    }],
+                    true,
+                    &cancellation,
+                    vec![CaptureInput::new(
+                        LiveAudioSource::Microphone,
+                        move |_, sink| {
+                            // First packet arrives before the async VAD loader responds.
+                            sink(&vec![0.3; 300], 1_000, start)?;
+                            early_pushed_tx.send(())?;
+                            // Remaining audio arrives as or after the detector finishes loading.
+                            sink(&vec![0.3; 400], 1_000, start + TimeDelta::milliseconds(300))?;
+                            Ok(())
+                        },
+                    )],
+                    || Ok(()),
+                    |(), window, _queue| {
+                        durations.push(window.duration_ms);
+                        starts.push((window.started_at - start).num_milliseconds());
+                        Ok(())
+                    },
+                )
+            })?;
+            loader
+                .join()
+                .map_err(|_panic| eyre::eyre!("test VAD loader panicked"))??;
+            Ok(())
+        })?;
+        assert_eq!(durations, [500, 200]);
+        assert_eq!(starts, [0, 500]);
         Ok(())
     }
 

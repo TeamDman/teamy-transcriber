@@ -1,6 +1,6 @@
 //! Streaming Silero endpointing. Preserve native-rate PCM; resample only detector input.
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
-use crate::native_whisper::speech::load as load_speech_model;
+use crate::native_whisper::speech::load_with_progress as load_speech_model_with_progress;
 use crate::paths::WhisperModelDir;
 use eyre::Context;
 use eyre::Result;
@@ -57,13 +57,22 @@ impl Endpoint {
 }
 
 impl Detector {
+    #[cfg(test)]
     pub(super) fn load(model_dir: &WhisperModelDir) -> Result<Option<Self>> {
+        Self::load_with_progress(model_dir, &mut |_, _| {})
+    }
+
+    pub(super) fn load_with_progress(
+        model_dir: &WhisperModelDir,
+        on_progress: &mut dyn FnMut(f32, &'static str),
+    ) -> Result<Option<Self>> {
         let path = model_dir.join(SPEECH_MODEL_DIRECTORY);
         if !path.exists() {
             tracing::info!("Selected model has no VAD; using fixed maximum windows.");
             return Ok(None);
         }
-        let (model, _) = load_speech_model(&path).wrap_err("loading live audio VAD")?;
+        let (model, _) = load_speech_model_with_progress(&path, on_progress)
+            .wrap_err("loading live audio VAD")?;
         Ok(Some(Self::new(model)))
     }
 

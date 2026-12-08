@@ -28,7 +28,7 @@ pub fn show_tab_rail(ui: &mut Ui, workspace: &mut WorkspaceState) -> TabRailResp
     ui.horizontal(|ui| {
         if !workspace.rail_collapsed {
             ui.label(
-                RichText::new("STUDIO TABS")
+                RichText::new("Tabs")
                     .small()
                     .strong()
                     .color(StudioTheme::MUTED),
@@ -106,7 +106,7 @@ fn show_compact(ui: &mut Ui, workspace: &mut WorkspaceState, response: &mut TabR
 fn show_expanded(ui: &mut Ui, workspace: &mut WorkspaceState, response: &mut TabRailResponse) {
     let pinned = workspace.pinned_tabs();
     if !pinned.is_empty() {
-        section_label(ui, "PINNED");
+        section_label(ui, "Pinned");
         for tab in pinned {
             show_tab_row(ui, workspace, tab, response);
         }
@@ -129,7 +129,7 @@ fn show_expanded(ui: &mut Ui, workspace: &mut WorkspaceState, response: &mut Tab
         })
         .collect::<Vec<_>>();
     if !loose.is_empty() {
-        section_label(ui, "TABS");
+        section_label(ui, "Open");
         for tab in loose {
             show_tab_row(ui, workspace, tab, response);
         }

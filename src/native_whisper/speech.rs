@@ -86,19 +86,31 @@ pub fn validate(directory: &Path) -> Result<()> {
 }
 
 pub(crate) fn load(directory: &Path) -> Result<(Silero, String)> {
+    load_with_progress(directory, &mut |_, _| {})
+}
+
+pub(crate) fn load_with_progress(
+    directory: &Path,
+    on_progress: &mut dyn FnMut(f32, &'static str),
+) -> Result<(Silero, String)> {
+    on_progress(0.10, "reading manifest");
     let manifest: SpeechModelManifest =
         facet_json::from_slice(&read_bounded(&directory.join(MANIFEST), 8192)?)?;
     ensure!(
         manifest.schema_version == 1 && manifest.architecture == ARCHITECTURE,
         "unsupported speech model manifest"
     );
+    on_progress(0.35, "reading weights");
     let bytes = read_bounded(&directory.join(WEIGHTS), MAX_WEIGHT_BYTES)?;
+    on_progress(0.70, "verifying checksum");
     let hash = format!("{:x}", Sha256::digest(&bytes));
     ensure!(
         manifest.bytes == bytes.len() as u64 && manifest.sha256 == hash,
         "speech model checksum/length mismatch"
     );
+    on_progress(0.90, "initializing detector");
     let model = Silero::from_bytes(&bytes).map_err(|e| eyre::eyre!(e.to_string()))?;
+    on_progress(1.0, "ready");
     Ok((model, hash))
 }
 

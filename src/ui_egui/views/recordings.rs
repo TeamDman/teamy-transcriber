@@ -1,5 +1,6 @@
 //! Retained recording browser with non-blocking background scanning and inline playback.
 
+use super::format_count;
 use super::playback_controls;
 use crate::domain::RecordingId;
 use crate::paths::AppHome;
@@ -145,7 +146,10 @@ fn show_toolbar(ui: &mut Ui, state: &mut RecordingsTabState, app_home: &AppHome)
             "Refresh"
         };
         if ui
-            .add_enabled(!state.scanning, eframe::egui::Button::new(refresh_label))
+            .add_enabled(
+                !state.scanning,
+                eframe::egui::Button::new(refresh_label).min_size(eframe::egui::vec2(84.0, 22.0)),
+            )
             .clicked()
         {
             state.refresh(app_home);
@@ -164,16 +168,16 @@ fn show_toolbar(ui: &mut Ui, state: &mut RecordingsTabState, app_home: &AppHome)
         if state.scanning {
             ui.spinner();
             ui.label(
-                RichText::new("Scanning retained recordings in background...")
+                RichText::new("Scanning recordings...")
                     .small()
                     .color(StudioTheme::ACCENT),
             );
         } else {
-            let mut summary = format!("{} retained recording(s)", state.entries.len());
+            let mut summary = format_count(state.entries.len(), "recording", "recordings");
             if state.skipped_incomplete > 0 {
                 let _ = write!(
                     summary,
-                    " · {} incomplete/in-flight skipped",
+                    " · {} incomplete skipped",
                     state.skipped_incomplete
                 );
             }
@@ -223,7 +227,7 @@ fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut A
                     ui.monospace(format_bytes(entry.size_bytes));
                 });
                 row.col(|ui| {
-                    ui.monospace(format!("{:.2}s", entry.duration_secs));
+                    ui.monospace(format!("{:5.2}s", entry.duration_secs));
                 });
                 row.col(|ui| {
                     ui.monospace(

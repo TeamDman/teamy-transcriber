@@ -11,6 +11,7 @@ use crate::live_microphone::LiveTelemetryEvent;
 use crate::live_microphone::LiveTelemetrySink;
 use crate::live_microphone::LiveTranscriptionOptions;
 use crate::live_microphone::ModelComponent;
+use crate::live_microphone::ModelLoadProgress;
 use crate::live_microphone::ModelLoadStage;
 use crate::live_microphone::Recognition;
 use crate::live_microphone::run_live_session;
@@ -94,7 +95,7 @@ impl SessionStatus {
 pub enum ModelStatus {
     #[default]
     Unknown,
-    Loading,
+    Loading(ModelLoadProgress),
     Ready {
         elapsed_ms: u64,
     },
@@ -104,7 +105,7 @@ pub enum ModelStatus {
 }
 
 impl ModelStatus {
-    /// Compact badge text for the control bar and diagnostics view.
+    /// Compact badge text for the diagnostics view.
     #[must_use]
     pub fn badge(&self, name: &str) -> String {
         let state = self.state_label();
@@ -120,32 +121,69 @@ impl ModelStatus {
     pub fn state_label(&self) -> String {
         match self {
             Self::Unknown => "standby".to_owned(),
-            Self::Loading => "loading...".to_owned(),
+            Self::Loading(progress) => {
+                if progress.stage().is_empty() {
+                    format!("loading {:>3}%", progress.percent())
+                } else {
+                    format!("loading {:>3}% ({})", progress.percent(), progress.stage())
+                }
+            }
             Self::Ready { elapsed_ms } => {
                 #[expect(
                     clippy::cast_precision_loss,
-                    reason = "badge shows sub-second load time"
+                    reason = "status shows sub-second load time"
                 )]
                 let secs = *elapsed_ms as f32 / 1000.0;
                 format!("ready ({secs:.1}s)")
             }
-            Self::Transcribing => "busy".to_owned(),
-            Self::Idle => "idle".to_owned(),
+            Self::Transcribing => "transcribing".to_owned(),
+            Self::Idle => "ready".to_owned(),
             Self::Failed(error) => format!("failed: {error}"),
         }
     }
 
-    /// Compact fixed-length state token suitable for the top meter strip.
+    /// Compact fixed-length state token suitable for fixed-width status readouts.
     #[must_use]
     pub const fn compact_state(&self) -> &'static str {
         match self {
             Self::Unknown => "standby",
-            Self::Loading => "loading...",
-            Self::Ready { .. } => "ready",
+            Self::Loading(_) => "loading",
+            Self::Ready { .. } | Self::Idle => "ready",
             Self::Transcribing => "busy",
-            Self::Idle => "idle",
             Self::Failed(_) => "failed",
         }
+    }
+
+    /// Whether this component is actively loading.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading(_))
+    }
+}
+
+/// Aggregate model-loading progress across all active components in a session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverallModelLoadProgress {
+    pub permille: u16,
+    pub stage_label: String,
+}
+
+impl OverallModelLoadProgress {
+    /// Whole-number percentage (`0..=100`).
+    #[must_use]
+    pub const fn percent(&self) -> u8 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "permille <= 1000 so permille / 10 fits in 0..=100 u8"
+        )]
+        let percent = (self.permille / 10) as u8;
+        percent
+    }
+
+    /// Normalized `0.0..=1.0` progress bar fill.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        f32::from(self.permille) / 1000.0
     }
 }
 
@@ -300,13 +338,14 @@ pub struct StudioData {
     pub phone: ModelStatus,
     pub vad: ModelStatus,
     pub levels: VecDeque<LevelSample>,
-    pub vad_probability: f32,
+    pub vad_probability: Option<f32>,
     pub speech_active: bool,
     pub silent_secs: f32,
     pub queue: QueueStatus,
     pub timeline: VecDeque<TimelineEntry>,
     pub utterances: Vec<TranscriptUtterance>,
     pub session: SessionStatus,
+    pub startup_notice: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -318,13 +357,14 @@ impl Default for StudioData {
             phone: ModelStatus::Unknown,
             vad: ModelStatus::Unknown,
             levels: VecDeque::new(),
-            vad_probability: 0.0,
+            vad_probability: None,
             speech_active: false,
             silent_secs: 0.0,
             queue: QueueStatus::default(),
             timeline: VecDeque::new(),
             utterances: Vec::new(),
             session: SessionStatus::Idle,
+            startup_notice: None,
             last_error: None,
         }
     }
@@ -349,6 +389,67 @@ impl StudioData {
         }
     }
 
+    /// Combined loading progress while any model component is loading, or `None` once ready.
+    #[must_use]
+    pub fn overall_loading_progress(&self) -> Option<OverallModelLoadProgress> {
+        let components = [
+            (&self.whisper, "Whisper", 50_u32),
+            (&self.phone, "PhoneticXeus", 45_u32),
+            (&self.vad, "Silero VAD", 5_u32),
+        ];
+        let mut any_loading = false;
+        let mut total_weight = 0_u32;
+        let mut weighted_permille = 0_u32;
+        let mut loading_names = Vec::new();
+        let mut primary_stage: Option<&str> = None;
+
+        for (status, name, weight) in components {
+            match status {
+                ModelStatus::Loading(progress) => {
+                    any_loading = true;
+                    total_weight = total_weight.saturating_add(weight);
+                    weighted_permille = weighted_permille
+                        .saturating_add(weight.saturating_mul(u32::from(progress.permille())));
+                    loading_names.push(name);
+                    if primary_stage.is_none() && !progress.stage().is_empty() {
+                        primary_stage = Some(progress.stage());
+                    }
+                }
+                ModelStatus::Ready { .. } | ModelStatus::Idle | ModelStatus::Transcribing => {
+                    total_weight = total_weight.saturating_add(weight);
+                    weighted_permille =
+                        weighted_permille.saturating_add(weight.saturating_mul(1_000));
+                }
+                ModelStatus::Unknown | ModelStatus::Failed(_) => {}
+            }
+        }
+
+        if !any_loading || total_weight == 0 {
+            return None;
+        }
+        let permille =
+            u16::try_from(((weighted_permille + total_weight / 2) / total_weight).min(1_000))
+                .unwrap_or(1_000);
+        let models_text = loading_names.join(", ");
+        let stage_label = match primary_stage {
+            Some(stage) if stage != "starting" && stage != "ready" => {
+                format!("Loading {models_text} ({stage})")
+            }
+            _ => format!("Loading {models_text}"),
+        };
+        Some(OverallModelLoadProgress {
+            permille,
+            stage_label,
+        })
+    }
+
+    /// Whether any active model component is currently transcribing.
+    #[must_use]
+    pub const fn is_transcribing(&self) -> bool {
+        matches!(self.whisper, ModelStatus::Transcribing)
+            || matches!(self.phone, ModelStatus::Transcribing)
+    }
+
     /// Whether the microphone has been silent long enough to warn.
     #[must_use]
     pub fn mic_silent(&self) -> bool {
@@ -367,18 +468,30 @@ impl StudioData {
 
     fn mark_starting(&mut self, mode: StudioMode) {
         self.session = SessionStatus::Starting;
+        self.startup_notice = None;
         self.last_error = None;
+        self.vad_probability = None;
+        self.speech_active = false;
+        let initial = ModelLoadProgress::from_fraction(0.0, "starting");
         self.whisper = if mode.includes_words() {
-            ModelStatus::Loading
+            ModelStatus::Loading(initial.clone())
         } else {
             ModelStatus::Unknown
         };
         self.phone = if matches!(mode, StudioMode::Phonemes | StudioMode::WordsAndPhonemes) {
-            ModelStatus::Loading
+            ModelStatus::Loading(initial.clone())
         } else {
             ModelStatus::Unknown
         };
-        self.vad = ModelStatus::Loading;
+        self.vad = ModelStatus::Loading(initial);
+    }
+
+    fn clear_in_flight_loads(&mut self) {
+        for status in [&mut self.whisper, &mut self.phone, &mut self.vad] {
+            if status.is_loading() {
+                *status = ModelStatus::Unknown;
+            }
+        }
     }
 
     fn push_timeline(&mut self, entry: TimelineEntry) {
@@ -443,7 +556,7 @@ impl StudioData {
             LiveTelemetryEvent::ModelStage { component, stage } => {
                 let status = self.model_mut(component);
                 *status = match stage {
-                    ModelLoadStage::Loading => ModelStatus::Loading,
+                    ModelLoadStage::Loading(progress) => ModelStatus::Loading(progress),
                     ModelLoadStage::Ready { elapsed_ms } => ModelStatus::Ready { elapsed_ms },
                     ModelLoadStage::Transcribing { .. } => ModelStatus::Transcribing,
                     ModelLoadStage::Idle => ModelStatus::Idle,
@@ -461,7 +574,7 @@ impl StudioData {
                 silent_secs,
                 ..
             } => {
-                self.vad_probability = vad_probability.unwrap_or(0.0);
+                self.vad_probability = vad_probability;
                 self.speech_active = speech_active;
                 self.silent_secs = silent_secs;
                 self.queue.queued_capture_secs = queued_capture_secs;
@@ -629,8 +742,11 @@ impl StudioData {
             }
             LiveTelemetryEvent::SessionStopped => {
                 self.session = SessionStatus::Idle;
+                self.speech_active = false;
+                self.vad_probability = None;
                 self.queue.draining = false;
                 self.queue.remaining_windows = 0;
+                self.clear_in_flight_loads();
             }
         }
     }
@@ -887,6 +1003,41 @@ impl SessionController {
         self.thread.is_some()
     }
 
+    /// Attempt to start live microphone capture immediately on GUI launch.
+    ///
+    /// Falls back gracefully to idle with a non-fatal notice if no microphone is
+    /// available or if capture/model setup cannot start, rather than failing launch.
+    pub fn auto_start(
+        &mut self,
+        devices: &DeviceInventory,
+        diagnostics: &DiagnosticsInfo,
+        settings: &mut SessionSettings,
+    ) {
+        if self.is_running() {
+            return;
+        }
+        if devices.microphones.is_empty() {
+            let mut data = self.lock();
+            data.startup_notice =
+                Some("No microphone detected. Connect a microphone and press Start.".to_owned());
+            return;
+        }
+        let Some(mode) = select_auto_start_mode(settings.mode, diagnostics) else {
+            let mut data = self.lock();
+            data.startup_notice = Some(
+                "No local speech model found. Prepare a Whisper or phone model, then press Start."
+                    .to_owned(),
+            );
+            return;
+        };
+        settings.mode = mode;
+        if let Err(error) = self.start(settings) {
+            tracing::warn!(error = %error, "Auto-start capture deferred to idle");
+            let mut data = self.lock();
+            data.startup_notice = Some(format!("Microphone capture did not auto-start: {error}"));
+        }
+    }
+
     /// Start a live microphone (and optional computer-audio) session.
     ///
     /// # Errors
@@ -975,8 +1126,11 @@ impl SessionController {
                 }
                 if let Ok(mut data) = studio.lock() {
                     data.session = SessionStatus::Idle;
+                    data.speech_active = false;
+                    data.vad_probability = None;
                     data.queue.draining = false;
                     data.queue.remaining_windows = 0;
+                    data.clear_in_flight_loads();
                 }
             })
             .map_err(|error| format!("could not start the live session thread: {error}"))?;
@@ -1028,6 +1182,30 @@ impl Drop for SessionController {
         if let Some(token) = &self.token {
             token.request_cancel("Studio window closed");
         }
+    }
+}
+
+fn select_auto_start_mode(
+    preferred: StudioMode,
+    diagnostics: &DiagnosticsInfo,
+) -> Option<StudioMode> {
+    let has_whisper = diagnostics.whisper_model.is_ok();
+    let has_phone = diagnostics.phone_model.is_ok();
+    match preferred {
+        StudioMode::WordsAndPhonemes => {
+            if has_whisper && has_phone {
+                Some(StudioMode::WordsAndPhonemes)
+            } else if has_whisper {
+                Some(StudioMode::Words)
+            } else if has_phone {
+                Some(StudioMode::Phonemes)
+            } else {
+                None
+            }
+        }
+        StudioMode::Words => has_whisper.then_some(StudioMode::Words),
+        StudioMode::Phonemes => has_phone.then_some(StudioMode::Phonemes),
+        StudioMode::MonitorOnly => Some(StudioMode::MonitorOnly),
     }
 }
 
@@ -1194,5 +1372,116 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(messages, ["first", "second"]);
+    }
+
+    #[test]
+    fn model_loading_progress_transitions_from_zero_through_ready_and_hides_when_complete() {
+        let mut studio = StudioData::default();
+        assert_eq!(studio.overall_loading_progress(), None);
+
+        studio.mark_starting(StudioMode::WordsAndPhonemes);
+        let initial = studio
+            .overall_loading_progress()
+            .expect("loading progress should be visible at startup");
+        assert_eq!(initial.percent(), 0);
+
+        studio.apply(LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Vad,
+            stage: ModelLoadStage::Ready { elapsed_ms: 12 },
+        });
+        let after_vad = studio
+            .overall_loading_progress()
+            .expect("progress should remain visible while Whisper and PhoneticXeus load");
+        assert_eq!(after_vad.percent(), 5);
+
+        studio.apply(LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Whisper,
+            stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(
+                0.5,
+                "loading weights",
+            )),
+        });
+        studio.apply(LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Phone,
+            stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(
+                0.5,
+                "loading weights",
+            )),
+        });
+        let midway = studio
+            .overall_loading_progress()
+            .expect("progress should track midpoint");
+        assert_eq!(midway.percent(), 52);
+        assert!(midway.stage_label.contains("loading weights"));
+
+        studio.apply(LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Whisper,
+            stage: ModelLoadStage::Ready { elapsed_ms: 1_800 },
+        });
+        let after_whisper = studio
+            .overall_loading_progress()
+            .expect("progress should remain visible until PhoneticXeus finishes");
+        assert_eq!(after_whisper.percent(), 77);
+        assert!(after_whisper.stage_label.contains("PhoneticXeus"));
+
+        studio.apply(LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Phone,
+            stage: ModelLoadStage::Ready { elapsed_ms: 2_100 },
+        });
+        assert_eq!(
+            studio.overall_loading_progress(),
+            None,
+            "loading progress indicator must hide once all active models are ready"
+        );
+    }
+
+    #[test]
+    fn auto_start_falls_back_gracefully_without_microphone_or_models() {
+        let root = std::env::temp_dir().join(format!("studio-autostart-{}", uuid::Uuid::new_v4()));
+        let mut controller = SessionController::new(
+            AppHome(root.clone()),
+            CacheHome(root),
+            CudaWhisperOptions::default(),
+        );
+        let mut settings = SessionSettings::default();
+        let no_devices = DeviceInventory::default();
+        let ready_diag = DiagnosticsInfo {
+            whisper_model: Ok(PathBuf::from("whisper")),
+            phone_model: Ok(PathBuf::from("phone")),
+            vad_present: true,
+            cuda_label: "CUDA".to_owned(),
+        };
+        controller.auto_start(&no_devices, &ready_diag, &mut settings);
+        assert!(!controller.is_running());
+        assert_eq!(controller.lock().session, SessionStatus::Idle);
+        assert!(
+            controller
+                .lock()
+                .startup_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("No microphone")),
+            "missing microphone should record a clear non-fatal notice"
+        );
+
+        let whisper_only = DiagnosticsInfo {
+            whisper_model: Ok(PathBuf::from("whisper")),
+            phone_model: Err("missing".to_owned()),
+            vad_present: false,
+            cuda_label: "CUDA".to_owned(),
+        };
+        assert_eq!(
+            select_auto_start_mode(StudioMode::WordsAndPhonemes, &whisper_only),
+            Some(StudioMode::Words)
+        );
+        let no_models = DiagnosticsInfo {
+            whisper_model: Err("missing".to_owned()),
+            phone_model: Err("missing".to_owned()),
+            vad_present: false,
+            cuda_label: "CUDA".to_owned(),
+        };
+        assert_eq!(
+            select_auto_start_mode(StudioMode::WordsAndPhonemes, &no_models),
+            None
+        );
     }
 }

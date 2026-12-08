@@ -97,7 +97,6 @@ struct StudioApp {
     settings: SessionSettings,
     devices: DeviceInventory,
     diagnostics: DiagnosticsInfo,
-    cuda: CudaWhisperOptions,
     log_buffer: LogBuffer,
     log_cursor: usize,
     drag: TabDragState,
@@ -119,15 +118,17 @@ impl StudioApp {
         let devices = DeviceInventory::refresh();
         let diagnostics = DiagnosticsInfo::collect(&app_home, &cache_home, cuda);
         let (workspace, views) = build_default_workspace();
+        let mut settings = SessionSettings::default();
+        let mut session = SessionController::new(app_home.clone(), cache_home, cuda);
+        session.auto_start(&devices, &diagnostics, &mut settings);
         Self {
             workspace,
             views,
-            session: SessionController::new(app_home.clone(), cache_home, cuda),
+            session,
             player: AudioPlayer::new(),
-            settings: SessionSettings::default(),
+            settings,
             devices,
             diagnostics,
-            cuda,
             log_buffer: studio_log_buffer(),
             log_cursor: 0,
             drag: TabDragState::default(),
@@ -396,15 +397,15 @@ impl eframe::App for StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         self.handle_shortcuts(&ctx);
-        eframe::egui::Panel::top("studio-controls").show(ui, |ui| {
-            control_bar::show(
-                ui,
-                &mut self.settings,
-                &mut self.devices,
-                &mut self.session,
-                self.cuda,
-            );
-        });
+        eframe::egui::Panel::top("studio-controls")
+            .frame(
+                Frame::new()
+                    .fill(StudioTheme::PANEL)
+                    .inner_margin(eframe::egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                control_bar::show(ui, &mut self.settings, &mut self.devices, &mut self.session);
+            });
         let rail_width = if self.workspace.rail_collapsed {
             46.0
         } else {

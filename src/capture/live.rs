@@ -255,10 +255,11 @@ impl<'a> CaptureHeartbeat<'a> {
                 rms,
                 peak_dbfs,
                 rms_dbfs,
-                vad_probability: self.vad_level.map(SharedVadLevel::probability),
+                vad_probability: self.vad_level.and_then(SharedVadLevel::probability),
                 speech_active: self
                     .vad_level
-                    .map_or(peak >= SILENT_PEAK_THRESHOLD, SharedVadLevel::speech_active),
+                    .and_then(SharedVadLevel::speech_active)
+                    .unwrap_or(peak >= SILENT_PEAK_THRESHOLD),
                 waveform_peaks: telemetry::waveform_peaks(&packet.samples, WAVEFORM_BUCKETS),
                 queued_capture_secs,
                 silent_secs,
