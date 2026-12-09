@@ -23,6 +23,7 @@ use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::SessionController;
 use crate::ui_egui::session::SessionSettings;
+use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::studio_log_buffer;
 use crate::ui_egui::theme::StudioTheme;
 use crate::ui_egui::views::TabView;
@@ -32,6 +33,8 @@ use crate::ui_egui::views::live;
 use crate::ui_egui::views::recordings;
 use crate::ui_egui::views::timeline;
 use crate::ui_egui::views::waveforms;
+use crate::ui_egui::win32_window;
+use crate::ui_egui::win32_window::WindowDpiGuard;
 use eframe::egui::Align2;
 use eframe::egui::CentralPanel;
 use eframe::egui::Context;
@@ -52,6 +55,11 @@ use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 use teamy_tracing::capture::LogBuffer;
 
+/// Default opening inner window size in logical points.
+const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1200.0, 780.0];
+/// Compact minimum inner window size in logical points across all monitor DPIs.
+const MIN_WINDOW_INNER_SIZE: [f32; 2] = [440.0, 320.0];
+
 /// Launch the studio window.
 ///
 /// # Errors
@@ -65,8 +73,8 @@ pub fn run(
 ) -> eyre::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
+            .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
             .with_title("Teamy Transcriber Studio"),
         ..eframe::NativeOptions::default()
     };
@@ -104,6 +112,9 @@ struct StudioApp {
     pane_rects: Vec<(PaneId, eframe::egui::Rect)>,
     app_home: AppHome,
     cancellation: CancellationScope,
+    dpi_guard: WindowDpiGuard,
+    last_pixels_per_point: Option<f32>,
+    last_zoom_factor: f32,
 }
 
 impl StudioApp {
@@ -115,6 +126,8 @@ impl StudioApp {
         cancellation: CancellationScope,
     ) -> Self {
         StudioTheme::apply(&cc.egui_ctx);
+        let zoom_factor = cc.egui_ctx.zoom_factor();
+        let dpi_guard = win32_window::install_dpi_guard(cc, MIN_WINDOW_INNER_SIZE, zoom_factor);
         let devices = DeviceInventory::refresh();
         let diagnostics = DiagnosticsInfo::collect(&app_home, &cache_home, cuda);
         let (workspace, views) = build_default_workspace();
@@ -136,6 +149,28 @@ impl StudioApp {
             pane_rects: Vec::new(),
             app_home,
             cancellation,
+            dpi_guard,
+            last_pixels_per_point: None,
+            last_zoom_factor: zoom_factor,
+        }
+    }
+
+    fn sync_window_min_size_for_dpi(&mut self, ctx: &Context) {
+        let zoom_factor = ctx.zoom_factor();
+        if (zoom_factor - self.last_zoom_factor).abs() > 0.001 {
+            self.last_zoom_factor = zoom_factor;
+            self.dpi_guard.update_zoom_factor(zoom_factor);
+        }
+        let ppp = ctx.pixels_per_point();
+        if self
+            .last_pixels_per_point
+            .is_none_or(|prev| (prev - ppp).abs() > 0.001)
+        {
+            self.last_pixels_per_point = Some(ppp);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(
+                MIN_WINDOW_INNER_SIZE[0],
+                MIN_WINDOW_INNER_SIZE[1],
+            )));
         }
     }
 
@@ -383,11 +418,27 @@ impl StudioApp {
             }
         }
     }
+
+    fn has_visible_live_waveform(&self) -> bool {
+        if !self.session.is_running() {
+            return false;
+        }
+        let is_live = self.session.lock().session == SessionStatus::Live;
+        if !is_live {
+            return false;
+        }
+        self.workspace.panes.values().any(|pane| {
+            pane.active_tab()
+                .and_then(|tab_id| self.workspace.tabs.get(&tab_id))
+                .is_some_and(|tab| matches!(tab.page, PageKind::Live | PageKind::Waveforms))
+        })
+    }
 }
 
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_window_min_size_for_dpi(&ctx);
         self.session.poll();
         let mut data = self.session.lock();
         data.ingest_logs(&self.log_buffer, &mut self.log_cursor);
@@ -449,8 +500,13 @@ impl eframe::App for StudioApp {
             });
         let tabs = &self.workspace.tabs;
         self.views.retain(|id, _| tabs.contains_key(id));
-        let busy = self.session.is_running() || self.player.is_playing();
-        ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 250 }));
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        if !minimized && self.has_visible_live_waveform() {
+            ctx.request_repaint();
+        } else {
+            let busy = self.session.is_running() || self.player.is_playing();
+            ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 250 }));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -15,6 +15,7 @@ use crate::live_microphone::ModelLoadProgress;
 use crate::live_microphone::ModelLoadStage;
 use crate::live_microphone::Recognition;
 use crate::live_microphone::run_live_session;
+use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
 use crate::logging_init::shared_log_buffer;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
 use crate::native_whisper::cuda::CudaWhisperOptions;
@@ -27,6 +28,7 @@ use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
 use crate::storage::RecordingStore;
 use chrono::DateTime;
+use chrono::Local;
 use chrono::TimeDelta;
 use chrono::Utc;
 use std::collections::VecDeque;
@@ -44,8 +46,14 @@ use teamy_tracing::capture::LogRecord;
 
 /// Maximum timeline entries retained by the studio.
 pub const TIMELINE_CAPACITY: usize = 10_000;
-/// Seconds of level history retained for the waveform view.
+/// Seconds of level history displayed by the waveform view.
 pub const LEVEL_HISTORY_SECS: i64 = 15;
+/// Retained waveform history span (1 second margin beyond the visible window).
+const WAVEFORM_RETENTION_SECS: i64 = LEVEL_HISTORY_SECS + 1;
+/// Hard safety cap on retained waveform bins.
+const WAVEFORM_MAX_BINS: usize = 4_096;
+/// Clock error above which the waveform PLL snaps forward across a genuine pause.
+const WAVEFORM_PLL_SNAP_THRESHOLD: Duration = Duration::from_millis(150);
 
 /// Audio source as a comparable studio value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,15 +216,23 @@ pub struct QueueStatus {
     pub remaining_windows: usize,
 }
 
+/// One fixed-duration peak sample in the smooth rolling waveform history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveformBin {
+    pub id: u64,
+    pub at: Instant,
+    pub peak: f32,
+}
+
 /// One level-history sample.
 #[derive(Clone, Debug)]
 pub struct LevelSample {
     pub at: DateTime<Utc>,
+    pub monotonic_at: Instant,
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
     pub vad_probability: Option<f32>,
     pub speech_active: bool,
-    pub waveform: Vec<f32>,
     pub silent_secs: f32,
 }
 
@@ -330,6 +346,111 @@ pub struct TranscriptUtterance {
     pub phonemes: String,
 }
 
+/// Unique identifier for one transcript document in studio session history.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TranscriptDocumentId(u64);
+
+impl TranscriptDocumentId {
+    /// Stable numeric sequence value for ID salts and diagnostics.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// One preserved transcript document in studio history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TranscriptDocument {
+    pub id: TranscriptDocumentId,
+    pub sequence: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub utterances: Vec<TranscriptUtterance>,
+}
+
+impl TranscriptDocument {
+    fn new(sequence: u64, created_at: DateTime<Utc>) -> Self {
+        Self {
+            id: TranscriptDocumentId(sequence),
+            sequence,
+            created_at,
+            updated_at: created_at,
+            utterances: Vec::new(),
+        }
+    }
+
+    /// Whether this document has any transcribed utterances.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.utterances.is_empty()
+    }
+
+    /// Number of utterances in this document.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.utterances.len()
+    }
+
+    /// Compact opening snippet for history dropdown rows.
+    #[must_use]
+    pub fn preview_snippet(&self, max_chars: usize) -> Option<String> {
+        let first_text = self.utterances.iter().find_map(|utterance| {
+            let words = utterance.words.trim();
+            if !words.is_empty() {
+                return Some(words);
+            }
+            let phonemes = utterance.phonemes.trim();
+            (!phonemes.is_empty()).then_some(phonemes)
+        })?;
+        let collapsed = first_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        let mut chars = collapsed.chars();
+        let prefix: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            Some(format!("{prefix}…"))
+        } else {
+            Some(prefix)
+        }
+    }
+
+    /// Compact fixed-shape label for the closed document picker button.
+    #[must_use]
+    pub fn selector_label(&self, is_live: bool) -> String {
+        if is_live {
+            format!("Doc {} · Live", self.sequence)
+        } else {
+            let time = self.created_at.with_timezone(&Local).format("%H:%M");
+            format!("Doc {} · {time}", self.sequence)
+        }
+    }
+
+    /// Descriptive row label shown inside the document history dropdown.
+    #[must_use]
+    pub fn history_label(&self, is_live: bool) -> String {
+        let time = self.created_at.with_timezone(&Local).format("%H:%M");
+        let count_suffix = match self.utterances.len() {
+            0 => "empty".to_owned(),
+            1 => "1 line".to_owned(),
+            count => format!("{count} lines"),
+        };
+        match (is_live, self.preview_snippet(32)) {
+            (true, Some(snippet)) => {
+                format!("Doc {} · Live · {snippet} ({count_suffix})", self.sequence)
+            }
+            (true, None) => format!("Doc {} · Live ({count_suffix})", self.sequence),
+            (false, Some(snippet)) => {
+                format!(
+                    "Doc {} · {time} · {snippet} ({count_suffix})",
+                    self.sequence
+                )
+            }
+            (false, None) => format!("Doc {} · {time} ({count_suffix})", self.sequence),
+        }
+    }
+}
+
 /// Bounded shared state written by the worker and read by every view.
 #[derive(Debug)]
 pub struct StudioData {
@@ -338,12 +459,18 @@ pub struct StudioData {
     pub phone: ModelStatus,
     pub vad: ModelStatus,
     pub levels: VecDeque<LevelSample>,
+    pub waveform_bins: VecDeque<WaveformBin>,
+    waveform_clock_head: Option<Instant>,
+    next_waveform_bin_id: u64,
     pub vad_probability: Option<f32>,
     pub speech_active: bool,
     pub silent_secs: f32,
     pub queue: QueueStatus,
     pub timeline: VecDeque<TimelineEntry>,
-    pub utterances: Vec<TranscriptUtterance>,
+    pub documents: Vec<TranscriptDocument>,
+    pub active_document_id: TranscriptDocumentId,
+    pub viewing_document_id: TranscriptDocumentId,
+    next_document_sequence: u64,
     pub session: SessionStatus,
     pub startup_notice: Option<String>,
     pub last_error: Option<String>,
@@ -351,18 +478,26 @@ pub struct StudioData {
 
 impl Default for StudioData {
     fn default() -> Self {
+        let first = TranscriptDocument::new(1, Utc::now());
+        let first_id = first.id;
         Self {
             device: None,
             whisper: ModelStatus::Unknown,
             phone: ModelStatus::Unknown,
             vad: ModelStatus::Unknown,
             levels: VecDeque::new(),
+            waveform_bins: VecDeque::new(),
+            waveform_clock_head: None,
+            next_waveform_bin_id: 0,
             vad_probability: None,
             speech_active: false,
             silent_secs: 0.0,
             queue: QueueStatus::default(),
             timeline: VecDeque::new(),
-            utterances: Vec::new(),
+            documents: vec![first],
+            active_document_id: first_id,
+            viewing_document_id: first_id,
+            next_document_sequence: 2,
             session: SessionStatus::Idle,
             startup_notice: None,
             last_error: None,
@@ -461,9 +596,152 @@ impl StudioData {
         self.timeline.clear();
     }
 
-    /// Clear the live transcript utterances shown on the landing view.
-    pub fn clear_transcript(&mut self) {
-        self.utterances.clear();
+    /// Document receiving live speech utterances.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal document invariants are broken (empty document list).
+    #[must_use]
+    pub fn active_document(&self) -> &TranscriptDocument {
+        self.documents
+            .iter()
+            .find(|doc| doc.id == self.active_document_id)
+            .or_else(|| self.documents.last())
+            .expect("studio always holds at least one transcript document")
+    }
+
+    /// Document currently shown in the Live transcript view.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if internal document invariants are broken (empty document list).
+    #[must_use]
+    pub fn viewing_document(&self) -> &TranscriptDocument {
+        self.documents
+            .iter()
+            .find(|doc| doc.id == self.viewing_document_id)
+            .unwrap_or_else(|| self.active_document())
+    }
+
+    /// Whether the Live transcript view is currently showing the live dictation document.
+    #[must_use]
+    pub fn is_viewing_active_document(&self) -> bool {
+        self.viewing_document_id == self.active_document_id
+    }
+
+    /// Start a fresh live transcript document while preserving earlier documents in history.
+    ///
+    /// If the current live document is already empty, focuses it instead of creating
+    /// duplicate blank documents.
+    pub fn new_document(&mut self) -> TranscriptDocumentId {
+        if self.active_document().is_empty() {
+            self.viewing_document_id = self.active_document_id;
+            return self.active_document_id;
+        }
+        let previous_lines = self.active_document().line_count();
+        let sequence = self.next_document_sequence;
+        self.next_document_sequence = self.next_document_sequence.saturating_add(1);
+        let doc = TranscriptDocument::new(sequence, Utc::now());
+        let id = doc.id;
+        self.documents.push(doc);
+        self.active_document_id = id;
+        self.viewing_document_id = id;
+        tracing::info!(
+            document = sequence,
+            previous_lines,
+            "Started a new transcript document; previous document preserved in history"
+        );
+        id
+    }
+
+    /// Switch the Live view to inspect or copy an existing document without interrupting live capture.
+    pub fn select_document(&mut self, id: TranscriptDocumentId) -> bool {
+        if self.documents.iter().any(|doc| doc.id == id) {
+            self.viewing_document_id = id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Switch the Live view back to the active dictation document.
+    pub fn return_to_live_document(&mut self) {
+        self.viewing_document_id = self.active_document_id;
+    }
+
+    /// Permanently delete a document after explicit user confirmation.
+    ///
+    /// Deleting the live document always creates a fresh empty live document so
+    /// new speech never gets appended onto an earlier archived document.
+    pub fn delete_document(&mut self, id: TranscriptDocumentId) -> bool {
+        let Some(position) = self.documents.iter().position(|doc| doc.id == id) else {
+            return false;
+        };
+        let was_active = id == self.active_document_id;
+        let removed = self.documents.remove(position);
+        if was_active || self.documents.is_empty() {
+            let sequence = self.next_document_sequence;
+            self.next_document_sequence = self.next_document_sequence.saturating_add(1);
+            let fresh = TranscriptDocument::new(sequence, Utc::now());
+            let fresh_id = fresh.id;
+            self.documents.push(fresh);
+            self.active_document_id = fresh_id;
+            self.viewing_document_id = fresh_id;
+        } else if self.viewing_document_id == id {
+            self.viewing_document_id = self.active_document_id;
+        }
+        tracing::info!(
+            document = removed.sequence,
+            lines = removed.line_count(),
+            "Deleted transcript document"
+        );
+        true
+    }
+
+    fn append_utterance(&mut self, utterance: TranscriptUtterance) {
+        let active_id = self.active_document_id;
+        let updated_at = utterance.at;
+        if let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == active_id) {
+            doc.updated_at = updated_at;
+            doc.utterances.push(utterance);
+        }
+    }
+
+    pub(crate) fn push_waveform_peaks_at(&mut self, peaks: &[f32], now: Instant) -> Instant {
+        if peaks.is_empty() {
+            return self.waveform_clock_head.unwrap_or(now);
+        }
+        let count = u32::try_from(peaks.len()).unwrap_or(u32::MAX);
+        let batch_span = WAVEFORM_BIN_DURATION.saturating_mul(count);
+        let head = advance_waveform_clock(self.waveform_clock_head, now, batch_span);
+        self.waveform_clock_head = Some(head);
+        let last_index = peaks.len() - 1;
+        for (index, &peak) in peaks.iter().enumerate() {
+            let steps_back = u32::try_from(last_index - index).unwrap_or(u32::MAX);
+            let offset = WAVEFORM_BIN_DURATION.saturating_mul(steps_back);
+            let at = head.checked_sub(offset).unwrap_or(head);
+            let id = self.next_waveform_bin_id;
+            self.next_waveform_bin_id = self.next_waveform_bin_id.saturating_add(1);
+            self.waveform_bins.push_back(WaveformBin {
+                id,
+                at,
+                peak: peak.abs(),
+            });
+        }
+        let retention = Duration::from_secs(u64::try_from(WAVEFORM_RETENTION_SECS).unwrap_or(16));
+        if let Some(cutoff) = head.checked_sub(retention) {
+            while self
+                .waveform_bins
+                .front()
+                .is_some_and(|bin| bin.at < cutoff)
+            {
+                self.waveform_bins.pop_front();
+            }
+        }
+        while self.waveform_bins.len() > WAVEFORM_MAX_BINS {
+            self.waveform_bins.pop_front();
+        }
+        head
     }
 
     fn mark_starting(&mut self, mode: StudioMode) {
@@ -578,16 +856,17 @@ impl StudioData {
                 self.speech_active = speech_active;
                 self.silent_secs = silent_secs;
                 self.queue.queued_capture_secs = queued_capture_secs;
+                let monotonic_at = self.push_waveform_peaks_at(&waveform_peaks, Instant::now());
                 self.levels.push_back(LevelSample {
                     at: captured_at,
+                    monotonic_at,
                     peak_dbfs,
                     rms_dbfs,
                     vad_probability,
                     speech_active,
-                    waveform: waveform_peaks,
                     silent_secs,
                 });
-                let cutoff = captured_at - TimeDelta::seconds(LEVEL_HISTORY_SECS);
+                let cutoff = captured_at - TimeDelta::seconds(WAVEFORM_RETENTION_SECS);
                 while self.levels.front().is_some_and(|sample| sample.at < cutoff) {
                     self.levels.pop_front();
                 }
@@ -677,7 +956,7 @@ impl StudioData {
                 });
                 let source = StudioSource::from_live(source);
                 if !snippet.is_empty() || !phoneme_snippet.is_empty() {
-                    self.utterances.push(TranscriptUtterance {
+                    self.append_utterance(TranscriptUtterance {
                         at: utterance_at,
                         source,
                         words: snippet,
@@ -774,6 +1053,35 @@ fn millis_to_secs(millis: u64) -> f32 {
     )]
     let secs = millis as f32 / 1000.0;
     secs
+}
+
+/// Phase-locked monotonic clock for incoming audio waveform batches.
+///
+/// Advances smoothly by exact sample duration (`batch_span`), gently slews 5%
+/// toward wall-clock `now` to absorb OS callback jitter without micro-stutters,
+/// and snaps forward across real pauses longer than `WAVEFORM_PLL_SNAP_THRESHOLD`.
+pub(crate) fn advance_waveform_clock(
+    prev_head: Option<Instant>,
+    now: Instant,
+    batch_span: Duration,
+) -> Instant {
+    let Some(prev) = prev_head else {
+        return now;
+    };
+    let expected = prev + batch_span;
+    if now >= expected {
+        let lag = now.duration_since(expected);
+        if lag > WAVEFORM_PLL_SNAP_THRESHOLD {
+            now
+        } else {
+            expected + lag / 20
+        }
+    } else {
+        let lead = expected.duration_since(now);
+        let max_pullback = WAVEFORM_BIN_DURATION / 2;
+        let pullback = (lead / 20).min(max_pullback);
+        expected.checked_sub(pullback).unwrap_or(prev)
+    }
 }
 
 /// A microphone or loopback endpoint available to the studio.
@@ -1342,9 +1650,88 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry.kind, TimelineKind::MicPhonemes { .. }))
         );
-        assert_eq!(studio.utterances.len(), 1);
-        assert_eq!(studio.utterances[0].words, "hello");
-        assert_eq!(studio.utterances[0].phonemes, "həˈloʊ");
+        assert_eq!(studio.active_document().utterances.len(), 1);
+        assert_eq!(studio.active_document().utterances[0].words, "hello");
+        assert_eq!(studio.active_document().utterances[0].phonemes, "həˈloʊ");
+    }
+
+    #[test]
+    fn new_document_preserves_history_and_live_speech_appends_to_active_doc() {
+        let mut studio = StudioData::default();
+        let doc1 = studio.active_document_id;
+        studio.append_utterance(TranscriptUtterance {
+            at: Utc::now(),
+            source: StudioSource::Microphone,
+            words: "First thought".to_owned(),
+            phonemes: String::new(),
+        });
+
+        let doc2 = studio.new_document();
+        assert_ne!(doc1, doc2);
+        assert_eq!(studio.documents.len(), 2);
+        assert_eq!(studio.active_document_id, doc2);
+        assert_eq!(studio.viewing_document_id, doc2);
+        assert!(studio.viewing_document().is_empty());
+
+        // Clicking New document again while empty must not spawn duplicate blank docs.
+        assert_eq!(studio.new_document(), doc2);
+        assert_eq!(studio.documents.len(), 2);
+
+        // Switch back to inspect Doc 1 while live dictation continues into Doc 2.
+        assert!(studio.select_document(doc1));
+        assert!(!studio.is_viewing_active_document());
+        assert_eq!(
+            studio.viewing_document().utterances[0].words,
+            "First thought"
+        );
+
+        studio.append_utterance(TranscriptUtterance {
+            at: Utc::now(),
+            source: StudioSource::Microphone,
+            words: "Second thought".to_owned(),
+            phonemes: String::new(),
+        });
+        assert_eq!(studio.viewing_document().utterances.len(), 1);
+        assert_eq!(studio.active_document().utterances.len(), 1);
+        assert_eq!(
+            studio.active_document().utterances[0].words,
+            "Second thought"
+        );
+
+        // Return to live and delete archived doc1 explicitly.
+        studio.return_to_live_document();
+        assert!(studio.is_viewing_active_document());
+        assert!(studio.delete_document(doc1));
+        assert_eq!(studio.documents.len(), 1);
+        assert_eq!(studio.active_document_id, doc2);
+
+        // Deleting the active document spawns a fresh empty live document.
+        assert!(studio.delete_document(doc2));
+        assert_eq!(studio.documents.len(), 1);
+        assert_ne!(studio.active_document_id, doc2);
+        assert!(studio.active_document().is_empty());
+    }
+
+    #[test]
+    fn waveform_clock_pll_stays_monotonic_under_jitter_and_snaps_across_pauses() {
+        let mut studio = StudioData::default();
+        let t0 = Instant::now();
+        let h0 = studio.push_waveform_peaks_at(&[0.2, 0.4], t0);
+        assert_eq!(h0, t0);
+        assert_eq!(studio.waveform_bins.len(), 2);
+        assert!(studio.waveform_bins[0].at < studio.waveform_bins[1].at);
+
+        // Simulated early OS callback jitter (arrives 4 ms early for a 10 ms batch).
+        let h1 = studio.push_waveform_peaks_at(&[0.5, 0.3], t0 + Duration::from_millis(6));
+        assert!(h1 > h0);
+        assert!(
+            studio.waveform_bins[2].at > studio.waveform_bins[1].at,
+            "bins must remain strictly monotonic under negative jitter"
+        );
+
+        // Simulated 2-second capture pause snaps forward cleanly.
+        let h2 = studio.push_waveform_peaks_at(&[0.8], t0 + Duration::from_secs(2));
+        assert_eq!(h2, t0 + Duration::from_secs(2));
     }
 
     #[test]

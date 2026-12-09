@@ -13,6 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// Duration of each peak bin emitted in [`LiveTelemetryEvent::AudioLevel::waveform_peaks`].
+pub const WAVEFORM_BIN_MS: u64 = 5;
+
+/// Fixed duration spanned by each waveform peak bin.
+pub const WAVEFORM_BIN_DURATION: Duration = Duration::from_millis(WAVEFORM_BIN_MS);
 
 /// Callback invoked for each live telemetry event.
 pub type LiveTelemetrySink = Arc<dyn Fn(LiveTelemetryEvent) + Send + Sync>;
@@ -249,21 +256,92 @@ pub(crate) fn level_stats(samples: &[f32]) -> (f32, f32) {
     (peak, rms)
 }
 
-/// Downsample a packet into at most `buckets` peak magnitudes for waveform display.
-#[must_use]
-pub(crate) fn waveform_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
-    if samples.is_empty() || buckets == 0 {
-        return Vec::new();
+/// Peak/RMS summary and fixed-duration waveform bins accumulated since the last emit.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AccumulatedLevelBatch {
+    pub peak: f32,
+    pub rms: f32,
+    pub waveform_peaks: Vec<f32>,
+}
+
+/// Accumulates continuous mono PCM packets into exact `WAVEFORM_BIN_MS` peak bins
+/// and window-wide peak/RMS stats without dropping samples between telemetry emits.
+#[derive(Debug)]
+pub(crate) struct WaveformAccumulator {
+    bin_phase_target: u64,
+    bin_phase: u64,
+    current_bin_peak: f32,
+    completed_bins: Vec<f32>,
+    window_peak: f32,
+    window_sum_sq: f64,
+    window_samples: usize,
+}
+
+impl WaveformAccumulator {
+    /// Create a new accumulator for mono audio at `sample_rate_hz`.
+    #[must_use]
+    pub(crate) fn new(sample_rate_hz: u32) -> Self {
+        let rate = u64::from(sample_rate_hz.max(1));
+        Self {
+            bin_phase_target: rate.saturating_mul(WAVEFORM_BIN_MS),
+            bin_phase: 0,
+            current_bin_peak: 0.0,
+            completed_bins: Vec::new(),
+            window_peak: 0.0,
+            window_sum_sq: 0.0,
+            window_samples: 0,
+        }
     }
-    let bucket_count = buckets.min(samples.len());
-    samples
-        .chunks(samples.len().div_ceil(bucket_count))
-        .map(|chunk| {
-            chunk
-                .iter()
-                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
-        })
-        .collect()
+
+    /// Observe every sample from an incoming capture packet.
+    pub(crate) fn push(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            let abs = sample.abs();
+            self.current_bin_peak = self.current_bin_peak.max(abs);
+            self.window_peak = self.window_peak.max(abs);
+            self.window_sum_sq += f64::from(sample) * f64::from(sample);
+            self.window_samples = self.window_samples.saturating_add(1);
+            self.bin_phase = self.bin_phase.saturating_add(1_000);
+            while self.bin_phase >= self.bin_phase_target {
+                self.completed_bins.push(self.current_bin_peak);
+                self.bin_phase -= self.bin_phase_target;
+                self.current_bin_peak = 0.0;
+            }
+        }
+    }
+
+    /// Whether at least one complete peak bin is ready to emit.
+    #[must_use]
+    pub(crate) fn has_bins(&self) -> bool {
+        !self.completed_bins.is_empty()
+    }
+
+    /// Drain all completed peak bins and window-wide level statistics while
+    /// preserving any partial in-progress bin for the next packet.
+    pub(crate) fn take_batch(&mut self) -> Option<AccumulatedLevelBatch> {
+        if self.completed_bins.is_empty() || self.window_samples == 0 {
+            return None;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "RMS is a display statistic; f64 exceeds emit window lengths"
+        )]
+        let count = self.window_samples as f64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "RMS of bounded PCM fits f32"
+        )]
+        let rms = (self.window_sum_sq / count).sqrt() as f32;
+        let batch = AccumulatedLevelBatch {
+            peak: self.window_peak,
+            rms,
+            waveform_peaks: std::mem::take(&mut self.completed_bins),
+        };
+        self.window_peak = 0.0;
+        self.window_sum_sq = 0.0;
+        self.window_samples = 0;
+        Some(batch)
+    }
 }
 
 /// Seconds represented by a sample count at a given rate.
@@ -291,12 +369,6 @@ mod tests {
         let (peak, rms) = level_stats(&[1.0, -1.0, 0.0, 0.0]);
         assert_eq!(peak, 1.0);
         assert!((rms - 0.5_f32.sqrt()).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn waveform_buckets_keep_the_loudest_sample() {
-        let peaks = waveform_peaks(&[0.0, 0.5, -0.25, 0.0, 0.0, 0.0], 3);
-        assert_eq!(peaks, [0.5, 0.25, 0.0]);
         assert_eq!(samples_to_secs(24_000, 48_000), 0.5);
     }
 
@@ -330,5 +402,40 @@ mod tests {
         assert_eq!(level.speech_active(), Some(true));
         level.update(0.10);
         assert_eq!(level.speech_active(), Some(false));
+    }
+
+    #[test]
+    fn waveform_accumulator_emits_exact_bins_without_dropping_peaks_across_packets() {
+        let mut acc = WaveformAccumulator::new(48_000);
+        // 48 kHz * 5 ms = 240 samples/bin. Push 3 packets of 160 samples (480 total = 2 bins),
+        // with a transient spike in the middle packet that would have been dropped under coarse polling.
+        acc.push(&vec![0.05; 160]);
+        assert!(!acc.has_bins());
+        let mut middle = vec![0.05; 160];
+        middle[40] = -0.9; // sample 200 -> falls in bin 0
+        middle[120] = 0.6; // sample 280 -> falls in bin 1
+        acc.push(&middle);
+        assert!(acc.has_bins());
+        acc.push(&vec![0.1; 160]);
+
+        let batch = acc.take_batch().expect("two bins should be ready");
+        assert_eq!(batch.waveform_peaks.len(), 2);
+        assert!((batch.waveform_peaks[0] - 0.9).abs() < f32::EPSILON);
+        assert!((batch.waveform_peaks[1] - 0.6).abs() < f32::EPSILON);
+        assert!((batch.peak - 0.9).abs() < f32::EPSILON);
+        assert!(!acc.has_bins());
+    }
+
+    #[test]
+    fn waveform_accumulator_keeps_exact_bin_count_at_44100_hz() {
+        let mut acc = WaveformAccumulator::new(44_100);
+        let mut total_bins = 0_usize;
+        for _ in 0..100 {
+            acc.push(&vec![0.25; 441]);
+            if let Some(batch) = acc.take_batch() {
+                total_bins += batch.waveform_peaks.len();
+            }
+        }
+        assert_eq!(total_bins, 200, "1 second at 5 ms/bin must yield 200 bins");
     }
 }

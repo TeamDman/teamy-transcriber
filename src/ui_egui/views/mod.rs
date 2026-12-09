@@ -335,4 +335,49 @@ mod tests {
         });
         output.textures_delta.clear();
     }
+
+    #[test]
+    fn copy_buttons_fit_all_label_states_without_horizontal_jitter() {
+        use crate::ui_egui::theme::StudioTheme;
+        use crate::ui_egui::views::live::COPY_BUTTON_WIDTH;
+        use crate::ui_egui::views::timeline::TIMELINE_COPY_BUTTON_WIDTH;
+        use eframe::egui::Color32;
+        use eframe::egui::Context;
+        use eframe::egui::FontFamily;
+        use eframe::egui::FontId;
+
+        let ctx = Context::default();
+        StudioTheme::apply(&ctx);
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let button_font = FontId::new(13.0, FontFamily::Proportional);
+            let icon_and_padding = 12.0 + 5.0 + 18.0;
+            for label in ["Copy all", "Copied"] {
+                let text_w = ui.fonts_mut(|fonts| {
+                    fonts
+                        .layout_no_wrap(label.to_owned(), button_font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                });
+                assert!(
+                    text_w + icon_and_padding <= COPY_BUTTON_WIDTH,
+                    "live copy label `{label}` needs {} > COPY_BUTTON_WIDTH {COPY_BUTTON_WIDTH}",
+                    text_w + icon_and_padding,
+                );
+            }
+            for label in ["Copy all", "Copy all matching", "Copied"] {
+                let text_w = ui.fonts_mut(|fonts| {
+                    fonts
+                        .layout_no_wrap(label.to_owned(), button_font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                });
+                assert!(
+                    text_w + icon_and_padding <= TIMELINE_COPY_BUTTON_WIDTH,
+                    "timeline copy label `{label}` needs {} > TIMELINE_COPY_BUTTON_WIDTH {TIMELINE_COPY_BUTTON_WIDTH}",
+                    text_w + icon_and_padding,
+                );
+            }
+        });
+        output.textures_delta.clear();
+    }
 }

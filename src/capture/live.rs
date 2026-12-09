@@ -49,10 +49,7 @@ const SILENCE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 const SILENT_PEAK_THRESHOLD: f32 = 0.001;
 
 #[cfg(windows)]
-const AUDIO_LEVEL_INTERVAL: Duration = Duration::from_millis(50);
-
-#[cfg(windows)]
-const WAVEFORM_BUCKETS: usize = 64;
+const AUDIO_LEVEL_INTERVAL: Duration = Duration::from_millis(12);
 
 #[cfg(windows)]
 struct AudioPacket {
@@ -172,6 +169,7 @@ struct CaptureHeartbeat<'a> {
     silent_samples: usize,
     last_silence_warning: Option<Instant>,
     last_audio_level: Option<Instant>,
+    waveform: telemetry::WaveformAccumulator,
 }
 
 #[cfg(windows)]
@@ -196,10 +194,12 @@ impl<'a> CaptureHeartbeat<'a> {
             silent_samples: 0,
             last_silence_warning: None,
             last_audio_level: None,
+            waveform: telemetry::WaveformAccumulator::new(sample_rate_hz),
         }
     }
 
     fn observe(&mut self, packet: &AudioPacket, queued_samples: usize) {
+        self.waveform.push(&packet.samples);
         let (peak, rms) = telemetry::level_stats(&packet.samples);
         let peak_dbfs = telemetry::amplitude_to_dbfs(peak);
         let rms_dbfs = telemetry::amplitude_to_dbfs(rms);
@@ -242,25 +242,29 @@ impl<'a> CaptureHeartbeat<'a> {
                 "Microphone input appears silent; check hardware mute switch, Windows input gain, or selected device"
             );
         }
-        if self
-            .last_audio_level
-            .is_none_or(|last| now.duration_since(last) >= AUDIO_LEVEL_INTERVAL)
+        if self.waveform.has_bins()
+            && self
+                .last_audio_level
+                .is_none_or(|last| now.duration_since(last) >= AUDIO_LEVEL_INTERVAL)
+            && let Some(batch) = self.waveform.take_batch()
         {
             self.last_audio_level = Some(now);
+            let batch_peak_dbfs = telemetry::amplitude_to_dbfs(batch.peak);
+            let batch_rms_dbfs = telemetry::amplitude_to_dbfs(batch.rms);
             LiveTelemetryEvent::AudioLevel {
                 source: self.source,
                 captured_at: packet.captured_at,
                 sample_rate_hz: self.sample_rate_hz,
-                peak,
-                rms,
-                peak_dbfs,
-                rms_dbfs,
+                peak: batch.peak,
+                rms: batch.rms,
+                peak_dbfs: batch_peak_dbfs,
+                rms_dbfs: batch_rms_dbfs,
                 vad_probability: self.vad_level.and_then(SharedVadLevel::probability),
                 speech_active: self
                     .vad_level
                     .and_then(SharedVadLevel::speech_active)
-                    .unwrap_or(peak >= SILENT_PEAK_THRESHOLD),
-                waveform_peaks: telemetry::waveform_peaks(&packet.samples, WAVEFORM_BUCKETS),
+                    .unwrap_or(batch.peak >= SILENT_PEAK_THRESHOLD),
+                waveform_peaks: batch.waveform_peaks,
                 queued_capture_secs,
                 silent_secs,
             }

@@ -1,27 +1,37 @@
 //! Unified, filterable, virtualized studio timeline.
 
 use super::fixed_slot;
+use super::format_count;
 use super::pill;
 use super::playback_controls;
 use super::slot_ltr;
 use crate::ui_egui::audio_player::AudioPlayer;
+use crate::ui_egui::icons::Icon;
+use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::session::AudioWindowStatus;
 use crate::ui_egui::session::StudioData;
 use crate::ui_egui::session::TimelineEntry;
 use crate::ui_egui::session::TimelineKind;
 use crate::ui_egui::theme::StudioTheme;
 use eframe::egui::Align;
+use eframe::egui::Button;
 use eframe::egui::Color32;
 use eframe::egui::ComboBox;
 use eframe::egui::Layout;
 use eframe::egui::RichText;
 use eframe::egui::Ui;
+use eframe::egui::vec2;
 use egui_extras::Column;
 use egui_extras::TableBuilder;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_tracing::capture::LogLevel;
+
+/// Fixed width holds "Copy all matching" and "Copied" without shifting neighbors.
+pub const TIMELINE_COPY_BUTTON_WIDTH: f32 = 148.0;
 
 /// Named filter presets offered above the timeline.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -186,6 +196,8 @@ pub struct TimelineTabState {
     pub filter: TimelineFilter,
     pub search: String,
     pub follow_tail: bool,
+    copied_at: Option<Instant>,
+    confirm_clear: bool,
 }
 
 impl Default for TimelineTabState {
@@ -203,7 +215,17 @@ impl TimelineTabState {
             filter: TimelineFilter::preset(preset),
             search: String::new(),
             follow_tail: true,
+            copied_at: None,
+            confirm_clear: false,
         }
+    }
+
+    /// Whether the active filter or search narrows the timeline below the default `All` view.
+    #[must_use]
+    pub fn is_filtered(&self) -> bool {
+        self.preset != TimelinePreset::All
+            || !self.search.trim().is_empty()
+            || self.filter != TimelineFilter::all()
     }
 
     /// Whether an entry passes both category and text filters.
@@ -231,12 +253,32 @@ pub fn show(
 ) {
     let mut copy_requested = false;
     let mut clear_requested = false;
-    show_filter_bar(ui, state, &mut copy_requested, &mut clear_requested);
+    let (matching_count, has_any_entries) = {
+        let data = studio.lock().expect("studio data lock poisoned");
+        let count = data
+            .timeline
+            .iter()
+            .filter(|entry| state.accepts(entry))
+            .count();
+        (count, !data.timeline.is_empty())
+    };
+    if !has_any_entries {
+        state.confirm_clear = false;
+    }
+    show_filter_bar(
+        ui,
+        state,
+        matching_count,
+        has_any_entries,
+        &mut copy_requested,
+        &mut clear_requested,
+    );
     ui.separator();
 
     let mut data = studio.lock().expect("studio data lock poisoned");
     if clear_requested {
         data.clear_timeline();
+        state.confirm_clear = false;
     }
     let visible = data
         .timeline
@@ -245,8 +287,9 @@ pub fn show(
         .filter(|(_, entry)| state.accepts(entry))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    if copy_requested {
+    if copy_requested && !visible.is_empty() {
         ui.ctx().copy_text(visible_text(&data, &visible));
+        state.copied_at = Some(Instant::now());
     }
     if visible.is_empty() {
         ui.add_space(12.0);
@@ -261,9 +304,14 @@ pub fn show(
 fn show_filter_bar(
     ui: &mut Ui,
     state: &mut TimelineTabState,
+    matching_count: usize,
+    has_any_entries: bool,
     copy_requested: &mut bool,
     clear_requested: &mut bool,
 ) {
+    let just_copied = state
+        .copied_at
+        .is_some_and(|at| at.elapsed() < Duration::from_millis(1_500));
     ui.horizontal_wrapped(|ui| {
         ComboBox::from_id_salt("timeline-preset")
             .selected_text(state.preset.label())
@@ -294,11 +342,67 @@ fn show_filter_bar(
                 .desired_width(180.0),
         );
         ui.checkbox(&mut state.follow_tail, "Follow tail");
-        if ui.button("Copy visible").clicked() {
+        let copy_label = if just_copied {
+            "Copied"
+        } else if state.is_filtered() {
+            "Copy all matching"
+        } else {
+            "Copy all"
+        };
+        let copy_fg = if just_copied {
+            StudioTheme::SUCCESS
+        } else {
+            StudioTheme::TEXT
+        };
+        let copy_tooltip = if matching_count == 0 {
+            "No matching entries to copy".to_owned()
+        } else {
+            format!(
+                "Copy all {} matching this filter, including rows scrolled off screen",
+                format_count(matching_count, "entry", "entries")
+            )
+        };
+        if icon_label_button(
+            ui,
+            Icon::Copy,
+            copy_label,
+            copy_fg,
+            Some(StudioTheme::PANEL_ALT),
+            vec2(TIMELINE_COPY_BUTTON_WIDTH, 22.0),
+            matching_count > 0,
+        )
+        .on_hover_text(copy_tooltip)
+        .clicked()
+        {
             *copy_requested = true;
         }
-        if ui.button("Clear").clicked() {
-            *clear_requested = true;
+        ui.separator();
+        if state.confirm_clear {
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("Confirm clear")
+                            .small()
+                            .color(StudioTheme::BG),
+                    )
+                    .fill(StudioTheme::DANGER),
+                )
+                .clicked()
+            {
+                *clear_requested = true;
+            }
+            if ui
+                .add(Button::new(RichText::new("Cancel").small()))
+                .clicked()
+            {
+                state.confirm_clear = false;
+            }
+        } else if ui
+            .add_enabled(has_any_entries, Button::new("Clear..."))
+            .on_hover_text("Clear timeline entries (asks for confirmation; documents stay saved)")
+            .clicked()
+        {
+            state.confirm_clear = true;
         }
     });
 }
