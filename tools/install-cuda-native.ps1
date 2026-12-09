@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Root,
-    [string]$CudaRoot = $env:CUDA_PATH
+    [string]$CudaRoot = $env:CUDA_PATH,
+    [switch]$Stop
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +41,22 @@ try {
         $target = Join-Path $destination $file.Name
         if (-not (Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $file.FullName -Destination $target }
     }
+    $executable = Join-Path $destination 'teamy-transcriber.exe'
+    if ($Stop) {
+        $running = @(Get-Process -Name 'teamy-transcriber' -ErrorAction SilentlyContinue | Where-Object {
+            -not $_.Path -or [string]::Equals($_.Path, $executable, [StringComparison]::OrdinalIgnoreCase)
+        })
+        foreach ($process in $running) {
+            Write-Output "Stopping running teamy-transcriber (PID $($process.Id))..."
+            if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(5000)) {
+                Stop-Process -Id $process.Id -Force
+                $process.WaitForExit()
+            }
+        }
+        if ($running.Count -gt 0) {
+            Start-Sleep -Milliseconds 150
+        }
+    }
     $savedCuda = $env:CUDA_PATH
     try {
         $env:CUDA_PATH = $cuda
@@ -48,7 +65,6 @@ try {
     } finally {
         $env:CUDA_PATH = $savedCuda
     }
-    $executable = Join-Path $destination 'teamy-transcriber.exe'
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw "Missing installed executable: $executable"
     }

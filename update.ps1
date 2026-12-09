@@ -10,12 +10,15 @@ and existing application settings are preserved; no weights are downloaded.
 .EXAMPLE
 ./update.ps1
 .EXAMPLE
+./update.ps1 -Stop
+.EXAMPLE
 ./update.ps1 -Root C:\path\to\isolated-install -CudaRoot C:\path\to\cuda
 #>
 [CmdletBinding()]
 param(
     [string]$Root,
-    [string]$CudaRoot = $env:CUDA_PATH
+    [string]$CudaRoot = $env:CUDA_PATH,
+    [switch]$Stop
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,7 +55,7 @@ try {
 
     # cc already gets the compiler family from MSVC for actual CUDA builds.
     # Suppress only the redundant NVCC family probe warnings, including cached ones.
-    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot 2>&1 |
+    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -Stop:$Stop 2>&1 |
         ForEach-Object {
             $message = $_.ToString()
             if ($message -match '^warning: teamy-whisper-native@[^:]+: Compiler family detection failed (?:since it does not define|due to error: (?:ToolFamilyMacroNotFound:|ToolExecError:.*"nvcc" "-E" .*detect_compiler_family\.c))') {
