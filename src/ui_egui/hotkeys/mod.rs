@@ -667,7 +667,7 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
     options: &TranscriptCopyOptions,
     write_clipboard: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Option<(usize, u64)>, String> {
-    let (transcript, line_count) = {
+    let (mut transcript, line_count) = {
         let data = studio
             .lock()
             .map_err(|error| format!("studio state lock poisoned: {error}"))?;
@@ -682,6 +682,9 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
     };
     if transcript.is_empty() {
         return Ok(None);
+    }
+    if !transcript.ends_with('\n') {
+        transcript.push('\n');
     }
     write_clipboard(&transcript)?;
     let new_sequence = {
@@ -1044,7 +1047,7 @@ mod tests {
         })
         .expect("clipboard write should succeed");
         assert_eq!(outcome, Some((1, 2)));
-        assert_eq!(copied, "Hello Gemini\n  /həloʊ/");
+        assert_eq!(copied, "Hello Gemini\n  /həloʊ/\n");
 
         let data = studio.lock().expect("studio lock");
         assert_eq!(data.documents.len(), 2);
