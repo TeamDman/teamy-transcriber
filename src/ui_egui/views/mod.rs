@@ -1,14 +1,14 @@
-//! Per-tab view state and shared inline playback controls.
+//! Studio views and shared inline playback/formatting helpers.
 
 pub mod diagnostics;
 pub mod event_log;
 pub mod live;
 pub mod recordings;
+pub mod studio_views;
 pub mod timeline;
 pub mod waveforms;
 
 use crate::ui_egui::audio_player::AudioPlayer;
-use crate::ui_egui::chrome::tab::PageKind;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::theme::StudioTheme;
@@ -19,38 +19,7 @@ use eframe::egui::RichText;
 use eframe::egui::Ui;
 use eframe::egui::vec2;
 use std::path::Path;
-
-/// Independent state owned by one tab.
-#[derive(Debug)]
-pub enum TabView {
-    Live(live::LiveTabState),
-    Timeline(timeline::TimelineTabState),
-    Waveforms(waveforms::WaveformsTabState),
-    EventLog(event_log::EventLogTabState),
-    Recordings(recordings::RecordingsTabState),
-    Diagnostics(diagnostics::DiagnosticsTabState),
-}
-
-impl TabView {
-    /// Create default state for a page kind.
-    #[must_use]
-    pub fn for_page(page: PageKind) -> Self {
-        match page {
-            PageKind::Live => Self::Live(live::LiveTabState::default()),
-            PageKind::Timeline => Self::Timeline(timeline::TimelineTabState::default()),
-            PageKind::Waveforms => Self::Waveforms(waveforms::WaveformsTabState::default()),
-            PageKind::EventLog => Self::EventLog(event_log::EventLogTabState::default()),
-            PageKind::Recordings => Self::Recordings(recordings::RecordingsTabState::default()),
-            PageKind::Diagnostics => Self::Diagnostics(diagnostics::DiagnosticsTabState::default()),
-        }
-    }
-
-    /// Create a timeline tab with a preset filter.
-    #[must_use]
-    pub fn timeline(preset: timeline::TimelinePreset) -> Self {
-        Self::Timeline(timeline::TimelineTabState::new(preset))
-    }
-}
+pub use studio_views::StudioViews;
 
 /// Inline play/stop controls with a thin progress bar.
 ///
@@ -131,15 +100,6 @@ pub fn format_dbfs(label: &str, dbfs: f32) -> String {
     format!("{label:<4} {dbfs:5.1} dBFS")
 }
 
-/// Format a Silero VAD readout as a fixed 8-character string (`"VAD  98%"` / `"VAD  --%"`).
-#[must_use]
-pub fn format_vad_probability(vad_probability: Option<f32>) -> String {
-    vad_probability.map_or_else(
-        || "VAD  --%".to_owned(),
-        |probability| format!("VAD {}", format_percent(probability)),
-    )
-}
-
 /// Format a compact VAD state + percentage with constant 11-character width.
 #[must_use]
 pub fn format_vad_compact(speech_active: bool, vad_probability: Option<f32>) -> String {
@@ -188,23 +148,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_page_has_a_matching_view_state() {
-        for page in PageKind::ALL {
-            let view = TabView::for_page(page);
-            let matches = matches!(
-                (page, &view),
-                (PageKind::Live, TabView::Live(_))
-                    | (PageKind::Timeline, TabView::Timeline(_))
-                    | (PageKind::Waveforms, TabView::Waveforms(_))
-                    | (PageKind::EventLog, TabView::EventLog(_))
-                    | (PageKind::Recordings, TabView::Recordings(_))
-                    | (PageKind::Diagnostics, TabView::Diagnostics(_))
-            );
-            assert!(matches, "{page:?}");
-        }
-    }
-
-    #[test]
     fn fixed_width_formatters_keep_constant_character_counts() {
         for pct in [0_u8, 1, 9, 10, 98, 100] {
             assert_eq!(format_percent_u8(pct).len(), 4, "pct={pct}");
@@ -215,7 +158,6 @@ mod tests {
 
         let samples = [None, Some(0.0), Some(0.01), Some(0.98), Some(1.0)];
         for sample in samples {
-            assert_eq!(format_vad_probability(sample).len(), 8);
             assert_eq!(format_vad_compact(false, sample).len(), 11);
             assert_eq!(format_vad_compact(true, sample).len(), 11);
         }
@@ -229,10 +171,10 @@ mod tests {
 
     #[test]
     fn dynamic_labels_fit_inside_fixed_slots_and_percentages_have_identical_widths() {
-        use crate::ui_egui::control_bar::VAD_SLOT_WIDTH;
+        use crate::ui_egui::control_bar::LOADING_PCT_SLOT_WIDTH;
+        use crate::ui_egui::control_bar::TRANSPORT_BUTTON_WIDTH;
         use crate::ui_egui::theme::StudioTheme;
-        use crate::ui_egui::views::live::LIVE_STATUS_SLOT_WIDTH;
-        use crate::ui_egui::views::live::LIVE_VAD_SLOT_WIDTH;
+        use crate::ui_egui::views::waveforms::WAVEFORMS_VAD_SLOT_WIDTH;
         use eframe::egui::Color32;
         use eframe::egui::Context;
         use eframe::egui::FontFamily;
@@ -243,7 +185,7 @@ mod tests {
 
         let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
             let mono_small = FontId::new(11.5, FontFamily::Monospace);
-            let prop_small = FontId::new(11.5, FontFamily::Proportional);
+            let button_font = FontId::new(13.0, FontFamily::Proportional);
 
             let pct_widths: Vec<f32> = [0_u8, 1, 9, 10, 98, 100]
                 .into_iter()
@@ -266,33 +208,9 @@ mod tests {
                     (width - first_pct_w).abs() < 0.5,
                     "monospace percentage widths must match: {pct_widths:?}"
                 );
-            }
-
-            let vad_readouts = [
-                format_vad_probability(None),
-                format_vad_probability(Some(0.01)),
-                format_vad_probability(Some(0.98)),
-                format_vad_probability(Some(1.0)),
-            ];
-            let vad_widths: Vec<f32> = vad_readouts
-                .iter()
-                .map(|text| {
-                    ui.fonts_mut(|fonts| {
-                        fonts
-                            .layout_no_wrap(text.clone(), mono_small.clone(), Color32::WHITE)
-                            .size()
-                            .x
-                    })
-                })
-                .collect();
-            for width in &vad_widths {
                 assert!(
-                    (width - vad_widths[0]).abs() < 0.5,
-                    "VAD percentage widths must stay constant: {vad_widths:?}"
-                );
-                assert!(
-                    *width <= LIVE_VAD_SLOT_WIDTH,
-                    "VAD readout width {width} exceeds LIVE_VAD_SLOT_WIDTH {LIVE_VAD_SLOT_WIDTH}"
+                    *width <= LOADING_PCT_SLOT_WIDTH,
+                    "percentage width {width} exceeds LOADING_PCT_SLOT_WIDTH {LOADING_PCT_SLOT_WIDTH}"
                 );
             }
 
@@ -309,27 +227,23 @@ mod tests {
                         .x
                 });
                 assert!(
-                    width <= VAD_SLOT_WIDTH,
-                    "compact VAD `{compact}` width {width} exceeds VAD_SLOT_WIDTH {VAD_SLOT_WIDTH}"
+                    width <= WAVEFORMS_VAD_SLOT_WIDTH,
+                    "compact VAD `{compact}` width {width} exceeds WAVEFORMS_VAD_SLOT_WIDTH {WAVEFORMS_VAD_SLOT_WIDTH}"
                 );
             }
 
-            for status in [
-                "Idle",
-                "Opening mic...",
-                "Listening",
-                "Speech detected",
-                "Draining...",
-            ] {
-                let width = ui.fonts_mut(|fonts| {
+            let icon_and_padding = 12.0 + 5.0 + 18.0;
+            for label in ["Start", "Stop", "Draining..."] {
+                let text_w = ui.fonts_mut(|fonts| {
                     fonts
-                        .layout_no_wrap(status.to_owned(), prop_small.clone(), Color32::WHITE)
+                        .layout_no_wrap(label.to_owned(), button_font.clone(), Color32::WHITE)
                         .size()
                         .x
                 });
                 assert!(
-                    width <= LIVE_STATUS_SLOT_WIDTH,
-                    "status `{status}` width {width} exceeds LIVE_STATUS_SLOT_WIDTH {LIVE_STATUS_SLOT_WIDTH}"
+                    text_w + icon_and_padding <= TRANSPORT_BUTTON_WIDTH,
+                    "transport label `{label}` needs {} > TRANSPORT_BUTTON_WIDTH {TRANSPORT_BUTTON_WIDTH}",
+                    text_w + icon_and_padding,
                 );
             }
         });

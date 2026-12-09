@@ -1,0 +1,42 @@
+//! Persistent view states owned by the studio across page switches.
+
+use super::diagnostics;
+use super::event_log;
+use super::live;
+use super::recordings;
+use super::timeline;
+use super::waveforms;
+use crate::ui_egui::nav::PageKind;
+
+/// One persistent state per studio destination.
+#[derive(Debug, Default)]
+pub struct StudioViews {
+    pub live: live::LiveViewState,
+    pub timeline: timeline::TimelineViewState,
+    pub waveforms: waveforms::WaveformsViewState,
+    pub event_log: event_log::EventLogViewState,
+    pub recordings: recordings::RecordingsViewState,
+    pub diagnostics: diagnostics::DiagnosticsViewState,
+}
+
+impl StudioViews {
+    /// Whether `page` displays live rolling audio waveforms when active.
+    #[must_use]
+    pub const fn page_shows_waveform(page: PageKind) -> bool {
+        matches!(page, PageKind::Live | PageKind::Waveforms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_views_default_lands_on_live_with_ipa_enabled() {
+        let views = StudioViews::default();
+        assert!(views.live.transcript.show_phonemes);
+        assert!(StudioViews::page_shows_waveform(PageKind::Live));
+        assert!(StudioViews::page_shows_waveform(PageKind::Waveforms));
+        assert!(!StudioViews::page_shows_waveform(PageKind::Timeline));
+    }
+}

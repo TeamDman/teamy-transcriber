@@ -23,23 +23,15 @@ use eframe::egui::pos2;
 use eframe::egui::vec2;
 use std::f32::consts::TAU;
 
-/// Semantic vector icons used across the studio chrome and controls.
+/// Semantic vector icons used across the studio navigation rail and controls.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Icon {
-    SplitRight,
-    SplitDown,
     MoreHorizontal,
-    Pin,
     Refresh,
     Play,
     Stop,
     Copy,
-    Close,
     Plus,
-    ChevronRight,
-    ChevronDown,
-    SidebarCollapse,
-    SidebarExpand,
     Live,
     Timeline,
     Waveforms,
@@ -50,21 +42,13 @@ pub enum Icon {
 
 impl Icon {
     /// Every defined vector icon, used by smoke tests.
-    pub const ALL: [Self; 20] = [
-        Self::SplitRight,
-        Self::SplitDown,
+    pub const ALL: [Self; 12] = [
         Self::MoreHorizontal,
-        Self::Pin,
         Self::Refresh,
         Self::Play,
         Self::Stop,
         Self::Copy,
-        Self::Close,
         Self::Plus,
-        Self::ChevronRight,
-        Self::ChevronDown,
-        Self::SidebarCollapse,
-        Self::SidebarExpand,
         Self::Live,
         Self::Timeline,
         Self::Waveforms,
@@ -83,20 +67,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         color,
     );
     match icon {
-        Icon::SplitRight => paint_split_right(painter, box_rect, stroke, color),
-        Icon::SplitDown => paint_split_down(painter, box_rect, stroke, color),
         Icon::MoreHorizontal => paint_more_horizontal(painter, box_rect, color),
-        Icon::Pin => paint_pin(painter, box_rect, stroke, color),
         Icon::Refresh => paint_refresh(painter, box_rect, stroke),
         Icon::Play => paint_play(painter, box_rect, color),
         Icon::Stop => paint_stop(painter, box_rect, color),
         Icon::Copy => paint_copy(painter, box_rect, stroke),
-        Icon::Close => paint_close(painter, box_rect, stroke),
         Icon::Plus => paint_plus(painter, box_rect, stroke),
-        Icon::ChevronRight => paint_chevron(painter, box_rect, stroke, false),
-        Icon::ChevronDown => paint_chevron(painter, box_rect, stroke, true),
-        Icon::SidebarCollapse => paint_sidebar(painter, box_rect, stroke, color, true),
-        Icon::SidebarExpand => paint_sidebar(painter, box_rect, stroke, color, false),
         Icon::Live => paint_live_mic(painter, box_rect, stroke),
         Icon::Timeline => paint_timeline(painter, box_rect, stroke, color),
         Icon::Waveforms => paint_waveforms(painter, box_rect, stroke),
@@ -229,28 +205,6 @@ pub fn icon_label_button(
     response
 }
 
-fn paint_split_right(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {
-    let mid_x = rect.center().x;
-    let right_half = Rect::from_min_max(pos2(mid_x, rect.top()), rect.max);
-    painter.rect_filled(right_half, 1.5, color.gamma_multiply(0.24));
-    painter.rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
-    painter.line_segment(
-        [pos2(mid_x, rect.top()), pos2(mid_x, rect.bottom())],
-        stroke,
-    );
-}
-
-fn paint_split_down(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {
-    let mid_y = rect.center().y;
-    let bottom_half = Rect::from_min_max(pos2(rect.left(), mid_y), rect.max);
-    painter.rect_filled(bottom_half, 1.5, color.gamma_multiply(0.24));
-    painter.rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
-    painter.line_segment(
-        [pos2(rect.left(), mid_y), pos2(rect.right(), mid_y)],
-        stroke,
-    );
-}
-
 fn paint_more_horizontal(painter: &Painter, rect: Rect, color: Color32) {
     let radius = (rect.width().min(rect.height()) * 0.13).clamp(1.2, 2.4);
     let y = rect.center().y;
@@ -258,38 +212,6 @@ fn paint_more_horizontal(painter: &Painter, rect: Rect, color: Color32) {
         let x = rect.left() + rect.width() * fraction;
         painter.circle_filled(pos2(x, y), radius, color);
     }
-}
-
-fn paint_pin(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {
-    let cx = rect.center().x;
-    let w = rect.width();
-    let h = rect.height();
-    painter.line_segment(
-        [
-            pos2(cx - w * 0.28, rect.top() + h * 0.12),
-            pos2(cx + w * 0.28, rect.top() + h * 0.12),
-        ],
-        stroke,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(
-            pos2(cx - w * 0.18, rect.top() + h * 0.14),
-            pos2(cx + w * 0.18, rect.top() + h * 0.54),
-        ),
-        1.0,
-        color,
-    );
-    painter.line_segment(
-        [
-            pos2(cx - w * 0.34, rect.top() + h * 0.54),
-            pos2(cx + w * 0.34, rect.top() + h * 0.54),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [pos2(cx, rect.top() + h * 0.56), pos2(cx, rect.bottom())],
-        stroke,
-    );
 }
 
 fn paint_refresh(painter: &Painter, rect: Rect, stroke: Stroke) {
@@ -355,12 +277,6 @@ fn paint_copy(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.rect_stroke(front, 1.5, stroke, StrokeKind::Inside);
 }
 
-fn paint_close(painter: &Painter, rect: Rect, stroke: Stroke) {
-    let inner = rect.shrink(rect.width() * 0.16);
-    painter.line_segment([inner.left_top(), inner.right_bottom()], stroke);
-    painter.line_segment([inner.right_top(), inner.left_bottom()], stroke);
-}
-
 fn paint_plus(painter: &Painter, rect: Rect, stroke: Stroke) {
     let inner = rect.shrink(rect.width() * 0.12);
     let center = inner.center();
@@ -372,53 +288,6 @@ fn paint_plus(painter: &Painter, rect: Rect, stroke: Stroke) {
         [pos2(center.x, inner.top()), pos2(center.x, inner.bottom())],
         stroke,
     );
-}
-
-fn paint_chevron(painter: &Painter, rect: Rect, stroke: Stroke, down: bool) {
-    let inner = rect.shrink(rect.width() * 0.18);
-    let points = if down {
-        vec![
-            pos2(inner.left(), inner.center().y - inner.height() * 0.2),
-            pos2(inner.center().x, inner.center().y + inner.height() * 0.28),
-            pos2(inner.right(), inner.center().y - inner.height() * 0.2),
-        ]
-    } else {
-        vec![
-            pos2(inner.center().x - inner.width() * 0.2, inner.top()),
-            pos2(inner.center().x + inner.width() * 0.28, inner.center().y),
-            pos2(inner.center().x - inner.width() * 0.2, inner.bottom()),
-        ]
-    };
-    painter.add(Shape::line(points, stroke));
-}
-
-fn paint_sidebar(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32, collapse: bool) {
-    let split_x = rect.left() + rect.width() * 0.34;
-    let rail = Rect::from_min_max(rect.min, pos2(split_x, rect.bottom()));
-    painter.rect_filled(rail, 1.0, color.gamma_multiply(0.28));
-    painter.rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
-    painter.line_segment(
-        [pos2(split_x, rect.top()), pos2(split_x, rect.bottom())],
-        stroke,
-    );
-    let cy = rect.center().y;
-    let rx = rect.left() + rect.width() * 0.68;
-    let dx = rect.width() * 0.14;
-    let dy = rect.height() * 0.18;
-    let points = if collapse {
-        vec![
-            pos2(rx + dx, cy - dy),
-            pos2(rx - dx, cy),
-            pos2(rx + dx, cy + dy),
-        ]
-    } else {
-        vec![
-            pos2(rx - dx, cy - dy),
-            pos2(rx + dx, cy),
-            pos2(rx - dx, cy + dy),
-        ]
-    };
-    painter.add(Shape::line(points, stroke));
 }
 
 fn paint_live_mic(painter: &Painter, rect: Rect, stroke: Stroke) {
@@ -518,7 +387,7 @@ fn paint_diagnostics(painter: &Painter, rect: Rect, stroke: Stroke, color: Color
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_egui::chrome::tab::PageKind;
+    use crate::ui_egui::nav::PageKind;
     use eframe::egui::Context;
 
     #[test]

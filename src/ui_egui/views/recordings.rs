@@ -42,9 +42,9 @@ struct ScanOutcome {
     error: Option<String>,
 }
 
-/// State owned by one recordings tab.
+/// State owned by the recordings view.
 #[derive(Debug, Default)]
-pub struct RecordingsTabState {
+pub struct RecordingsViewState {
     pub entries: Vec<RecordingEntry>,
     pub skipped_incomplete: usize,
     pub error: Option<String>,
@@ -54,7 +54,7 @@ pub struct RecordingsTabState {
     pending_scan: Option<Receiver<ScanOutcome>>,
 }
 
-impl RecordingsTabState {
+impl RecordingsViewState {
     /// Start an asynchronous background rescan of the retained recordings directory.
     pub fn refresh(&mut self, app_home: &AppHome) {
         self.scanned = true;
@@ -107,10 +107,10 @@ impl RecordingsTabState {
     }
 }
 
-/// Render one recordings tab.
+/// Render the recordings view.
 pub fn show(
     ui: &mut Ui,
-    state: &mut RecordingsTabState,
+    state: &mut RecordingsViewState,
     app_home: &AppHome,
     player: &mut AudioPlayer,
 ) {
@@ -138,7 +138,7 @@ pub fn show(
     show_recordings_table(ui, &state.entries, player);
 }
 
-fn show_toolbar(ui: &mut Ui, state: &mut RecordingsTabState, app_home: &AppHome) {
+fn show_toolbar(ui: &mut Ui, state: &mut RecordingsViewState, app_home: &AppHome) {
     ui.horizontal(|ui| {
         let refresh_label = if state.scanning {
             "Scanning..."
@@ -468,21 +468,21 @@ mod tests {
         std::fs::write(store.manifest_path(corrupt_id), "{not valid json").unwrap();
 
         // Test asynchronous background scan flow.
-        let mut tab = RecordingsTabState::default();
-        tab.refresh(&app_home);
-        assert!(tab.scanning);
+        let mut view = RecordingsViewState::default();
+        view.refresh(&app_home);
+        assert!(view.scanning);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while tab.scanning && std::time::Instant::now() < deadline {
-            tab.poll_scan();
+        while view.scanning && std::time::Instant::now() < deadline {
+            view.poll_scan();
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        assert!(!tab.scanning);
-        assert_eq!(tab.error, None);
-        assert_eq!(tab.entries.len(), 1);
-        assert_eq!(tab.entries[0].id, valid_id);
-        assert!((tab.entries[0].duration_secs - 1.0).abs() < f32::EPSILON);
-        assert_eq!(tab.skipped_incomplete, 2);
+        assert!(!view.scanning);
+        assert_eq!(view.error, None);
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].id, valid_id);
+        assert!((view.entries[0].duration_secs - 1.0).abs() < f32::EPSILON);
+        assert_eq!(view.skipped_incomplete, 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

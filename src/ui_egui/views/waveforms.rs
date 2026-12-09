@@ -49,13 +49,27 @@ const WAVEFORM_DISPLAY_LAG: Duration = Duration::from_millis(35);
 /// Maximum gap between adjacent VAD points before splitting the polyline.
 const VAD_GAP_SPLIT_THRESHOLD: Duration = Duration::from_millis(300);
 
-/// State owned by one waveform tab.
+/// Fixed width for the VAD readout slot in the waveforms telemetry row.
+pub const WAVEFORMS_VAD_SLOT_WIDTH: f32 = 104.0;
+const WAVEFORMS_SILENT_SLOT_WIDTH: f32 = 148.0;
+
+/// Visual options for the shared waveform canvas across `Live` and `Waveforms`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveformCanvasOptions<'a> {
+    pub is_live: bool,
+    pub show_vad: bool,
+    pub height: f32,
+    pub show_corner_labels: bool,
+    pub empty_hint: Option<&'a str>,
+}
+
+/// State owned by the Audio & Waveforms view.
 #[derive(Debug)]
-pub struct WaveformsTabState {
+pub struct WaveformsViewState {
     pub show_vad: bool,
 }
 
-impl Default for WaveformsTabState {
+impl Default for WaveformsViewState {
     fn default() -> Self {
         Self { show_vad: true }
     }
@@ -68,7 +82,7 @@ impl Default for WaveformsTabState {
 /// Panics only if a previous holder panicked while mutating studio state.
 pub fn show(
     ui: &mut Ui,
-    state: &mut WaveformsTabState,
+    state: &mut WaveformsViewState,
     studio: &Arc<Mutex<StudioData>>,
     player: &mut AudioPlayer,
 ) {
@@ -119,7 +133,7 @@ struct WaveformSnapshot {
     windows: Vec<(DateTime<Utc>, AudioWindowEntry)>,
 }
 
-fn show_device_line(ui: &mut Ui, snapshot: &WaveformSnapshot, state: &mut WaveformsTabState) {
+fn show_device_line(ui: &mut Ui, snapshot: &WaveformSnapshot, state: &mut WaveformsViewState) {
     ui.horizontal_wrapped(|ui| {
         if let Some(device) = &snapshot.device {
             ui.label(
@@ -147,9 +161,13 @@ fn show_waveform(ui: &mut Ui, snapshot: &WaveformSnapshot, show_vad: bool) {
         ui,
         &snapshot.waveform_bins,
         &snapshot.levels,
-        snapshot.session == SessionStatus::Live,
-        show_vad,
-        170.0,
+        WaveformCanvasOptions {
+            is_live: snapshot.session == SessionStatus::Live,
+            show_vad,
+            height: 170.0,
+            show_corner_labels: true,
+            empty_hint: Some("Waiting for audio..."),
+        },
     );
 }
 
@@ -158,21 +176,18 @@ pub(crate) fn paint_waveform_canvas(
     ui: &mut Ui,
     bins: &[WaveformBin],
     levels: &[LevelSample],
-    is_live: bool,
-    show_vad: bool,
-    height: f32,
+    options: WaveformCanvasOptions<'_>,
 ) {
     let width = ui.available_width().max(120.0);
     let (response, painter) =
-        ui.allocate_painter(eframe::egui::vec2(width, height), Sense::hover());
+        ui.allocate_painter(eframe::egui::vec2(width, options.height), Sense::hover());
     painter.rect_filled(response.rect, 4.0, StudioTheme::BG);
     paint_waveform(
         &painter,
         response.rect,
         bins,
         levels,
-        is_live,
-        show_vad,
+        options,
         Instant::now(),
     );
 }
@@ -194,7 +209,7 @@ fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
                 .fill(StudioTheme::ACCENT)
                 .text(RichText::new(format_dbfs("RMS", rms)).monospace().small()),
         );
-        fixed_slot(ui, 104.0, 20.0, slot_ltr(), |ui| {
+        fixed_slot(ui, WAVEFORMS_VAD_SLOT_WIDTH, 20.0, slot_ltr(), |ui| {
             let vad_text = format_vad_compact(snapshot.speech_active, snapshot.vad_probability);
             ui.label(
                 RichText::new(vad_text)
@@ -204,7 +219,7 @@ fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
                     .color(probability_color(snapshot.vad_probability.unwrap_or(0.0))),
             );
         });
-        fixed_slot(ui, 148.0, 20.0, slot_ltr(), |ui| {
+        fixed_slot(ui, WAVEFORMS_SILENT_SLOT_WIDTH, 20.0, slot_ltr(), |ui| {
             if snapshot.silent_secs >= 3.0 {
                 ui.label(
                     RichText::new(format!("Mic silent {:4.1}s", snapshot.silent_secs))
@@ -500,8 +515,7 @@ fn paint_waveform(
     rect: Rect,
     bins: &[WaveformBin],
     levels: &[LevelSample],
-    is_live: bool,
-    show_vad: bool,
+    options: WaveformCanvasOptions<'_>,
     now: Instant,
 ) {
     let center = rect.center().y;
@@ -513,7 +527,7 @@ fn paint_waveform(
         ],
         Stroke::new(1.0, StudioTheme::BORDER),
     );
-    if let Some(display_now) = waveform_display_now(bins, levels, is_live, now) {
+    if let Some(display_now) = waveform_display_now(bins, levels, options.is_live, now) {
         let clipped = painter.with_clip_rect(rect);
         let stride = stable_bin_stride(rect.width());
         let runs = build_envelope_runs(bins, display_now, rect, stride);
@@ -553,20 +567,28 @@ fn paint_waveform(
             clipped.add(Shape::line(top_points, outline_stroke));
             clipped.add(Shape::line(bottom_points, outline_stroke));
         }
-        paint_vad(&clipped, rect, levels, display_now, show_vad);
+        paint_vad(&clipped, rect, levels, display_now, options.show_vad);
     }
-    painter.text(
-        rect.left_top() + eframe::egui::vec2(8.0, 6.0),
-        Align2::LEFT_TOP,
-        if bins.is_empty() && levels.is_empty() {
-            "Waiting for audio..."
-        } else {
-            "Last 15 s"
-        },
-        FontId::proportional(11.0),
-        StudioTheme::MUTED,
-    );
-    if show_vad {
+    if bins.is_empty() && levels.is_empty() {
+        if let Some(hint) = options.empty_hint {
+            painter.text(
+                rect.left_top() + eframe::egui::vec2(8.0, 6.0),
+                Align2::LEFT_TOP,
+                hint,
+                FontId::proportional(11.0),
+                StudioTheme::MUTED,
+            );
+        }
+    } else if options.show_corner_labels {
+        painter.text(
+            rect.left_top() + eframe::egui::vec2(8.0, 6.0),
+            Align2::LEFT_TOP,
+            "Last 15 s",
+            FontId::proportional(11.0),
+            StudioTheme::MUTED,
+        );
+    }
+    if options.show_corner_labels && options.show_vad {
         painter.text(
             rect.right_top() + eframe::egui::vec2(-8.0, 6.0),
             Align2::RIGHT_TOP,

@@ -1,20 +1,17 @@
-//! Clean default landing view: live model progress, waveform, and copyable transcript.
+//! Calm default landing view: live waveform and copyable transcript.
 
 use super::fixed_slot;
 use super::format_count;
-use super::format_percent_u8;
-use super::format_vad_probability;
 use super::slot_ltr;
 use super::slot_rtl;
+use super::waveforms::WaveformCanvasOptions;
 use super::waveforms::paint_waveform_canvas;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::icons::icon_menu_button;
-use crate::ui_egui::session::DeviceInfo;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::LevelSample;
 use crate::ui_egui::session::ModelStatus;
-use crate::ui_egui::session::OverallModelLoadProgress;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::StudioData;
 use crate::ui_egui::session::StudioMode;
@@ -26,12 +23,10 @@ use crate::ui_egui::session::WaveformBin;
 use crate::ui_egui::theme::StudioTheme;
 use chrono::Local;
 use eframe::egui::Button;
-use eframe::egui::Color32;
 use eframe::egui::ComboBox;
 use eframe::egui::CornerRadius;
 use eframe::egui::Frame;
 use eframe::egui::Margin;
-use eframe::egui::ProgressBar;
 use eframe::egui::RichText;
 use eframe::egui::ScrollArea;
 use eframe::egui::Stroke;
@@ -47,14 +42,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
-/// Fixed slot widths keep dynamic VAD, status, document selector, and buttons from shifting neighbors.
-pub const LIVE_STATUS_SLOT_WIDTH: f32 = 120.0;
-pub const LIVE_VAD_SLOT_WIDTH: f32 = 76.0;
+/// Fixed slot widths keep dynamic counts, document selector, and buttons from shifting neighbors.
 pub const LIVE_COUNT_SLOT_WIDTH: f32 = 76.0;
 pub const COPY_BUTTON_WIDTH: f32 = 96.0;
 const DOCUMENT_PICKER_WIDTH: f32 = 132.0;
 const NEW_DOCUMENT_BUTTON_WIDTH: f32 = 124.0;
-const LOADING_PCT_SLOT_WIDTH: f32 = 40.0;
 const TOOLBAR_ROW_HEIGHT: f32 = 20.0;
 const DRAG_SCROLL_EDGE_ZONE_PX: f32 = 24.0;
 
@@ -69,23 +61,23 @@ pub struct TranscriptDisplayOptions {
 impl Default for TranscriptDisplayOptions {
     fn default() -> Self {
         Self {
-            show_phonemes: false,
+            show_phonemes: true,
             show_timestamps: false,
             auto_scroll: true,
         }
     }
 }
 
-/// State owned by one Live landing tab.
+/// State owned by the Live landing view.
 #[derive(Debug)]
-pub struct LiveTabState {
+pub struct LiveViewState {
     pub show_vad: bool,
     pub transcript: TranscriptDisplayOptions,
     copied_at: Option<Instant>,
     pending_delete: Option<TranscriptDocumentId>,
 }
 
-impl Default for LiveTabState {
+impl Default for LiveViewState {
     fn default() -> Self {
         Self {
             show_vad: true,
@@ -107,16 +99,13 @@ enum DocumentAction {
 
 struct LiveSnapshot {
     session: SessionStatus,
-    device: Option<DeviceInfo>,
     whisper: ModelStatus,
     phone: ModelStatus,
     vad: ModelStatus,
-    loading: Option<OverallModelLoadProgress>,
+    models_loading: bool,
     queued_windows: usize,
     levels: Vec<LevelSample>,
     waveform_bins: Vec<WaveformBin>,
-    speech_active: bool,
-    vad_probability: Option<f32>,
     documents: Vec<TranscriptDocument>,
     active_document_id: TranscriptDocumentId,
     viewing_document_id: TranscriptDocumentId,
@@ -143,14 +132,14 @@ impl LiveSnapshot {
     }
 }
 
-/// Render the clean Live landing view.
+/// Render the calm Live landing view.
 ///
 /// # Panics
 ///
 /// Panics only if a previous holder panicked while mutating studio state.
 pub fn show(
     ui: &mut Ui,
-    state: &mut LiveTabState,
+    state: &mut LiveViewState,
     studio: &Arc<Mutex<StudioData>>,
     diagnostics: &DiagnosticsInfo,
     mode: StudioMode,
@@ -160,16 +149,13 @@ pub fn show(
         let data = studio.lock().expect("studio data lock poisoned");
         LiveSnapshot {
             session: data.session,
-            device: data.device.clone(),
             whisper: data.whisper.clone(),
             phone: data.phone.clone(),
             vad: data.vad.clone(),
-            loading: data.overall_loading_progress(),
+            models_loading: data.overall_loading_progress().is_some(),
             queued_windows: data.queue.queued_windows,
             levels: data.levels.iter().cloned().collect(),
             waveform_bins: data.waveform_bins.iter().copied().collect(),
-            speech_active: data.speech_active,
-            vad_probability: data.vad_probability,
             documents: data.documents.clone(),
             active_document_id: data.active_document_id,
             viewing_document_id: data.viewing_document_id,
@@ -182,32 +168,22 @@ pub fn show(
         state.pending_delete = None;
     }
 
-    Frame::new()
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            if let Some(loading) = &snapshot.loading {
-                show_loading_strip(ui, loading, snapshot.session, snapshot.queued_windows);
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-            }
-            let issues = collect_model_issues(&snapshot, diagnostics, mode);
-            if !issues.is_empty() {
-                for (summary, detail) in issues {
-                    ui.colored_label(StudioTheme::DANGER, summary)
-                        .on_hover_text(detail);
-                }
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-            }
-            show_waveform_section(ui, &snapshot, state);
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            show_transcript_section(ui, &snapshot, state, &mut action);
-        });
+    ui.set_min_size(ui.available_size());
+    let issues = collect_model_issues(&snapshot, diagnostics, mode);
+    if !issues.is_empty() {
+        for (summary, detail) in issues {
+            ui.colored_label(StudioTheme::DANGER, summary)
+                .on_hover_text(detail);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+    }
+    show_waveform_section(ui, &snapshot, state.show_vad);
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+    show_transcript_section(ui, &snapshot, state, &mut action);
 
     if action != DocumentAction::None
         && let Ok(mut data) = studio.lock()
@@ -228,57 +204,6 @@ pub fn show(
             }
         }
     }
-}
-
-fn show_loading_strip(
-    ui: &mut Ui,
-    loading: &OverallModelLoadProgress,
-    session: SessionStatus,
-    queued_windows: usize,
-) {
-    ui.horizontal_wrapped(|ui| {
-        fixed_slot(
-            ui,
-            LOADING_PCT_SLOT_WIDTH,
-            TOOLBAR_ROW_HEIGHT,
-            slot_rtl(),
-            |ui| {
-                ui.label(
-                    RichText::new(format_percent_u8(loading.percent()))
-                        .monospace()
-                        .small()
-                        .strong()
-                        .color(StudioTheme::ACCENT),
-                );
-            },
-        );
-        ui.add(
-            ProgressBar::new(loading.fraction())
-                .desired_width(180.0)
-                .fill(StudioTheme::ACCENT),
-        );
-        ui.label(
-            RichText::new(&loading.stage_label)
-                .small()
-                .color(StudioTheme::TEXT),
-        );
-        if queued_windows > 0 {
-            ui.label(
-                RichText::new(format!(
-                    "· {} buffered",
-                    format_count(queued_windows, "utterance", "utterances")
-                ))
-                .small()
-                .color(StudioTheme::ACCENT),
-            );
-        } else if session == SessionStatus::Live {
-            ui.label(
-                RichText::new("· early speech is buffered")
-                    .small()
-                    .color(StudioTheme::MUTED),
-            );
-        }
-    });
 }
 
 fn collect_model_issues(
@@ -322,82 +247,31 @@ fn collect_model_issues(
     issues
 }
 
-fn show_waveform_section(ui: &mut Ui, snapshot: &LiveSnapshot, state: &mut LiveTabState) {
-    ui.horizontal(|ui| {
-        ui.strong("Microphone");
-        if let Some(device) = &snapshot.device {
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} Hz · {} ch",
-                    device.name, device.sample_rate_hz, device.channels
-                ))
-                .small()
-                .color(StudioTheme::MUTED),
-            );
-        }
-        ui.separator();
-        ui.checkbox(&mut state.show_vad, "VAD overlay");
-        ui.with_layout(slot_rtl(), |ui| {
-            let (status_text, status_color) =
-                live_waveform_status(snapshot.session, snapshot.speech_active);
-            fixed_slot(
-                ui,
-                LIVE_STATUS_SLOT_WIDTH,
-                TOOLBAR_ROW_HEIGHT,
-                slot_rtl(),
-                |ui| {
-                    ui.label(
-                        RichText::new(status_text)
-                            .small()
-                            .strong()
-                            .color(status_color),
-                    );
-                },
-            );
-            fixed_slot(
-                ui,
-                LIVE_VAD_SLOT_WIDTH,
-                TOOLBAR_ROW_HEIGHT,
-                slot_rtl(),
-                |ui| {
-                    if snapshot.session == SessionStatus::Live {
-                        ui.label(
-                            RichText::new(format_vad_probability(snapshot.vad_probability))
-                                .monospace()
-                                .small()
-                                .color(StudioTheme::MUTED),
-                        );
-                    }
-                },
-            );
-        });
-    });
-    ui.add_space(4.0);
-    let waveform_height = (ui.available_height() * 0.28).clamp(64.0, 148.0);
+fn show_waveform_section(ui: &mut Ui, snapshot: &LiveSnapshot, show_vad: bool) {
+    let waveform_height = (ui.available_height() * 0.18).clamp(52.0, 96.0);
+    let empty_hint = match snapshot.session {
+        SessionStatus::Starting => Some("Opening microphone..."),
+        SessionStatus::Live => Some("Waiting for audio..."),
+        SessionStatus::Idle | SessionStatus::Draining => None,
+    };
     paint_waveform_canvas(
         ui,
         &snapshot.waveform_bins,
         &snapshot.levels,
-        snapshot.session == SessionStatus::Live,
-        state.show_vad,
-        waveform_height,
+        WaveformCanvasOptions {
+            is_live: snapshot.session == SessionStatus::Live,
+            show_vad,
+            height: waveform_height,
+            show_corner_labels: false,
+            empty_hint,
+        },
     );
-}
-
-fn live_waveform_status(session: SessionStatus, speech_active: bool) -> (&'static str, Color32) {
-    match session {
-        SessionStatus::Idle => ("Idle", StudioTheme::MUTED),
-        SessionStatus::Starting => ("Opening mic...", StudioTheme::ACCENT),
-        SessionStatus::Draining => ("Draining...", StudioTheme::WARNING),
-        SessionStatus::Live if speech_active => ("Speech detected", StudioTheme::SPEECH),
-        SessionStatus::Live => ("Listening", StudioTheme::SUCCESS),
-    }
 }
 
 fn show_transcript_section(
     ui: &mut Ui,
     snapshot: &LiveSnapshot,
-    state: &mut LiveTabState,
+    state: &mut LiveViewState,
     action: &mut DocumentAction,
 ) {
     let viewing_doc = snapshot.viewing_document();
@@ -415,7 +289,7 @@ fn show_transcript_section(
         viewing_doc.id,
         snapshot.is_viewing_active(),
         snapshot.session,
-        snapshot.loading.is_some(),
+        snapshot.models_loading,
         snapshot.queued_windows,
         &transcript,
         state.transcript.auto_scroll,
@@ -425,7 +299,7 @@ fn show_transcript_section(
 fn show_transcript_toolbar(
     ui: &mut Ui,
     snapshot: &LiveSnapshot,
-    state: &mut LiveTabState,
+    state: &mut LiveViewState,
     transcript: &str,
     action: &mut DocumentAction,
 ) {
@@ -457,6 +331,8 @@ fn show_transcript_toolbar(
         ui.checkbox(&mut state.transcript.show_phonemes, "Show IPA");
         ui.checkbox(&mut state.transcript.show_timestamps, "Timestamps");
         ui.checkbox(&mut state.transcript.auto_scroll, "Auto-scroll");
+        ui.checkbox(&mut state.show_vad, "VAD overlay")
+            .on_hover_text("Show speech activity curve on the waveform");
         ui.with_layout(slot_rtl(), |ui| {
             let copy_label = if just_copied { "Copied" } else { "Copy all" };
             let copy_fg = if just_copied {
@@ -494,7 +370,7 @@ fn show_transcript_toolbar(
 fn show_document_controls(
     ui: &mut Ui,
     snapshot: &LiveSnapshot,
-    state: &mut LiveTabState,
+    state: &mut LiveViewState,
     action: &mut DocumentAction,
 ) {
     let viewing_doc = snapshot.viewing_document();
@@ -561,7 +437,7 @@ fn show_document_controls(
 fn show_document_banner(
     ui: &mut Ui,
     snapshot: &LiveSnapshot,
-    state: &mut LiveTabState,
+    state: &mut LiveViewState,
     action: &mut DocumentAction,
 ) {
     let viewing_doc = snapshot.viewing_document();
@@ -826,6 +702,12 @@ mod tests {
     }
 
     #[test]
+    fn show_ipa_defaults_to_checked_on_startup() {
+        assert!(TranscriptDisplayOptions::default().show_phonemes);
+        assert!(LiveViewState::default().transcript.show_phonemes);
+    }
+
+    #[test]
     fn format_transcript_renders_clean_words_and_optional_phonemes() {
         let items = vec![
             utterance(StudioSource::Microphone, "Hello world.", "həˈloʊ wɜːld"),
@@ -870,16 +752,13 @@ mod tests {
         let default_studio = StudioData::default();
         let snapshot = LiveSnapshot {
             session: SessionStatus::Live,
-            device: None,
             whisper: ModelStatus::Ready { elapsed_ms: 1_000 },
             phone: ModelStatus::Ready { elapsed_ms: 1_200 },
             vad: ModelStatus::Ready { elapsed_ms: 20 },
-            loading: None,
+            models_loading: false,
             queued_windows: 0,
             levels: Vec::new(),
             waveform_bins: Vec::new(),
-            speech_active: false,
-            vad_probability: Some(0.1),
             documents: default_studio.documents,
             active_document_id: default_studio.active_document_id,
             viewing_document_id: default_studio.viewing_document_id,

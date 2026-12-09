@@ -5,13 +5,13 @@ use teamy_tracing::capture::LogBuffer;
 use teamy_tracing::capture::LogLevel;
 use teamy_tracing::gui::LogView;
 
-/// State owned by one event-log tab.
+/// State owned by the event-log view.
 #[derive(Debug)]
-pub struct EventLogTabState {
+pub struct EventLogViewState {
     pub view: LogView,
 }
 
-impl Default for EventLogTabState {
+impl Default for EventLogViewState {
     fn default() -> Self {
         let view = LogView {
             minimum_level: LogLevel::Info,
@@ -21,8 +21,8 @@ impl Default for EventLogTabState {
     }
 }
 
-/// Render one event-log tab.
-pub fn show(ui: &mut Ui, state: &mut EventLogTabState, buffer: &LogBuffer) {
+/// Render the event-log view.
+pub fn show(ui: &mut Ui, state: &mut EventLogViewState, buffer: &LogBuffer) {
     ui.horizontal(|ui| {
         if ui.button("Copy diagnostics").clicked() {
             ui.ctx().copy_text(diagnostic_text(buffer));
@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn event_log_defaults_to_info_level() {
-        let state = EventLogTabState::default();
+        let state = EventLogViewState::default();
         assert_eq!(state.view.minimum_level, LogLevel::Info);
     }
 }

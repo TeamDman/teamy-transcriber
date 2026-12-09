@@ -98,7 +98,7 @@ impl TimelineCategory {
     ];
 }
 
-/// Independent category toggles for one timeline tab.
+/// Independent category toggles for the timeline view.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TimelineFilter {
     enabled: BTreeSet<TimelineCategory>,
@@ -189,9 +189,9 @@ fn category_of(kind: &TimelineKind) -> TimelineCategory {
     }
 }
 
-/// State owned by one timeline tab.
+/// State owned by the timeline view.
 #[derive(Debug)]
-pub struct TimelineTabState {
+pub struct TimelineViewState {
     pub preset: TimelinePreset,
     pub filter: TimelineFilter,
     pub search: String,
@@ -200,14 +200,14 @@ pub struct TimelineTabState {
     confirm_clear: bool,
 }
 
-impl Default for TimelineTabState {
+impl Default for TimelineViewState {
     fn default() -> Self {
         Self::new(TimelinePreset::All)
     }
 }
 
-impl TimelineTabState {
-    /// Timeline tab with a preset filter.
+impl TimelineViewState {
+    /// Timeline state with a preset filter.
     #[must_use]
     pub fn new(preset: TimelinePreset) -> Self {
         Self {
@@ -240,14 +240,14 @@ impl TimelineTabState {
     }
 }
 
-/// Render one timeline tab.
+/// Render the timeline view.
 ///
 /// # Panics
 ///
 /// Panics only if a previous holder panicked while mutating studio state.
 pub fn show(
     ui: &mut Ui,
-    state: &mut TimelineTabState,
+    state: &mut TimelineViewState,
     studio: &Arc<Mutex<StudioData>>,
     player: &mut AudioPlayer,
 ) {
@@ -303,7 +303,7 @@ pub fn show(
 
 fn show_filter_bar(
     ui: &mut Ui,
-    state: &mut TimelineTabState,
+    state: &mut TimelineViewState,
     matching_count: usize,
     has_any_entries: bool,
     copy_requested: &mut bool,
@@ -418,7 +418,7 @@ fn visible_text(data: &StudioData, visible: &[usize]) -> String {
 
 fn show_entries_table(
     ui: &mut Ui,
-    state: &TimelineTabState,
+    state: &TimelineViewState,
     data: &StudioData,
     visible: &[usize],
     player: &mut AudioPlayer,
@@ -584,14 +584,14 @@ mod tests {
     #[test]
     fn two_timeline_tabs_filter_the_same_stream_independently() {
         let stream = [words(), log(LogLevel::Info), log(LogLevel::Error)];
-        let mic = TimelineTabState::new(TimelinePreset::MyMic);
-        let logs = TimelineTabState::new(TimelinePreset::Logs);
+        let mic = TimelineViewState::new(TimelinePreset::MyMic);
+        let logs = TimelineViewState::new(TimelinePreset::Logs);
         let mic_visible = stream.iter().filter(|entry| mic.accepts(entry)).count();
         let log_visible = stream.iter().filter(|entry| logs.accepts(entry)).count();
         assert_eq!(mic_visible, 1);
         assert_eq!(log_visible, 2);
 
-        let mut warn = TimelineTabState::new(TimelinePreset::WarnError);
+        let mut warn = TimelineViewState::new(TimelinePreset::WarnError);
         assert_eq!(stream.iter().filter(|entry| warn.accepts(entry)).count(), 1);
         warn.filter.set(TimelineCategory::Info, true);
         assert_eq!(stream.iter().filter(|entry| warn.accepts(entry)).count(), 2);
@@ -599,8 +599,8 @@ mod tests {
 
     #[test]
     fn toggling_a_category_only_changes_that_tab() {
-        let mut mic = TimelineTabState::new(TimelinePreset::MyMic);
-        let all = TimelineTabState::new(TimelinePreset::All);
+        let mut mic = TimelineViewState::new(TimelinePreset::MyMic);
+        let all = TimelineViewState::new(TimelinePreset::All);
         let info = log(LogLevel::Info);
         assert!(!mic.accepts(&info));
         assert!(all.accepts(&info));
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn search_matches_rendered_text() {
-        let mut state = TimelineTabState::new(TimelinePreset::All);
+        let mut state = TimelineViewState::new(TimelinePreset::All);
         state.search = "HELLO".to_owned();
         assert!(state.accepts(&words()));
         assert!(!state.accepts(&log(LogLevel::Info)));
@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn all_preset_hides_noisy_debug_logs_until_explicitly_enabled() {
-        let mut all = TimelineTabState::new(TimelinePreset::All);
+        let mut all = TimelineViewState::new(TimelinePreset::All);
         let debug = log(LogLevel::Debug);
         assert!(!all.accepts(&debug));
         assert!(all.accepts(&words()));
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn window_filter_only_shows_audio_windows() {
-        let state = TimelineTabState::new(TimelinePreset::AudioWindows);
+        let state = TimelineViewState::new(TimelinePreset::AudioWindows);
         let window = entry(TimelineKind::AudioWindow(AudioWindowEntry {
             window: RecordingId::new(),
             source: StudioSource::Microphone,

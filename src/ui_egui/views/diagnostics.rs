@@ -12,16 +12,16 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// State owned by one diagnostics tab.
+/// State owned by the diagnostics view.
 #[derive(Debug, Default)]
-pub struct DiagnosticsTabState {
+pub struct DiagnosticsViewState {
     pub show_ids: bool,
 }
 
-/// Render one diagnostics tab.
+/// Render the diagnostics view.
 pub fn show(
     ui: &mut Ui,
-    state: &mut DiagnosticsTabState,
+    state: &mut DiagnosticsViewState,
     devices: &mut DeviceInventory,
     diagnostics: &DiagnosticsInfo,
     studio: &Arc<Mutex<StudioData>>,

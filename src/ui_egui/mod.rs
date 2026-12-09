@@ -4,10 +4,10 @@
 //! application builds its views on this single import path.
 mod app;
 pub mod audio_player;
-pub mod chrome;
 pub mod control_bar;
 pub mod fonts;
 pub mod icons;
+pub mod nav;
 pub mod session;
 pub mod theme;
 pub mod views;
