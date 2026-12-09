@@ -33,7 +33,6 @@ const STATUS_ROW_HEIGHT: f32 = 20.0;
 #[derive(Clone, Debug)]
 struct ControlTelemetry {
     session: SessionStatus,
-    silent_secs: f32,
     loading: Option<OverallModelLoadProgress>,
     queued_windows: usize,
     model_failure: Option<String>,
@@ -52,7 +51,6 @@ impl ControlTelemetry {
             });
         Self {
             session: data.session,
-            silent_secs: data.silent_secs,
             loading: data.overall_loading_progress(),
             queued_windows: data.queue.queued_windows,
             model_failure,
@@ -85,12 +83,6 @@ pub fn show(
     } else if let Some(notice) = &telemetry.startup_notice {
         ui.add_space(4.0);
         ui.colored_label(StudioTheme::WARNING, notice);
-    } else if telemetry.session == SessionStatus::Live && telemetry.silent_secs >= 3.0 {
-        ui.add_space(4.0);
-        ui.colored_label(
-            StudioTheme::WARNING,
-            "Microphone input appears silent. Check mute switch or selected device.",
-        );
     }
 }
 
