@@ -61,12 +61,14 @@ mod platform {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::CallWindowProcW;
@@ -75,11 +77,22 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
     use windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC;
     use windows::Win32::UI::WindowsAndMessaging::GetMenu;
+    use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowLongW;
+    use windows::Win32::UI::WindowsAndMessaging::ICON_BIG;
+    use windows::Win32::UI::WindowsAndMessaging::ICON_SMALL;
+    use windows::Win32::UI::WindowsAndMessaging::IMAGE_ICON;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::UI::WindowsAndMessaging::LR_SHARED;
+    use windows::Win32::UI::WindowsAndMessaging::LoadImageW;
     use windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CYICON;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
     use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
@@ -87,7 +100,9 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
     use windows::Win32::UI::WindowsAndMessaging::WM_GETMINMAXINFO;
     use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+    use windows::Win32::UI::WindowsAndMessaging::WM_SETICON;
     use windows::Win32::UI::WindowsAndMessaging::WNDPROC;
+    use windows::core::w;
 
     #[derive(Clone, Copy)]
     struct SubclassState {
@@ -122,6 +137,7 @@ mod platform {
             };
             let hwnd_key = win32.hwnd.get();
             let hwnd = HWND(hwnd_key as *mut c_void);
+            apply_embedded_window_icon(hwnd);
             let proc_addr = (studio_wndproc as *const ()).addr().cast_signed();
             // SAFETY: `hwnd` is a valid Win32 window handle owned by this GUI thread, and
             // `studio_wndproc` matches Win32's `WNDPROC` ABI.
@@ -222,6 +238,50 @@ mod platform {
             }
             WM_DPICHANGED => handle_dpi_changed(hwnd, hwnd_key, state, wparam, lparam),
             _ => call_prev(state.orig_proc, hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn apply_embedded_window_icon(hwnd: HWND) {
+        // SAFETY: Querying the current executable module handle is always safe.
+        let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+            return;
+        };
+        let instance = HINSTANCE(module.0);
+        // SAFETY: Querying standard Win32 icon dimensions is always safe.
+        let small_width = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        // SAFETY: Querying standard Win32 icon dimensions is always safe.
+        let small_height = unsafe { GetSystemMetrics(SM_CYSMICON) };
+        // SAFETY: Querying standard Win32 icon dimensions is always safe.
+        let large_width = unsafe { GetSystemMetrics(SM_CXICON) };
+        // SAFETY: Querying standard Win32 icon dimensions is always safe.
+        let large_height = unsafe { GetSystemMetrics(SM_CYICON) };
+
+        for (slot, width, height) in [
+            (ICON_SMALL, small_width, small_height),
+            (ICON_BIG, large_width, large_height),
+        ] {
+            // SAFETY: Loading a shared embedded `main_icon` resource from the current module
+            // does not transfer ownership (Windows manages `LR_SHARED` handles).
+            if let Ok(icon) = unsafe {
+                LoadImageW(
+                    Some(instance),
+                    w!("main_icon"),
+                    IMAGE_ICON,
+                    width,
+                    height,
+                    LR_SHARED,
+                )
+            } {
+                // SAFETY: `hwnd` is the live root window and `icon` is a valid shared HICON.
+                let _ = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(slot as usize)),
+                        Some(LPARAM(icon.0 as isize)),
+                    )
+                };
+            }
         }
     }
 

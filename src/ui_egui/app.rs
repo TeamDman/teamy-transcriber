@@ -57,14 +57,14 @@ pub fn run(
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
             .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
-            .with_title("Teamy Transcriber Studio"),
+            .with_title("Teamy Transcriber"),
         ..eframe::NativeOptions::default()
     };
     let app_home = app_home.clone();
     let cache_home = cache_home.clone();
     let cancellation = cancellation.clone();
     eframe::run_native(
-        "Teamy Transcriber Studio",
+        "Teamy Transcriber",
         options,
         Box::new(move |cc| {
             Ok(Box::new(StudioApp::new(
