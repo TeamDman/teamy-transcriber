@@ -64,6 +64,7 @@ use transcript_output::TranscriptOutput;
 use transcript_stream::TranscriptStream;
 use transcript_text::TranscriptText;
 pub(crate) use transcription_options::LiveTranscriptionOptions;
+pub use transcription_options::SpeechFlushSignal;
 
 #[derive(Clone, Copy)]
 enum EmitKind {
@@ -711,6 +712,9 @@ fn pipeline_with_setup<T>(
     let queued_audio_ms = Arc::new(AtomicU64::new(0));
     let drain_announced = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| {
+        if let Some(signal) = &options.flush_signal {
+            signal.set_recorder_count(captures.len());
+        }
         let producers: Vec<_> = captures
             .into_iter()
             .zip(detector_states)
@@ -733,6 +737,7 @@ fn pipeline_with_setup<T>(
                     queued_windows: Arc::clone(&queued_windows),
                     queued_audio_ms: Arc::clone(&queued_audio_ms),
                     vad_level: Some(SharedVadLevel::default()),
+                    seen_flush_epoch: 0,
                 };
                 let source = input.source.name();
                 let queued_windows = Arc::clone(&queued_windows);
@@ -881,6 +886,7 @@ struct WindowRecorder<'a> {
     queued_windows: Arc<AtomicUsize>,
     queued_audio_ms: Arc<AtomicU64>,
     vad_level: Option<SharedVadLevel>,
+    seen_flush_epoch: u64,
 }
 
 impl WindowRecorder<'_> {
@@ -1036,6 +1042,13 @@ impl WindowRecorder<'_> {
                     }
                 }
             }
+        }
+        if let Some(signal) = &self.options.flush_signal
+            && let Some(target_epoch) = signal.pending_epoch(self.seen_flush_epoch)
+        {
+            self.finish_ready()?;
+            self.seen_flush_epoch = target_epoch;
+            signal.ack_recorder(target_epoch);
         }
         Ok(())
     }
@@ -1232,6 +1245,7 @@ mod tests {
             inactivity: None,
             transcript_file: None,
             telemetry: None,
+            flush_signal: None,
         }
     }
 

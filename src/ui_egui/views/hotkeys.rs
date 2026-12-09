@@ -123,7 +123,7 @@ fn show_add_section(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut Hot
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Action").small().color(StudioTheme::MUTED));
                 ComboBox::from_id_salt("hotkey-new-action")
-                    .width(230.0)
+                    .width(280.0)
                     .selected_text(state.selected_action.label())
                     .show_ui(ui, |ui| {
                         for action in HotkeyAction::ALL {
@@ -235,7 +235,7 @@ fn show_binding_row(
 
                 let mut selected_action = binding.action;
                 ComboBox::from_id_salt(("hotkey-row-action", binding.id))
-                    .width(220.0)
+                    .width(280.0)
                     .selected_text(selected_action.label())
                     .show_ui(ui, |ui| {
                         for action in HotkeyAction::ALL {

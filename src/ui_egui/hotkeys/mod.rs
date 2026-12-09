@@ -3,9 +3,11 @@
 #[cfg(windows)]
 mod win32_listener;
 
+use crate::live_microphone::SpeechFlushSignal;
 use crate::paths::AppHome;
 use crate::ui_egui::session::StudioData;
 use crate::ui_egui::views::live::format_transcript;
+use crate::ui_egui::win32_window;
 use chrono::DateTime;
 use chrono::Local;
 use eframe::egui::Context;
@@ -34,17 +36,19 @@ const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub enum HotkeyAction {
     #[default]
     CopyNewDocAndPaste,
+    ToggleDictationOverlay,
 }
 
 impl HotkeyAction {
     /// Every selectable hotkey action in dropdown order.
-    pub const ALL: [Self; 1] = [Self::CopyNewDocAndPaste];
+    pub const ALL: [Self; 2] = [Self::CopyNewDocAndPaste, Self::ToggleDictationOverlay];
 
     /// Short dropdown label.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::CopyNewDocAndPaste => "Copy, new document & paste",
+            Self::ToggleDictationOverlay => "Dictation overlay (start / finish & paste)",
         }
     }
 
@@ -54,6 +58,9 @@ impl HotkeyAction {
         match self {
             Self::CopyNewDocAndPaste => {
                 "Copy the active transcript to the clipboard, start a fresh document, and paste into the focused app."
+            }
+            Self::ToggleDictationOverlay => {
+                "First press opens a floating waveform and live transcript near your cursor. Second press finishes transcribing, copies, starts a new document, and pastes."
             }
         }
     }
@@ -652,12 +659,58 @@ pub struct TriggerFeedback {
     pub ok: bool,
 }
 
+/// Lifecycle phase of the floating dictation overlay popup.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverlayPhase {
+    #[default]
+    Hidden,
+    Listening,
+    Finishing,
+}
+
+/// Snapshot of the floating dictation overlay state read by the `egui` viewport each frame.
+#[derive(Clone, Debug, Default)]
+pub struct OverlayState {
+    pub phase: OverlayPhase,
+    pub position: Option<[f32; 2]>,
+    pub hotkey_label: String,
+    pub open_generation: u64,
+    pub request_start_session: bool,
+}
+
+/// Default logical dimensions of the floating dictation overlay card.
+pub const OVERLAY_DEFAULT_SIZE: [f32; 2] = [380.0, 176.0];
+
 #[derive(Debug, Default)]
 pub(crate) struct SharedHotkeyState {
     pub bindings: Vec<HotkeyBinding>,
     pub paused: bool,
     pub statuses: HashMap<u32, RegistrationStatus>,
     pub last_feedback: Option<TriggerFeedback>,
+    pub overlay: OverlayState,
+}
+
+/// Open the floating dictation overlay near the cursor and prepare a fresh document if needed.
+pub(crate) fn open_dictation_overlay(
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    studio: &Arc<Mutex<StudioData>>,
+    hotkey_label: String,
+    pixels_per_point: f32,
+) {
+    let position = win32_window::cursor_overlay_position(OVERLAY_DEFAULT_SIZE, pixels_per_point);
+    if let Ok(mut data) = studio.lock() {
+        if !data.active_document().is_empty() {
+            data.new_document();
+        }
+        data.return_to_live_document();
+    }
+    if let Ok(mut state) = shared.lock() {
+        state.overlay.phase = OverlayPhase::Listening;
+        state.overlay.position = position;
+        state.overlay.hotkey_label = hotkey_label;
+        state.overlay.open_generation = state.overlay.open_generation.wrapping_add(1);
+        state.overlay.request_start_session = true;
+    }
 }
 
 /// Execute `CopyNewDocAndPaste` against `StudioData`, only starting a new document if
@@ -743,7 +796,12 @@ impl std::fmt::Debug for HotkeyManager {
 impl HotkeyManager {
     /// Load saved hotkeys from `app_home` and start the global listener.
     #[must_use]
-    pub fn new(app_home: AppHome, studio: Arc<Mutex<StudioData>>, ctx: Context) -> Self {
+    pub fn new(
+        app_home: AppHome,
+        studio: Arc<Mutex<StudioData>>,
+        flush_signal: Arc<SpeechFlushSignal>,
+        ctx: Context,
+    ) -> Self {
         let (config, load_error) = match HotkeyConfig::load(&app_home) {
             Ok(config) => (config, None),
             Err(error) => {
@@ -756,6 +814,7 @@ impl HotkeyManager {
             paused: false,
             statuses: HashMap::new(),
             last_feedback: None,
+            overlay: OverlayState::default(),
         }));
         let copy_options = Arc::new(TranscriptCopyOptions::default());
 
@@ -763,11 +822,12 @@ impl HotkeyManager {
         let listener = win32_listener::Win32HotkeyListener::start(
             Arc::clone(&shared),
             studio,
+            flush_signal,
             Arc::clone(&copy_options),
             ctx,
         );
         #[cfg(not(windows))]
-        let _ = (studio, ctx);
+        let _ = (studio, flush_signal, ctx);
 
         let manager = Self {
             app_home,
@@ -780,6 +840,29 @@ impl HotkeyManager {
         };
         manager.notify_listener();
         manager
+    }
+
+    /// Snapshot of the floating dictation overlay state.
+    #[must_use]
+    pub fn overlay_state(&self) -> OverlayState {
+        self.shared
+            .lock()
+            .map_or_default(|state| state.overlay.clone())
+    }
+
+    /// Consume a pending request to ensure live capture is running for the overlay.
+    #[must_use]
+    pub fn take_overlay_start_request(&self) -> bool {
+        self.shared.lock().is_ok_and(|mut state| {
+            std::mem::replace(&mut state.overlay.request_start_session, false)
+        })
+    }
+
+    /// Dismiss the floating dictation overlay without pasting.
+    pub fn dismiss_overlay(&self) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.overlay.phase = OverlayPhase::Hidden;
+        }
     }
 
     /// Mirror Live view transcript formatting toggles (`Show IPA`, `Timestamps`).

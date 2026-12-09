@@ -3,12 +3,15 @@
 use super::HotkeyAction;
 use super::HotkeyBinding;
 use super::HotkeyChord;
+use super::OverlayPhase;
 use super::RegistrationStatus;
 use super::SharedHotkeyState;
 use super::TranscriptCopyOptions;
 use super::TriggerFeedback;
 use super::copy_active_transcript_and_start_new_doc;
 use super::format_copy_paste_feedback;
+use super::open_dictation_overlay;
+use crate::live_microphone::SpeechFlushSignal;
 use crate::ui_egui::session::StudioData;
 use arboard::Clipboard;
 use chrono::Local;
@@ -65,6 +68,9 @@ const WM_APP_SYNC_HOTKEYS: u32 = WM_APP + 1;
 const KEY_RELEASE_TIMEOUT: Duration = Duration::from_millis(450);
 const KEY_RELEASE_POLL: Duration = Duration::from_millis(10);
 const CLIPBOARD_SETTLE_DELAY: Duration = Duration::from_millis(20);
+const FLUSH_ACK_TIMEOUT: Duration = Duration::from_millis(400);
+const TRANSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(super) struct Win32HotkeyListener {
     thread_id: u32,
@@ -75,6 +81,7 @@ impl Win32HotkeyListener {
     pub(super) fn start(
         shared: Arc<Mutex<SharedHotkeyState>>,
         studio: Arc<Mutex<StudioData>>,
+        flush_signal: Arc<SpeechFlushSignal>,
         copy_options: Arc<TranscriptCopyOptions>,
         ctx: Context,
     ) -> Option<Self> {
@@ -82,7 +89,14 @@ impl Win32HotkeyListener {
         let handle = thread::Builder::new()
             .name("hotkey-listener".to_owned())
             .spawn(move || {
-                run_message_loop(&ready_tx, &shared, &studio, &copy_options, &ctx);
+                run_message_loop(
+                    &ready_tx,
+                    &shared,
+                    &studio,
+                    &flush_signal,
+                    &copy_options,
+                    &ctx,
+                );
             })
             .ok()?;
 
@@ -114,6 +128,7 @@ fn run_message_loop(
     ready_tx: &mpsc::Sender<u32>,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
+    flush_signal: &Arc<SpeechFlushSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
     ctx: &Context,
 ) {
@@ -143,7 +158,14 @@ fn run_message_loop(
                 if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
                     && let Some(binding) = registered.get(&hotkey_id).cloned()
                 {
-                    handle_hotkey_trigger(&binding, shared, studio, copy_options, ctx);
+                    handle_hotkey_trigger(
+                        &binding,
+                        shared,
+                        studio,
+                        flush_signal,
+                        copy_options,
+                        ctx,
+                    );
                 }
             }
             _ => {}
@@ -236,6 +258,7 @@ fn handle_hotkey_trigger(
     binding: &HotkeyBinding,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
+    flush_signal: &Arc<SpeechFlushSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
     ctx: &Context,
 ) {
@@ -247,7 +270,121 @@ fn handle_hotkey_trigger(
             }
             ctx.request_repaint();
         }
+        HotkeyAction::ToggleDictationOverlay => {
+            toggle_dictation_overlay(
+                binding.chord,
+                shared,
+                studio,
+                flush_signal,
+                copy_options,
+                ctx,
+            );
+        }
     }
+}
+
+fn toggle_dictation_overlay(
+    chord: HotkeyChord,
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    studio: &Arc<Mutex<StudioData>>,
+    flush_signal: &Arc<SpeechFlushSignal>,
+    copy_options: &Arc<TranscriptCopyOptions>,
+    ctx: &Context,
+) {
+    let phase = shared
+        .lock()
+        .map_or(OverlayPhase::Hidden, |state| state.overlay.phase);
+
+    match phase {
+        OverlayPhase::Hidden => {
+            open_dictation_overlay(
+                shared,
+                studio,
+                chord.display_label(),
+                ctx.pixels_per_point(),
+            );
+            ctx.request_repaint();
+        }
+        OverlayPhase::Listening => {
+            if let Ok(mut state) = shared.lock() {
+                state.overlay.phase = OverlayPhase::Finishing;
+            }
+            ctx.request_repaint();
+
+            let shared = Arc::clone(shared);
+            let studio = Arc::clone(studio);
+            let flush_signal = Arc::clone(flush_signal);
+            let copy_options = Arc::clone(copy_options);
+            let ctx = ctx.clone();
+            let _ = thread::Builder::new()
+                .name("hotkey-overlay-commit".to_owned())
+                .spawn(move || {
+                    finish_overlay_and_paste(
+                        chord,
+                        &shared,
+                        &studio,
+                        &flush_signal,
+                        &copy_options,
+                        &ctx,
+                    );
+                });
+        }
+        OverlayPhase::Finishing => {
+            debug!("dictation overlay is already finishing transcription; ignoring repeat press");
+        }
+    }
+}
+
+fn finish_overlay_and_paste(
+    chord: HotkeyChord,
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    studio: &Arc<Mutex<StudioData>>,
+    flush_signal: &Arc<SpeechFlushSignal>,
+    copy_options: &Arc<TranscriptCopyOptions>,
+    ctx: &Context,
+) {
+    let target_epoch = flush_signal.request_flush();
+    let flush_deadline = Instant::now() + FLUSH_ACK_TIMEOUT;
+    while !flush_signal.is_flushed(target_epoch) && Instant::now() < flush_deadline {
+        if is_overlay_cancelled(shared) {
+            return;
+        }
+        thread::sleep(DRAIN_POLL_INTERVAL);
+    }
+
+    // Give telemetry a brief moment to record any freshly flushed window as queued.
+    thread::sleep(Duration::from_millis(25));
+
+    let drain_deadline = Instant::now() + TRANSCRIPTION_DRAIN_TIMEOUT;
+    while Instant::now() < drain_deadline {
+        if is_overlay_cancelled(shared) {
+            return;
+        }
+        let pending = studio
+            .lock()
+            .is_ok_and(|data| data.has_pending_transcription());
+        if !pending {
+            break;
+        }
+        thread::sleep(DRAIN_POLL_INTERVAL);
+    }
+
+    if is_overlay_cancelled(shared) {
+        return;
+    }
+
+    let feedback = execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx);
+    if let Ok(mut state) = shared.lock() {
+        state.overlay.phase = OverlayPhase::Hidden;
+        state.last_feedback = Some(feedback);
+    }
+    ctx.request_repaint();
+}
+
+fn is_overlay_cancelled(shared: &Arc<Mutex<SharedHotkeyState>>) -> bool {
+    shared
+        .lock()
+        .is_ok_and(|state| state.overlay.phase == OverlayPhase::Hidden)
 }
 
 fn execute_copy_new_doc_and_paste(

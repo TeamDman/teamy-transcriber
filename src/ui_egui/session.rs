@@ -14,6 +14,7 @@ use crate::live_microphone::ModelComponent;
 use crate::live_microphone::ModelLoadProgress;
 use crate::live_microphone::ModelLoadStage;
 use crate::live_microphone::Recognition;
+use crate::live_microphone::SpeechFlushSignal;
 use crate::live_microphone::run_live_session;
 use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
 use crate::logging_init::shared_log_buffer;
@@ -627,6 +628,23 @@ impl StudioData {
     #[must_use]
     pub fn is_viewing_active_document(&self) -> bool {
         self.viewing_document_id == self.active_document_id
+    }
+
+    /// Whether any captured audio window is still queued or actively transcribing.
+    #[must_use]
+    pub fn has_pending_transcription(&self) -> bool {
+        self.queue.queued_windows > 0
+            || self.is_transcribing()
+            || self.timeline.iter().rev().take(32).any(|entry| {
+                matches!(
+                    &entry.kind,
+                    TimelineKind::AudioWindow(window)
+                        if matches!(
+                            window.status,
+                            AudioWindowStatus::Queued | AudioWindowStatus::Transcribing
+                        )
+                )
+            })
     }
 
     /// Start a fresh live transcript document while preserving earlier documents in history.
@@ -1269,6 +1287,7 @@ pub struct SessionSettings {
 #[derive(Debug)]
 pub struct SessionController {
     studio: Arc<Mutex<StudioData>>,
+    flush_signal: Arc<SpeechFlushSignal>,
     token: Option<CancellationToken>,
     thread: Option<JoinHandle<()>>,
     app_home: AppHome,
@@ -1282,6 +1301,7 @@ impl SessionController {
     pub fn new(app_home: AppHome, cache_home: CacheHome, cuda: CudaWhisperOptions) -> Self {
         Self {
             studio: Arc::new(Mutex::new(StudioData::default())),
+            flush_signal: Arc::new(SpeechFlushSignal::default()),
             token: None,
             thread: None,
             app_home,
@@ -1294,6 +1314,12 @@ impl SessionController {
     #[must_use]
     pub fn studio(&self) -> &Arc<Mutex<StudioData>> {
         &self.studio
+    }
+
+    /// Shared lock-free flush signal used to commit in-progress speech immediately.
+    #[must_use]
+    pub fn flush_signal(&self) -> &Arc<SpeechFlushSignal> {
+        &self.flush_signal
     }
 
     /// Lock the shared studio projection.
@@ -1388,6 +1414,7 @@ impl SessionController {
         let token = CancellationToken::new();
         self.token = Some(token.clone());
         let studio = Arc::clone(&self.studio);
+        let flush_signal = Arc::clone(&self.flush_signal);
         let cuda = self.cuda;
         let chunk_ms = settings.chunk_ms;
         let keep_recording = settings.keep_recording;
@@ -1409,6 +1436,7 @@ impl SessionController {
                     inactivity: None,
                     transcript_file: None,
                     telemetry: Some(telemetry),
+                    flush_signal: Some(Arc::clone(&flush_signal)),
                 };
                 tracing::info!(mode = recognition_name, "Studio live session starting");
                 let result = token.with_scope(|cancellation| {
@@ -1422,6 +1450,7 @@ impl SessionController {
                         &mut std::io::sink(),
                     )
                 });
+                flush_signal.clear_recorders();
                 match result {
                     Ok(()) => tracing::info!("Studio live session stopped"),
                     Err(error) => {

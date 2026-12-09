@@ -67,6 +67,10 @@ mod platform {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+    use windows::Win32::Graphics::Gdi::MONITORINFO;
+    use windows::Win32::Graphics::Gdi::MonitorFromPoint;
     use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::CallWindowProcW;
@@ -74,6 +78,7 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
     use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
     use windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     use windows::Win32::UI::WindowsAndMessaging::GetMenu;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowLongW;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
@@ -149,6 +154,10 @@ mod platform {
             Self {
                 hwnd_key: Some(hwnd_key),
             }
+        }
+
+        pub(crate) const fn hwnd_bits(&self) -> Option<isize> {
+            self.hwnd_key
         }
 
         pub(crate) fn update_zoom_factor(&self, zoom_factor: f32) {
@@ -328,6 +337,61 @@ mod platform {
         }
         LRESULT(0)
     }
+
+    /// Compute a logical screen position near the mouse cursor, clamped inside the
+    /// active monitor's work area so the floating dictation overlay never clips off-screen.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "screen coordinates in pixels fit comfortably in f32"
+    )]
+    pub(crate) fn cursor_overlay_position(
+        overlay_logical_size: [f32; 2],
+        pixels_per_point: f32,
+    ) -> Option<[f32; 2]> {
+        let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            pixels_per_point
+        } else {
+            1.0
+        };
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` is a valid writable `POINT` on the stack.
+        unsafe { GetCursorPos(&raw mut cursor) }.ok()?;
+
+        // SAFETY: `MonitorFromPoint` accepts any screen coordinate and returns the nearest monitor.
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).ok()?,
+            ..MONITORINFO::default()
+        };
+        // SAFETY: `info.cbSize` is initialized and `info` is writable.
+        let got_info = unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool();
+
+        let width_px = overlay_logical_size[0] * scale;
+        let height_px = overlay_logical_size[1] * scale;
+        let margin_px = 14.0 * scale;
+        let cursor_gap_px = 18.0 * scale;
+
+        // Place slightly below and centered on the cursor so the focused text input remains visible.
+        let mut x_px = cursor.x as f32 - width_px * 0.5;
+        let mut y_px = cursor.y as f32 + cursor_gap_px;
+
+        if got_info {
+            let work = info.rcWork;
+            let min_x = work.left as f32 + margin_px;
+            let max_x = (work.right as f32 - width_px - margin_px).max(min_x);
+            let min_y = work.top as f32 + margin_px;
+            let max_y = (work.bottom as f32 - height_px - margin_px).max(min_y);
+
+            // If placing below the cursor would collide with the bottom edge, flip above the cursor.
+            if y_px > max_y {
+                y_px = cursor.y as f32 - height_px - cursor_gap_px;
+            }
+            x_px = x_px.clamp(min_x, max_x);
+            y_px = y_px.clamp(min_y, max_y);
+        }
+
+        Some([x_px / scale, y_px / scale])
+    }
 }
 
 #[cfg(not(windows))]
@@ -338,6 +402,10 @@ mod platform {
     pub(crate) struct WindowDpiGuard;
 
     impl WindowDpiGuard {
+        pub(crate) const fn hwnd_bits(&self) -> Option<isize> {
+            None
+        }
+
         pub(crate) fn install(
             _handle_owner: &impl HasWindowHandle,
             _min_logical: [f32; 2],
@@ -360,6 +428,22 @@ pub(crate) fn install_dpi_guard(
     zoom_factor: f32,
 ) -> WindowDpiGuard {
     WindowDpiGuard::install(handle_owner, min_logical, zoom_factor)
+}
+
+#[cfg(windows)]
+pub(crate) fn cursor_overlay_position(
+    overlay_logical_size: [f32; 2],
+    pixels_per_point: f32,
+) -> Option<[f32; 2]> {
+    platform::cursor_overlay_position(overlay_logical_size, pixels_per_point)
+}
+
+#[cfg(not(windows))]
+pub(crate) const fn cursor_overlay_position(
+    _overlay_logical_size: [f32; 2],
+    _pixels_per_point: f32,
+) -> Option<[f32; 2]> {
+    None
 }
 
 #[cfg(test)]

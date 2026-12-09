@@ -6,9 +6,11 @@ use crate::paths::CacheHome;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::control_bar;
 use crate::ui_egui::hotkeys::HotkeyManager;
+use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::nav::NavRailState;
 use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
+use crate::ui_egui::overlay;
 use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::SessionController;
@@ -16,6 +18,8 @@ use crate::ui_egui::session::SessionSettings;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::studio_log_buffer;
 use crate::ui_egui::theme::StudioTheme;
+use crate::ui_egui::tray::StudioTray;
+use crate::ui_egui::tray::TrayCommand;
 use crate::ui_egui::views::StudioViews;
 use crate::ui_egui::views::diagnostics;
 use crate::ui_egui::views::event_log;
@@ -28,6 +32,7 @@ use crate::ui_egui::win32_window;
 use crate::ui_egui::win32_window::WindowDpiGuard;
 use crate::ui_egui::window_icon;
 use eframe::egui::CentralPanel;
+use eframe::egui::Color32;
 use eframe::egui::Context;
 use eframe::egui::Frame;
 use eframe::egui::Key;
@@ -35,9 +40,11 @@ use eframe::egui::Margin;
 use eframe::egui::Modifiers;
 use eframe::egui::Ui;
 use eframe::egui::ViewportCommand;
+use eframe::egui::Visuals;
 use eframe::egui::vec2;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_tracing::capture::LogBuffer;
 
@@ -93,6 +100,9 @@ struct StudioApp {
     views: StudioViews,
     session: SessionController,
     hotkeys: HotkeyManager,
+    tray: StudioTray,
+    hidden_to_tray: bool,
+    restore_grace_until: Option<Instant>,
     player: AudioPlayer,
     settings: SessionSettings,
     devices: DeviceInventory,
@@ -125,14 +135,19 @@ impl StudioApp {
         let hotkeys = HotkeyManager::new(
             app_home.clone(),
             Arc::clone(session.studio()),
+            Arc::clone(session.flush_signal()),
             cc.egui_ctx.clone(),
         );
+        let tray = StudioTray::start(cc.egui_ctx.clone(), dpi_guard.hwnd_bits());
         Self {
             active_page: PageKind::default(),
             rail_state: NavRailState::default(),
             views: StudioViews::default(),
             session,
             hotkeys,
+            tray,
+            hidden_to_tray: false,
+            restore_grace_until: None,
             player: AudioPlayer::new(),
             settings,
             devices,
@@ -256,13 +271,47 @@ impl StudioApp {
             && self.session.lock().session == SessionStatus::Live
             && StudioViews::page_shows_waveform(self.active_page)
     }
+
+    fn handle_tray_and_minimize(&mut self, ctx: &Context) {
+        for command in self.tray.poll() {
+            match command {
+                TrayCommand::ShowWindow => {
+                    self.hidden_to_tray = false;
+                    self.restore_grace_until = Some(Instant::now() + Duration::from_millis(300));
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayCommand::Exit => {
+                    self.session.stop();
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        let in_restore_grace = self
+            .restore_grace_until
+            .is_some_and(|until| Instant::now() < until);
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        if minimized && !self.hidden_to_tray && !in_restore_grace {
+            self.hidden_to_tray = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
 }
 
 impl eframe::App for StudioApp {
+    fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
+        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_window_min_size_for_dpi(&ctx);
+        self.handle_tray_and_minimize(&ctx);
         self.session.poll();
+        if self.hotkeys.take_overlay_start_request() && !self.session.is_running() {
+            let _ = self.session.start(&self.settings);
+        }
         self.hotkeys.sync_copy_options(
             self.views.live.transcript.show_phonemes,
             self.views.live.transcript.show_timestamps,
@@ -305,8 +354,24 @@ impl eframe::App for StudioApp {
 
         nav_rail::show_drawer(ui, rail_rect, &mut self.active_page, &mut self.rail_state);
 
+        let overlay_state = self.hotkeys.overlay_state();
+        let overlay_visible = overlay_state.phase != OverlayPhase::Hidden;
+        if overlay_visible {
+            overlay::show(
+                &ctx,
+                &overlay_state,
+                self.session.studio(),
+                &self.views.live.transcript,
+                &self.hotkeys,
+            );
+        }
+
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
-        if !minimized && (self.has_visible_live_waveform() || self.rail_state.is_animating()) {
+        let main_visible = !minimized && !self.hidden_to_tray;
+        if overlay_visible
+            || (main_visible
+                && (self.has_visible_live_waveform() || self.rail_state.is_animating()))
+        {
             ctx.request_repaint();
         } else {
             let busy = self.session.is_running() || self.player.is_playing();
@@ -316,6 +381,7 @@ impl eframe::App for StudioApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.hotkeys.shutdown();
+        self.tray.shutdown();
         self.session.shutdown(Duration::from_secs(2));
         self.player.shutdown();
     }

@@ -134,6 +134,7 @@ impl LiveTranscribeArgs {
                 inactivity,
                 transcript_file: self.transcript_file.map(PathBuf::from),
                 telemetry: None,
+                flush_signal: None,
             },
             cancellation,
             captures,
