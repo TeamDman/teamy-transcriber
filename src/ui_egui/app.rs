@@ -5,6 +5,7 @@ use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::control_bar;
+use crate::ui_egui::hotkeys::HotkeyManager;
 use crate::ui_egui::nav::NavRailState;
 use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
@@ -18,6 +19,7 @@ use crate::ui_egui::theme::StudioTheme;
 use crate::ui_egui::views::StudioViews;
 use crate::ui_egui::views::diagnostics;
 use crate::ui_egui::views::event_log;
+use crate::ui_egui::views::hotkeys;
 use crate::ui_egui::views::live;
 use crate::ui_egui::views::recordings;
 use crate::ui_egui::views::timeline;
@@ -34,6 +36,7 @@ use eframe::egui::Modifiers;
 use eframe::egui::Ui;
 use eframe::egui::ViewportCommand;
 use eframe::egui::vec2;
+use std::sync::Arc;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 use teamy_tracing::capture::LogBuffer;
@@ -89,6 +92,7 @@ struct StudioApp {
     rail_state: NavRailState,
     views: StudioViews,
     session: SessionController,
+    hotkeys: HotkeyManager,
     player: AudioPlayer,
     settings: SessionSettings,
     devices: DeviceInventory,
@@ -118,11 +122,17 @@ impl StudioApp {
         let mut settings = SessionSettings::default();
         let mut session = SessionController::new(app_home.clone(), cache_home, cuda);
         session.auto_start(&devices, &diagnostics, &mut settings);
+        let hotkeys = HotkeyManager::new(
+            app_home.clone(),
+            Arc::clone(session.studio()),
+            cc.egui_ctx.clone(),
+        );
         Self {
             active_page: PageKind::default(),
             rail_state: NavRailState::default(),
             views: StudioViews::default(),
             session,
+            hotkeys,
             player: AudioPlayer::new(),
             settings,
             devices,
@@ -157,6 +167,9 @@ impl StudioApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        if self.views.hotkeys.is_capturing() {
+            return;
+        }
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = Modifiers {
             ctrl: true,
@@ -175,6 +188,7 @@ impl StudioApp {
             (Key::Num4, 3),
             (Key::Num5, 4),
             (Key::Num6, 5),
+            (Key::Num7, 6),
         ] {
             if ctx.input_mut(|input| input.consume_key(ctrl, key))
                 && let Some(page) = PageKind::from_shortcut_index(index)
@@ -222,6 +236,9 @@ impl StudioApp {
                     &mut self.player,
                 );
             }
+            PageKind::Hotkeys => {
+                hotkeys::show(ui, &mut self.views.hotkeys, &mut self.hotkeys);
+            }
             PageKind::Diagnostics => {
                 diagnostics::show(
                     ui,
@@ -246,6 +263,14 @@ impl eframe::App for StudioApp {
         let ctx = ui.ctx().clone();
         self.sync_window_min_size_for_dpi(&ctx);
         self.session.poll();
+        self.hotkeys.sync_copy_options(
+            self.views.live.transcript.show_phonemes,
+            self.views.live.transcript.show_timestamps,
+        );
+        if self.active_page != PageKind::Hotkeys && self.views.hotkeys.is_capturing() {
+            self.views.hotkeys.cancel_capture();
+            self.hotkeys.set_paused(false);
+        }
         let mut data = self.session.lock();
         data.ingest_logs(&self.log_buffer, &mut self.log_cursor);
         drop(data);
@@ -290,6 +315,7 @@ impl eframe::App for StudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.hotkeys.shutdown();
         self.session.shutdown(Duration::from_secs(2));
         self.player.shutdown();
     }

@@ -1,0 +1,389 @@
+//! Windows global hotkey listener (`RegisterHotKey`) and `Ctrl+V` paste injector (`SendInput`).
+
+use super::HotkeyAction;
+use super::HotkeyBinding;
+use super::HotkeyChord;
+use super::RegistrationStatus;
+use super::SharedHotkeyState;
+use super::TranscriptCopyOptions;
+use super::TriggerFeedback;
+use super::copy_active_transcript_and_start_new_doc;
+use super::format_copy_paste_feedback;
+use crate::ui_egui::session::StudioData;
+use arboard::Clipboard;
+use chrono::Local;
+use eframe::egui::Context;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
+use tracing::debug;
+use tracing::warn;
+use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Foundation::WPARAM;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
+use windows::Win32::UI::Input::KeyboardAndMouse::INPUT;
+use windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0;
+use windows::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD;
+use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
+use windows::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT;
+use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+use windows::Win32::UI::Input::KeyboardAndMouse::MOD_ALT;
+use windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL;
+use windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT;
+use windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT;
+use windows::Win32::UI::Input::KeyboardAndMouse::MOD_WIN;
+use windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
+use windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
+use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_RWIN;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_V;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::Win32::UI::WindowsAndMessaging::MSG;
+use windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE;
+use windows::Win32::UI::WindowsAndMessaging::PeekMessageW;
+use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
+use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
+use windows::Win32::UI::WindowsAndMessaging::WM_USER;
+
+const WM_APP_SYNC_HOTKEYS: u32 = WM_APP + 1;
+const KEY_RELEASE_TIMEOUT: Duration = Duration::from_millis(450);
+const KEY_RELEASE_POLL: Duration = Duration::from_millis(10);
+const CLIPBOARD_SETTLE_DELAY: Duration = Duration::from_millis(20);
+
+pub(super) struct Win32HotkeyListener {
+    thread_id: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Win32HotkeyListener {
+    pub(super) fn start(
+        shared: Arc<Mutex<SharedHotkeyState>>,
+        studio: Arc<Mutex<StudioData>>,
+        copy_options: Arc<TranscriptCopyOptions>,
+        ctx: Context,
+    ) -> Option<Self> {
+        let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+        let handle = thread::Builder::new()
+            .name("hotkey-listener".to_owned())
+            .spawn(move || {
+                run_message_loop(&ready_tx, &shared, &studio, &copy_options, &ctx);
+            })
+            .ok()?;
+
+        let thread_id = ready_rx.recv().ok()?;
+        Some(Self {
+            thread_id,
+            handle: Some(handle),
+        })
+    }
+
+    pub(super) fn request_sync(&self) {
+        // SAFETY: `self.thread_id` is a live thread whose Win32 message queue was initialized
+        // before `start` returned.
+        let _ = unsafe {
+            PostThreadMessageW(self.thread_id, WM_APP_SYNC_HOTKEYS, WPARAM(0), LPARAM(0))
+        };
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        // SAFETY: Posting `WM_QUIT` terminates `GetMessageW` cleanly on the listener thread.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_message_loop(
+    ready_tx: &mpsc::Sender<u32>,
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    studio: &Arc<Mutex<StudioData>>,
+    copy_options: &Arc<TranscriptCopyOptions>,
+    ctx: &Context,
+) {
+    // Force creation of this thread's Win32 message queue before exposing our thread ID.
+    let mut msg = MSG::default();
+    // SAFETY: `PeekMessageW` with `PM_NOREMOVE` initializes the calling thread's message queue.
+    let _ = unsafe { PeekMessageW(&raw mut msg, None, WM_USER, WM_USER, PM_NOREMOVE) };
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let _ = ready_tx.send(thread_id);
+
+    let mut registered: HashMap<i32, HotkeyBinding> = HashMap::new();
+    sync_registrations(shared, &mut registered, ctx);
+
+    loop {
+        // SAFETY: `GetMessageW` blocks until a thread message (`WM_HOTKEY`, `WM_APP_SYNC_HOTKEYS`,
+        // or `WM_QUIT`) arrives in this thread's queue.
+        let status = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
+        if status.0 <= 0 {
+            break;
+        }
+        match msg.message {
+            WM_APP_SYNC_HOTKEYS => {
+                sync_registrations(shared, &mut registered, ctx);
+            }
+            WM_HOTKEY => {
+                if let Ok(hotkey_id) = i32::try_from(msg.wParam.0)
+                    && let Some(binding) = registered.get(&hotkey_id).cloned()
+                {
+                    handle_hotkey_trigger(&binding, shared, studio, copy_options, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unregister_all(&mut registered);
+}
+
+fn sync_registrations(
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    registered: &mut HashMap<i32, HotkeyBinding>,
+    ctx: &Context,
+) {
+    unregister_all(registered);
+
+    let (bindings, paused) = match shared.lock() {
+        Ok(state) => (state.bindings.clone(), state.paused),
+        Err(_) => return,
+    };
+
+    let mut statuses = HashMap::with_capacity(bindings.len());
+    if paused {
+        for binding in &bindings {
+            statuses.insert(binding.id, RegistrationStatus::Paused);
+        }
+    } else {
+        for binding in bindings {
+            let Ok(hotkey_id) = i32::try_from(binding.id) else {
+                statuses.insert(
+                    binding.id,
+                    RegistrationStatus::Failed("Hotkey ID out of range".to_owned()),
+                );
+                continue;
+            };
+            let modifiers = chord_modifiers(binding.chord) | MOD_NOREPEAT;
+            let vk = binding.chord.key.virtual_key_code();
+            // SAFETY: Registers a thread-owned hotkey with valid ID, modifier flags, and VK code.
+            let result = unsafe { RegisterHotKey(None, hotkey_id, modifiers, vk) };
+            match result {
+                Ok(()) => {
+                    statuses.insert(binding.id, RegistrationStatus::Active);
+                    registered.insert(hotkey_id, binding);
+                }
+                Err(error) => {
+                    let message = format!(
+                        "Could not register {} ({})",
+                        binding.chord.display_label(),
+                        error.message()
+                    );
+                    warn!("{message}");
+                    statuses.insert(binding.id, RegistrationStatus::Failed(message));
+                }
+            }
+        }
+    }
+
+    if let Ok(mut state) = shared.lock() {
+        state.statuses = statuses;
+    }
+    ctx.request_repaint();
+}
+
+fn unregister_all(registered: &mut HashMap<i32, HotkeyBinding>) {
+    for hotkey_id in registered.keys().copied() {
+        // SAFETY: `hotkey_id` was previously registered on this thread via `RegisterHotKey`.
+        let _ = unsafe { UnregisterHotKey(None, hotkey_id) };
+    }
+    registered.clear();
+}
+
+fn chord_modifiers(chord: HotkeyChord) -> HOT_KEY_MODIFIERS {
+    let mut flags = HOT_KEY_MODIFIERS(0);
+    if chord.ctrl {
+        flags |= MOD_CONTROL;
+    }
+    if chord.alt {
+        flags |= MOD_ALT;
+    }
+    if chord.shift {
+        flags |= MOD_SHIFT;
+    }
+    if chord.win {
+        flags |= MOD_WIN;
+    }
+    flags
+}
+
+fn handle_hotkey_trigger(
+    binding: &HotkeyBinding,
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    studio: &Arc<Mutex<StudioData>>,
+    copy_options: &Arc<TranscriptCopyOptions>,
+    ctx: &Context,
+) {
+    match binding.action {
+        HotkeyAction::CopyNewDocAndPaste => {
+            let feedback = execute_copy_new_doc_and_paste(binding.chord, studio, copy_options, ctx);
+            if let Ok(mut state) = shared.lock() {
+                state.last_feedback = Some(feedback);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn execute_copy_new_doc_and_paste(
+    chord: HotkeyChord,
+    studio: &Arc<Mutex<StudioData>>,
+    copy_options: &Arc<TranscriptCopyOptions>,
+    ctx: &Context,
+) -> TriggerFeedback {
+    let (line_count, new_sequence) = match copy_active_transcript_and_start_new_doc(
+        studio,
+        copy_options,
+        write_clipboard_with_retry,
+    ) {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => {
+            debug!("global hotkey skipped: active document is empty");
+            return TriggerFeedback {
+                at: Local::now(),
+                message: "Skipped: active document is empty".to_owned(),
+                ok: false,
+            };
+        }
+        Err(error) => {
+            warn!("global hotkey clipboard write failed: {error}");
+            return TriggerFeedback {
+                at: Local::now(),
+                message: format!("Clipboard error: {error}"),
+                ok: false,
+            };
+        }
+    };
+
+    ctx.request_repaint();
+
+    let pasted = if is_self_foreground() {
+        debug!("foreground window is teamy-transcriber; skipping synthetic Ctrl+V");
+        false
+    } else {
+        wait_for_hotkey_release(chord);
+        thread::sleep(CLIPBOARD_SETTLE_DELAY);
+        send_ctrl_v()
+    };
+
+    TriggerFeedback {
+        at: Local::now(),
+        message: format_copy_paste_feedback(line_count, new_sequence, pasted),
+        ok: true,
+    }
+}
+
+fn write_clipboard_with_retry(text: &str) -> Result<(), String> {
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        match Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned())) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = error.to_string();
+                if attempt < 2 {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+fn is_self_foreground() -> bool {
+    // SAFETY: Querying the current foreground HWND has no preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid = 0_u32;
+    // SAFETY: `hwnd` is a valid foreground window handle and `pid` is a writable stack u32.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    pid == std::process::id()
+}
+
+fn is_vk_down(vk: i32) -> bool {
+    // SAFETY: `GetAsyncKeyState` accepts any virtual-key code and has no side effects.
+    let state = unsafe { GetAsyncKeyState(vk) };
+    state < 0
+}
+
+fn wait_for_hotkey_release(chord: HotkeyChord) {
+    let trigger_vk = i32::try_from(chord.key.virtual_key_code()).unwrap_or(0);
+    let watched = [
+        trigger_vk,
+        i32::from(VK_CONTROL.0),
+        i32::from(VK_MENU.0),
+        i32::from(VK_SHIFT.0),
+        i32::from(VK_LWIN.0),
+        i32::from(VK_RWIN.0),
+    ];
+    let deadline = Instant::now() + KEY_RELEASE_TIMEOUT;
+    while Instant::now() < deadline {
+        if watched.iter().all(|&vk| vk == 0 || !is_vk_down(vk)) {
+            return;
+        }
+        thread::sleep(KEY_RELEASE_POLL);
+    }
+}
+
+fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_ctrl_v() -> bool {
+    let mut events = Vec::with_capacity(7);
+    // If Alt, Shift, or Win is still physically held after the release timeout,
+    // emit synthetic key-up events so the target app sees a clean Ctrl+V.
+    for modifier in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+        if is_vk_down(i32::from(modifier.0)) {
+            events.push(keyboard_input(modifier, KEYEVENTF_KEYUP));
+        }
+    }
+    events.push(keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)));
+    events.push(keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)));
+    events.push(keyboard_input(VK_V, KEYEVENTF_KEYUP));
+    events.push(keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP));
+
+    let Ok(cb_size) = i32::try_from(size_of::<INPUT>()) else {
+        return false;
+    };
+    // SAFETY: `events` is a contiguous slice of valid `INPUT` structs with `cb_size == size_of::<INPUT>()`.
+    let sent = unsafe { SendInput(&events, cb_size) };
+    usize::try_from(sent).is_ok_and(|count| count == events.len())
+}

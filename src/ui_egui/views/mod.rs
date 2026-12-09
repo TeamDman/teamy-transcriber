@@ -2,6 +2,7 @@
 
 pub mod diagnostics;
 pub mod event_log;
+pub mod hotkeys;
 pub mod live;
 pub mod recordings;
 pub mod studio_views;

@@ -2,6 +2,7 @@
 
 use super::diagnostics;
 use super::event_log;
+use super::hotkeys;
 use super::live;
 use super::recordings;
 use super::timeline;
@@ -16,6 +17,7 @@ pub struct StudioViews {
     pub waveforms: waveforms::WaveformsViewState,
     pub event_log: event_log::EventLogViewState,
     pub recordings: recordings::RecordingsViewState,
+    pub hotkeys: hotkeys::HotkeysViewState,
     pub diagnostics: diagnostics::DiagnosticsViewState,
 }
 

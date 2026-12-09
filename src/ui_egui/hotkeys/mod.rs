@@ -1,0 +1,1053 @@
+//! Global keyboard shortcuts: domain types, persistent JSON storage, and lifecycle manager.
+
+#[cfg(windows)]
+mod win32_listener;
+
+use crate::paths::AppHome;
+use crate::ui_egui::session::StudioData;
+use crate::ui_egui::views::live::format_transcript;
+use chrono::DateTime;
+use chrono::Local;
+use eframe::egui::Context;
+use eframe::egui::Key;
+use eframe::egui::Modifiers;
+use eyre::Context as _;
+use eyre::Result;
+use eyre::bail;
+use facet::Facet;
+use facet_json::RawJson;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use tracing::warn;
+
+const HOTKEYS_FILE: &str = "hotkeys.json";
+const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Action performed when a global hotkey fires.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Facet)]
+#[repr(u8)]
+pub enum HotkeyAction {
+    #[default]
+    CopyNewDocAndPaste,
+}
+
+impl HotkeyAction {
+    /// Every selectable hotkey action in dropdown order.
+    pub const ALL: [Self; 1] = [Self::CopyNewDocAndPaste];
+
+    /// Short dropdown label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CopyNewDocAndPaste => "Copy, new document & paste",
+        }
+    }
+
+    /// Plain-English explanation shown in the Hotkeys view.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CopyNewDocAndPaste => {
+                "Copy the active transcript to the clipboard, start a fresh document, and paste into the focused app."
+            }
+        }
+    }
+}
+
+/// Bindable non-modifier key mapped to a Windows virtual-key code.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Facet)]
+#[repr(u16)]
+pub enum HotkeyKey {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Num0,
+    Num1,
+    Num2,
+    Num3,
+    Num4,
+    Num5,
+    Num6,
+    Num7,
+    Num8,
+    Num9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    Space,
+    Enter,
+    Tab,
+    Backspace,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Minus,
+    Equals,
+    Backtick,
+    OpenBracket,
+    CloseBracket,
+    Backslash,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
+    Slash,
+}
+
+impl HotkeyKey {
+    /// Map an `egui::Key` pressed during capture to a bindable key.
+    #[must_use]
+    pub const fn from_egui_key(key: Key) -> Option<Self> {
+        Some(match key {
+            Key::A => Self::A,
+            Key::B => Self::B,
+            Key::C => Self::C,
+            Key::D => Self::D,
+            Key::E => Self::E,
+            Key::F => Self::F,
+            Key::G => Self::G,
+            Key::H => Self::H,
+            Key::I => Self::I,
+            Key::J => Self::J,
+            Key::K => Self::K,
+            Key::L => Self::L,
+            Key::M => Self::M,
+            Key::N => Self::N,
+            Key::O => Self::O,
+            Key::P => Self::P,
+            Key::Q => Self::Q,
+            Key::R => Self::R,
+            Key::S => Self::S,
+            Key::T => Self::T,
+            Key::U => Self::U,
+            Key::V => Self::V,
+            Key::W => Self::W,
+            Key::X => Self::X,
+            Key::Y => Self::Y,
+            Key::Z => Self::Z,
+            Key::Num0 => Self::Num0,
+            Key::Num1 => Self::Num1,
+            Key::Num2 => Self::Num2,
+            Key::Num3 => Self::Num3,
+            Key::Num4 => Self::Num4,
+            Key::Num5 => Self::Num5,
+            Key::Num6 => Self::Num6,
+            Key::Num7 => Self::Num7,
+            Key::Num8 => Self::Num8,
+            Key::Num9 => Self::Num9,
+            Key::F1 => Self::F1,
+            Key::F2 => Self::F2,
+            Key::F3 => Self::F3,
+            Key::F4 => Self::F4,
+            Key::F5 => Self::F5,
+            Key::F6 => Self::F6,
+            Key::F7 => Self::F7,
+            Key::F8 => Self::F8,
+            Key::F9 => Self::F9,
+            Key::F10 => Self::F10,
+            Key::F11 => Self::F11,
+            Key::F12 => Self::F12,
+            Key::F13 => Self::F13,
+            Key::F14 => Self::F14,
+            Key::F15 => Self::F15,
+            Key::F16 => Self::F16,
+            Key::F17 => Self::F17,
+            Key::F18 => Self::F18,
+            Key::F19 => Self::F19,
+            Key::F20 => Self::F20,
+            Key::F21 => Self::F21,
+            Key::F22 => Self::F22,
+            Key::F23 => Self::F23,
+            Key::F24 => Self::F24,
+            Key::Space => Self::Space,
+            Key::Enter => Self::Enter,
+            Key::Tab => Self::Tab,
+            Key::Backspace => Self::Backspace,
+            Key::Insert => Self::Insert,
+            Key::Delete => Self::Delete,
+            Key::Home => Self::Home,
+            Key::End => Self::End,
+            Key::PageUp => Self::PageUp,
+            Key::PageDown => Self::PageDown,
+            Key::ArrowUp => Self::ArrowUp,
+            Key::ArrowDown => Self::ArrowDown,
+            Key::ArrowLeft => Self::ArrowLeft,
+            Key::ArrowRight => Self::ArrowRight,
+            Key::Minus => Self::Minus,
+            Key::Equals | Key::Plus => Self::Equals,
+            Key::Backtick => Self::Backtick,
+            Key::OpenBracket => Self::OpenBracket,
+            Key::CloseBracket => Self::CloseBracket,
+            Key::Backslash => Self::Backslash,
+            Key::Semicolon => Self::Semicolon,
+            Key::Quote => Self::Quote,
+            Key::Comma => Self::Comma,
+            Key::Period => Self::Period,
+            Key::Slash => Self::Slash,
+            _ => return None,
+        })
+    }
+
+    /// Windows virtual-key code (`VK_*`) for `RegisterHotKey` and `GetAsyncKeyState`.
+    #[must_use]
+    pub const fn virtual_key_code(self) -> u32 {
+        match self {
+            Self::A => 0x41,
+            Self::B => 0x42,
+            Self::C => 0x43,
+            Self::D => 0x44,
+            Self::E => 0x45,
+            Self::F => 0x46,
+            Self::G => 0x47,
+            Self::H => 0x48,
+            Self::I => 0x49,
+            Self::J => 0x4A,
+            Self::K => 0x4B,
+            Self::L => 0x4C,
+            Self::M => 0x4D,
+            Self::N => 0x4E,
+            Self::O => 0x4F,
+            Self::P => 0x50,
+            Self::Q => 0x51,
+            Self::R => 0x52,
+            Self::S => 0x53,
+            Self::T => 0x54,
+            Self::U => 0x55,
+            Self::V => 0x56,
+            Self::W => 0x57,
+            Self::X => 0x58,
+            Self::Y => 0x59,
+            Self::Z => 0x5A,
+            Self::Num0 => 0x30,
+            Self::Num1 => 0x31,
+            Self::Num2 => 0x32,
+            Self::Num3 => 0x33,
+            Self::Num4 => 0x34,
+            Self::Num5 => 0x35,
+            Self::Num6 => 0x36,
+            Self::Num7 => 0x37,
+            Self::Num8 => 0x38,
+            Self::Num9 => 0x39,
+            Self::F1 => 0x70,
+            Self::F2 => 0x71,
+            Self::F3 => 0x72,
+            Self::F4 => 0x73,
+            Self::F5 => 0x74,
+            Self::F6 => 0x75,
+            Self::F7 => 0x76,
+            Self::F8 => 0x77,
+            Self::F9 => 0x78,
+            Self::F10 => 0x79,
+            Self::F11 => 0x7A,
+            Self::F12 => 0x7B,
+            Self::F13 => 0x7C,
+            Self::F14 => 0x7D,
+            Self::F15 => 0x7E,
+            Self::F16 => 0x7F,
+            Self::F17 => 0x80,
+            Self::F18 => 0x81,
+            Self::F19 => 0x82,
+            Self::F20 => 0x83,
+            Self::F21 => 0x84,
+            Self::F22 => 0x85,
+            Self::F23 => 0x86,
+            Self::F24 => 0x87,
+            Self::Space => 0x20,
+            Self::Enter => 0x0D,
+            Self::Tab => 0x09,
+            Self::Backspace => 0x08,
+            Self::Insert => 0x2D,
+            Self::Delete => 0x2E,
+            Self::Home => 0x24,
+            Self::End => 0x23,
+            Self::PageUp => 0x21,
+            Self::PageDown => 0x22,
+            Self::ArrowUp => 0x26,
+            Self::ArrowDown => 0x28,
+            Self::ArrowLeft => 0x25,
+            Self::ArrowRight => 0x27,
+            Self::Minus => 0xBD,
+            Self::Equals => 0xBB,
+            Self::Backtick => 0xC0,
+            Self::OpenBracket => 0xDB,
+            Self::CloseBracket => 0xDD,
+            Self::Backslash => 0xDC,
+            Self::Semicolon => 0xBA,
+            Self::Quote => 0xDE,
+            Self::Comma => 0xBC,
+            Self::Period => 0xBE,
+            Self::Slash => 0xBF,
+        }
+    }
+
+    /// Human-readable key label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
+            Self::H => "H",
+            Self::I => "I",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+            Self::N => "N",
+            Self::O => "O",
+            Self::P => "P",
+            Self::Q => "Q",
+            Self::R => "R",
+            Self::S => "S",
+            Self::T => "T",
+            Self::U => "U",
+            Self::V => "V",
+            Self::W => "W",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Num0 => "0",
+            Self::Num1 => "1",
+            Self::Num2 => "2",
+            Self::Num3 => "3",
+            Self::Num4 => "4",
+            Self::Num5 => "5",
+            Self::Num6 => "6",
+            Self::Num7 => "7",
+            Self::Num8 => "8",
+            Self::Num9 => "9",
+            Self::F1 => "F1",
+            Self::F2 => "F2",
+            Self::F3 => "F3",
+            Self::F4 => "F4",
+            Self::F5 => "F5",
+            Self::F6 => "F6",
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+            Self::F12 => "F12",
+            Self::F13 => "F13",
+            Self::F14 => "F14",
+            Self::F15 => "F15",
+            Self::F16 => "F16",
+            Self::F17 => "F17",
+            Self::F18 => "F18",
+            Self::F19 => "F19",
+            Self::F20 => "F20",
+            Self::F21 => "F21",
+            Self::F22 => "F22",
+            Self::F23 => "F23",
+            Self::F24 => "F24",
+            Self::Space => "Space",
+            Self::Enter => "Enter",
+            Self::Tab => "Tab",
+            Self::Backspace => "Backspace",
+            Self::Insert => "Insert",
+            Self::Delete => "Delete",
+            Self::Home => "Home",
+            Self::End => "End",
+            Self::PageUp => "PageUp",
+            Self::PageDown => "PageDown",
+            Self::ArrowUp => "Up",
+            Self::ArrowDown => "Down",
+            Self::ArrowLeft => "Left",
+            Self::ArrowRight => "Right",
+            Self::Minus => "-",
+            Self::Equals => "=",
+            Self::Backtick => "`",
+            Self::OpenBracket => "[",
+            Self::CloseBracket => "]",
+            Self::Backslash => "\\",
+            Self::Semicolon => ";",
+            Self::Quote => "'",
+            Self::Comma => ",",
+            Self::Period => ".",
+            Self::Slash => "/",
+        }
+    }
+}
+
+/// A modifier + key combination bound to a global hotkey.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Facet)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "models the four standard OS hotkey modifier flags (Ctrl, Alt, Shift, Win)"
+)]
+pub struct HotkeyChord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: HotkeyKey,
+}
+
+impl HotkeyChord {
+    /// Construct a chord from `egui` modifiers and key.
+    #[must_use]
+    pub const fn from_egui(modifiers: Modifiers, key: Key) -> Option<Self> {
+        let Some(bound_key) = HotkeyKey::from_egui_key(key) else {
+            return None;
+        };
+        Some(Self {
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            win: false,
+            key: bound_key,
+        })
+    }
+
+    /// Format the chord as a readable shortcut string (e.g. `"Ctrl + Shift + G"` or `"F9"`).
+    #[must_use]
+    pub fn display_label(self) -> String {
+        let mut out = String::new();
+        for (held, name) in [
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+            (self.win, "Win"),
+        ] {
+            if held {
+                if !out.is_empty() {
+                    out.push_str(" + ");
+                }
+                out.push_str(name);
+            }
+        }
+        if !out.is_empty() {
+            out.push_str(" + ");
+        }
+        out.push_str(self.key.label());
+        out
+    }
+}
+
+/// Format currently held `egui` modifiers during live key capture.
+#[must_use]
+pub fn format_held_modifiers(modifiers: Modifiers) -> String {
+    let mut out = String::new();
+    for (held, name) in [
+        (modifiers.ctrl, "Ctrl"),
+        (modifiers.alt, "Alt"),
+        (modifiers.shift, "Shift"),
+    ] {
+        if held {
+            if !out.is_empty() {
+                out.push_str(" + ");
+            }
+            out.push_str(name);
+        }
+    }
+    out
+}
+
+/// One persisted hotkey binding.
+#[derive(Clone, Debug, Eq, PartialEq, Facet)]
+pub struct HotkeyBinding {
+    pub id: u32,
+    pub action: HotkeyAction,
+    pub chord: HotkeyChord,
+}
+
+/// Persisted list of user-configured global hotkeys.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HotkeyConfig {
+    pub bindings: Vec<HotkeyBinding>,
+}
+
+#[derive(Facet)]
+struct VersionHeader {
+    #[facet(default = RawJson::new("0"))]
+    schema_version: RawJson<'static>,
+}
+
+#[derive(Facet)]
+#[facet(deny_unknown_fields)]
+struct HotkeyConfigV1 {
+    schema_version: u32,
+    bindings: Vec<HotkeyBinding>,
+}
+
+impl HotkeyConfig {
+    /// Load persisted hotkeys from `AppHome/hotkeys.json`, returning an empty config if missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read or parsed.
+    pub fn load(app_home: &AppHome) -> Result<Self> {
+        let path = app_home.file_path(HOTKEYS_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => Self::decode(&bytes)
+                .wrap_err_with(|| format!("invalid hotkey config at {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).wrap_err_with(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Save hotkeys atomically to `AppHome/hotkeys.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config directory or file cannot be written.
+    pub fn save(&self, app_home: &AppHome) -> Result<()> {
+        let encoded = self.encode()?;
+        app_home.ensure_dir()?;
+        let temporary = app_home.file_path(&format!(".hotkeys-{}.tmp", uuid::Uuid::new_v4()));
+        let result: Result<()> = (|| {
+            std::fs::write(&temporary, encoded)?;
+            std::fs::rename(&temporary, app_home.file_path(HOTKEYS_FILE))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.wrap_err("saving hotkey config")
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let header: VersionHeader = facet_json::from_slice(bytes)?;
+        let version = header
+            .schema_version
+            .as_str()
+            .trim()
+            .parse::<u32>()
+            .wrap_err("hotkey config schema_version must be an unsigned JSON integer")?;
+        if version != CURRENT_SCHEMA_VERSION {
+            bail!("unsupported hotkey config schema_version {version}");
+        }
+        let parsed: HotkeyConfigV1 = facet_json::from_slice(bytes)?;
+        Ok(Self {
+            bindings: parsed.bindings,
+        })
+    }
+
+    fn encode(&self) -> Result<String> {
+        Ok(facet_json::to_string_pretty(&HotkeyConfigV1 {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            bindings: self.bindings.clone(),
+        })?)
+    }
+
+    fn next_id(&self) -> u32 {
+        self.bindings
+            .iter()
+            .map(|binding| binding.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+}
+
+/// Shared transcript formatting toggles mirrored from the Live view for background hotkey runs.
+#[derive(Debug)]
+pub struct TranscriptCopyOptions {
+    show_phonemes: AtomicBool,
+    show_timestamps: AtomicBool,
+}
+
+impl Default for TranscriptCopyOptions {
+    fn default() -> Self {
+        Self {
+            show_phonemes: AtomicBool::new(true),
+            show_timestamps: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TranscriptCopyOptions {
+    /// Mirror the current Live view display toggles.
+    pub fn update(&self, show_phonemes: bool, show_timestamps: bool) {
+        self.show_phonemes.store(show_phonemes, Ordering::Relaxed);
+        self.show_timestamps
+            .store(show_timestamps, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn show_phonemes(&self) -> bool {
+        self.show_phonemes.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn show_timestamps(&self) -> bool {
+        self.show_timestamps.load(Ordering::Relaxed)
+    }
+}
+
+/// Registration status for a single hotkey binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RegistrationStatus {
+    Active,
+    Paused,
+    Failed(String),
+    Unsupported,
+}
+
+/// Human-readable feedback from the most recent global hotkey trigger.
+#[derive(Clone, Debug)]
+pub struct TriggerFeedback {
+    pub at: DateTime<Local>,
+    pub message: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SharedHotkeyState {
+    pub bindings: Vec<HotkeyBinding>,
+    pub paused: bool,
+    pub statuses: HashMap<u32, RegistrationStatus>,
+    pub last_feedback: Option<TriggerFeedback>,
+}
+
+/// Execute `CopyNewDocAndPaste` against `StudioData`, only starting a new document if
+/// copying to the clipboard succeeds.
+pub(crate) fn copy_active_transcript_and_start_new_doc(
+    studio: &Arc<Mutex<StudioData>>,
+    options: &TranscriptCopyOptions,
+    write_clipboard: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<Option<(usize, u64)>, String> {
+    let (transcript, line_count) = {
+        let data = studio
+            .lock()
+            .map_err(|error| format!("studio state lock poisoned: {error}"))?;
+        let active_utterances = &data.active_document().utterances;
+        let line_count = active_utterances.len();
+        let transcript = format_transcript(
+            active_utterances,
+            options.show_phonemes(),
+            options.show_timestamps(),
+        );
+        (transcript, line_count)
+    };
+    if transcript.is_empty() {
+        return Ok(None);
+    }
+    write_clipboard(&transcript)?;
+    let new_sequence = {
+        let mut data = studio
+            .lock()
+            .map_err(|error| format!("studio state lock poisoned: {error}"))?;
+        data.new_document();
+        data.active_document().sequence
+    };
+    Ok(Some((line_count, new_sequence)))
+}
+
+/// Format a concise status message after `CopyNewDocAndPaste` runs.
+#[must_use]
+pub(crate) fn format_copy_paste_feedback(
+    line_count: usize,
+    new_sequence: u64,
+    pasted: bool,
+) -> String {
+    let mut out = String::new();
+    let unit = if line_count == 1 { "line" } else { "lines" };
+    if pasted {
+        let _ = write!(
+            out,
+            "Copied {line_count} {unit}, started Doc {new_sequence}, and pasted"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "Copied {line_count} {unit} and started Doc {new_sequence}"
+        );
+    }
+    out
+}
+
+/// Owns persisted hotkey bindings and the background Windows global hotkey listener.
+pub struct HotkeyManager {
+    app_home: AppHome,
+    config: HotkeyConfig,
+    shared: Arc<Mutex<SharedHotkeyState>>,
+    copy_options: Arc<TranscriptCopyOptions>,
+    last_error: Option<String>,
+    #[cfg(windows)]
+    listener: Option<win32_listener::Win32HotkeyListener>,
+}
+
+impl std::fmt::Debug for HotkeyManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotkeyManager")
+            .field("binding_count", &self.config.bindings.len())
+            .field("last_error", &self.last_error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HotkeyManager {
+    /// Load saved hotkeys from `app_home` and start the global listener.
+    #[must_use]
+    pub fn new(app_home: AppHome, studio: Arc<Mutex<StudioData>>, ctx: Context) -> Self {
+        let (config, load_error) = match HotkeyConfig::load(&app_home) {
+            Ok(config) => (config, None),
+            Err(error) => {
+                warn!("failed to load hotkeys.json: {error:#}");
+                (HotkeyConfig::default(), Some(error.to_string()))
+            }
+        };
+        let shared = Arc::new(Mutex::new(SharedHotkeyState {
+            bindings: config.bindings.clone(),
+            paused: false,
+            statuses: HashMap::new(),
+            last_feedback: None,
+        }));
+        let copy_options = Arc::new(TranscriptCopyOptions::default());
+
+        #[cfg(windows)]
+        let listener = win32_listener::Win32HotkeyListener::start(
+            Arc::clone(&shared),
+            studio,
+            Arc::clone(&copy_options),
+            ctx,
+        );
+        #[cfg(not(windows))]
+        let _ = (studio, ctx);
+
+        let manager = Self {
+            app_home,
+            config,
+            shared,
+            copy_options,
+            last_error: load_error,
+            #[cfg(windows)]
+            listener,
+        };
+        manager.notify_listener();
+        manager
+    }
+
+    /// Mirror Live view transcript formatting toggles (`Show IPA`, `Timestamps`).
+    pub fn sync_copy_options(&self, show_phonemes: bool, show_timestamps: bool) {
+        self.copy_options.update(show_phonemes, show_timestamps);
+    }
+
+    /// Temporarily pause or resume global hotkeys (used while capturing a new keybinding).
+    pub fn set_paused(&self, paused: bool) {
+        let changed = self.shared.lock().is_ok_and(|mut state| {
+            if state.paused == paused {
+                false
+            } else {
+                state.paused = paused;
+                true
+            }
+        });
+        if changed {
+            self.notify_listener();
+        }
+    }
+
+    /// Current persisted hotkey bindings.
+    #[must_use]
+    pub fn bindings(&self) -> &[HotkeyBinding] {
+        &self.config.bindings
+    }
+
+    /// Most recent config/validation error, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Clear any displayed config/validation error.
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+    }
+
+    /// Registration status for `binding_id`.
+    #[must_use]
+    pub fn registration_status(&self, binding_id: u32) -> RegistrationStatus {
+        let Ok(state) = self.shared.lock() else {
+            return RegistrationStatus::Unsupported;
+        };
+        if state.paused {
+            return RegistrationStatus::Paused;
+        }
+        state
+            .statuses
+            .get(&binding_id)
+            .cloned()
+            .unwrap_or(RegistrationStatus::Unsupported)
+    }
+
+    /// Most recent trigger feedback, if a global hotkey has fired this session.
+    #[must_use]
+    pub fn last_feedback(&self) -> Option<TriggerFeedback> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|state| state.last_feedback.clone())
+    }
+
+    /// Add a new hotkey binding, persist it, and register it globally.
+    pub fn add_binding(&mut self, action: HotkeyAction, chord: HotkeyChord) -> bool {
+        if self
+            .config
+            .bindings
+            .iter()
+            .any(|existing| existing.chord == chord)
+        {
+            self.last_error = Some(format!("{} is already bound.", chord.display_label()));
+            return false;
+        }
+        let id = self.config.next_id();
+        self.config
+            .bindings
+            .push(HotkeyBinding { id, action, chord });
+        self.persist_and_sync();
+        true
+    }
+
+    /// Rebind an existing hotkey to a new key chord, persist it, and re-register globally.
+    pub fn rebind(&mut self, id: u32, chord: HotkeyChord) -> bool {
+        if self
+            .config
+            .bindings
+            .iter()
+            .any(|existing| existing.id != id && existing.chord == chord)
+        {
+            self.last_error = Some(format!("{} is already bound.", chord.display_label()));
+            return false;
+        }
+        let Some(binding) = self.config.bindings.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        binding.chord = chord;
+        self.persist_and_sync();
+        true
+    }
+
+    /// Change the action on an existing hotkey binding and persist it.
+    pub fn set_action(&mut self, id: u32, action: HotkeyAction) {
+        let Some(binding) = self.config.bindings.iter_mut().find(|item| item.id == id) else {
+            return;
+        };
+        if binding.action == action {
+            return;
+        }
+        binding.action = action;
+        self.persist_and_sync();
+    }
+
+    /// Remove a hotkey binding, persist, and unregister it globally.
+    pub fn remove_binding(&mut self, id: u32) {
+        let before = self.config.bindings.len();
+        self.config.bindings.retain(|binding| binding.id != id);
+        if self.config.bindings.len() != before {
+            self.persist_and_sync();
+        }
+    }
+
+    /// Stop the background listener cleanly.
+    pub fn shutdown(&mut self) {
+        #[cfg(windows)]
+        if let Some(mut listener) = self.listener.take() {
+            listener.shutdown();
+        }
+    }
+
+    fn persist_and_sync(&mut self) {
+        self.last_error = match self.config.save(&self.app_home) {
+            Ok(()) => None,
+            Err(error) => {
+                warn!("failed to save hotkeys.json: {error:#}");
+                Some(error.to_string())
+            }
+        };
+        if let Ok(mut state) = self.shared.lock() {
+            state.bindings.clone_from(&self.config.bindings);
+        }
+        self.notify_listener();
+    }
+
+    fn notify_listener(&self) {
+        #[cfg(windows)]
+        if let Some(listener) = &self.listener {
+            listener.request_sync();
+        }
+    }
+}
+
+impl Drop for HotkeyManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_egui::session::StudioSource;
+    use crate::ui_egui::session::TranscriptUtterance;
+    use chrono::Utc;
+
+    #[test]
+    fn hotkey_config_round_trips_on_disk() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "teamy-transcriber-hotkeys-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_home = AppHome(temp_dir.clone());
+        assert_eq!(HotkeyConfig::load(&app_home)?, HotkeyConfig::default());
+
+        let config = HotkeyConfig {
+            bindings: vec![
+                HotkeyBinding {
+                    id: 1,
+                    action: HotkeyAction::CopyNewDocAndPaste,
+                    chord: HotkeyChord {
+                        ctrl: true,
+                        alt: false,
+                        shift: true,
+                        win: false,
+                        key: HotkeyKey::G,
+                    },
+                },
+                HotkeyBinding {
+                    id: 2,
+                    action: HotkeyAction::CopyNewDocAndPaste,
+                    chord: HotkeyChord {
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        win: false,
+                        key: HotkeyKey::F9,
+                    },
+                },
+            ],
+        };
+        config.save(&app_home)?;
+        let loaded = HotkeyConfig::load(&app_home)?;
+        assert_eq!(loaded, config);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chord_display_labels_are_clean_and_predictable() {
+        let combo = HotkeyChord {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key: HotkeyKey::Space,
+        };
+        assert_eq!(combo.display_label(), "Ctrl + Shift + Space");
+
+        let single = HotkeyChord {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            key: HotkeyKey::F9,
+        };
+        assert_eq!(single.display_label(), "F9");
+    }
+
+    #[test]
+    fn copy_and_new_doc_action_skips_empty_and_rotates_non_empty_doc() {
+        let studio = Arc::new(Mutex::new(StudioData::default()));
+        let options = TranscriptCopyOptions::default();
+
+        assert_eq!(
+            copy_active_transcript_and_start_new_doc(&studio, &options, |_| Ok(())),
+            Ok(None)
+        );
+
+        studio
+            .lock()
+            .expect("studio lock")
+            .documents
+            .last_mut()
+            .expect("default studio has an active document")
+            .utterances
+            .push(TranscriptUtterance {
+                at: Utc::now(),
+                source: StudioSource::Microphone,
+                words: "Hello Gemini".to_owned(),
+                phonemes: "həloʊ".to_owned(),
+            });
+
+        // Clipboard failure must not rotate away the active document.
+        let _err =
+            copy_active_transcript_and_start_new_doc(&studio, &options, |_| Err("busy".to_owned()))
+                .expect_err("clipboard error should bubble up");
+        assert_eq!(studio.lock().expect("studio lock").documents.len(), 1);
+
+        let mut copied = String::new();
+        let outcome = copy_active_transcript_and_start_new_doc(&studio, &options, |text| {
+            copied = text.to_owned();
+            Ok(())
+        })
+        .expect("clipboard write should succeed");
+        assert_eq!(outcome, Some((1, 2)));
+        assert_eq!(copied, "Hello Gemini\n  /həloʊ/");
+
+        let data = studio.lock().expect("studio lock");
+        assert_eq!(data.documents.len(), 2);
+        assert!(data.active_document().is_empty());
+    }
+}

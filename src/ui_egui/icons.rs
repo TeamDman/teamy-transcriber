@@ -37,12 +37,13 @@ pub enum Icon {
     Waveforms,
     EventLog,
     Recordings,
+    Hotkeys,
     Diagnostics,
 }
 
 impl Icon {
     /// Every defined vector icon, used by smoke tests.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::MoreHorizontal,
         Self::Refresh,
         Self::Play,
@@ -54,6 +55,7 @@ impl Icon {
         Self::Waveforms,
         Self::EventLog,
         Self::Recordings,
+        Self::Hotkeys,
         Self::Diagnostics,
     ];
 }
@@ -78,6 +80,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Waveforms => paint_waveforms(painter, box_rect, stroke),
         Icon::EventLog => paint_event_log(painter, box_rect, stroke),
         Icon::Recordings => paint_recordings(painter, box_rect, stroke, color),
+        Icon::Hotkeys => paint_hotkeys(painter, box_rect, stroke, color),
         Icon::Diagnostics => paint_diagnostics(painter, box_rect, stroke, color),
     }
 }
@@ -372,6 +375,30 @@ fn paint_recordings(painter: &Painter, rect: Rect, stroke: Stroke, color: Color3
     let radius = rect.width().min(rect.height()) * 0.46;
     painter.circle_stroke(center, radius, stroke);
     painter.circle_filled(center, (radius * 0.38).max(1.5), color);
+}
+
+fn paint_hotkeys(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {
+    let board = Rect::from_min_max(
+        pos2(rect.left(), rect.top() + rect.height() * 0.14),
+        pos2(rect.right(), rect.bottom() - rect.height() * 0.14),
+    );
+    painter.rect_stroke(board, 2.0, stroke, StrokeKind::Inside);
+
+    let key_r = (rect.width() * 0.065).clamp(0.9, 1.6);
+    let top_row_y = board.top() + board.height() * 0.36;
+    for frac in [0.24_f32, 0.50, 0.76] {
+        let x = board.left() + board.width() * frac;
+        painter.circle_filled(pos2(x, top_row_y), key_r, color);
+    }
+
+    let space_y = board.top() + board.height() * 0.68;
+    painter.line_segment(
+        [
+            pos2(board.left() + board.width() * 0.24, space_y),
+            pos2(board.right() - board.width() * 0.24, space_y),
+        ],
+        stroke,
+    );
 }
 
 fn paint_diagnostics(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {

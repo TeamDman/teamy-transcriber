@@ -11,17 +11,19 @@ pub enum PageKind {
     Waveforms,
     EventLog,
     Recordings,
+    Hotkeys,
     Diagnostics,
 }
 
 impl PageKind {
     /// Every page kind in rail order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Live,
         Self::Timeline,
         Self::Waveforms,
         Self::EventLog,
         Self::Recordings,
+        Self::Hotkeys,
         Self::Diagnostics,
     ];
 
@@ -34,6 +36,7 @@ impl PageKind {
             Self::Waveforms => "Audio & Waveforms",
             Self::EventLog => "Event Log",
             Self::Recordings => "Recordings",
+            Self::Hotkeys => "Hotkeys",
             Self::Diagnostics => "Diagnostics",
         }
     }
@@ -47,6 +50,7 @@ impl PageKind {
             Self::Waveforms => Icon::Waveforms,
             Self::EventLog => Icon::EventLog,
             Self::Recordings => Icon::Recordings,
+            Self::Hotkeys => Icon::Hotkeys,
             Self::Diagnostics => Icon::Diagnostics,
         }
     }
@@ -74,11 +78,12 @@ impl PageKind {
             Self::Waveforms => 2,
             Self::EventLog => 3,
             Self::Recordings => 4,
-            Self::Diagnostics => 5,
+            Self::Hotkeys => 5,
+            Self::Diagnostics => 6,
         }
     }
 
-    /// Resolve a zero-based keyboard shortcut slot (`Ctrl+1..=Ctrl+6`).
+    /// Resolve a zero-based keyboard shortcut slot (`Ctrl+1..=Ctrl+7`).
     #[must_use]
     pub fn from_shortcut_index(index: usize) -> Option<Self> {
         Self::ALL.get(index).copied()
@@ -96,11 +101,12 @@ mod tests {
         assert_eq!(PageKind::Diagnostics.next(), PageKind::Live);
         assert_eq!(PageKind::Live.prev(), PageKind::Diagnostics);
         assert_eq!(PageKind::from_shortcut_index(0), Some(PageKind::Live));
+        assert_eq!(PageKind::from_shortcut_index(5), Some(PageKind::Hotkeys));
         assert_eq!(
-            PageKind::from_shortcut_index(5),
+            PageKind::from_shortcut_index(6),
             Some(PageKind::Diagnostics)
         );
-        assert_eq!(PageKind::from_shortcut_index(6), None);
+        assert_eq!(PageKind::from_shortcut_index(7), None);
         for (index, page) in PageKind::ALL.iter().enumerate() {
             assert_eq!(page.index(), index);
             assert!(page.label().is_ascii());
