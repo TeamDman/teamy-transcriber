@@ -12,6 +12,7 @@ pub mod session;
 pub mod theme;
 pub mod views;
 mod win32_window;
+pub mod window_icon;
 pub use app::run;
 pub use eframe::egui;
 pub use egui_extras;

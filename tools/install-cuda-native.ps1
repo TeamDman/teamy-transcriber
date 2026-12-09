@@ -73,10 +73,19 @@ try {
     $savedPath = $env:PATH
     try {
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-        & $executable --version
+        # Pipe output so PowerShell waits on the GUI-subsystem executable.
+        $versionOutput = (& $executable --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed its runtime DLL check.' }
+        if (-not [string]::IsNullOrWhiteSpace($versionOutput)) {
+            Write-Output $versionOutput
+        }
     } finally {
         $env:PATH = $savedPath
+    }
+    # Ask Windows Explorer to refresh cached icons for the updated executable.
+    $ie4uinit = Join-Path $env:SystemRoot 'System32\ie4uinit.exe'
+    if (Test-Path -LiteralPath $ie4uinit -PathType Leaf) {
+        & $ie4uinit -show
     }
     Write-Output "Installed native CUDA transcription: $executable"
     $resolved = Get-Command teamy-transcriber -CommandType Application -ErrorAction SilentlyContinue

@@ -2,4 +2,4 @@
 
 #define RT_MANIFEST 24
 1 RT_MANIFEST "app.manifest"
-main_icon ICON "main.ico"
+1 ICON "main.ico"

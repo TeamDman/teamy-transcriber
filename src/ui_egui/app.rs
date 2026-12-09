@@ -24,6 +24,7 @@ use crate::ui_egui::views::timeline;
 use crate::ui_egui::views::waveforms;
 use crate::ui_egui::win32_window;
 use crate::ui_egui::win32_window::WindowDpiGuard;
+use crate::ui_egui::window_icon;
 use eframe::egui::CentralPanel;
 use eframe::egui::Context;
 use eframe::egui::Frame;
@@ -53,11 +54,15 @@ pub fn run(
     cuda: CudaWhisperOptions,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
+        .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
+        .with_title("Teamy Transcriber");
+    if let Some(icon) = window_icon::load() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
-            .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
-            .with_title("Teamy Transcriber"),
+        viewport,
         ..eframe::NativeOptions::default()
     };
     let app_home = app_home.clone();
