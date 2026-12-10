@@ -12,6 +12,7 @@ use super::copy_active_transcript_and_start_new_doc;
 use super::format_copy_paste_feedback;
 use super::open_dictation_overlay;
 use crate::live_microphone::SpeechFlushSignal;
+use crate::ui_egui::overlay::OverlayNotifier;
 use crate::ui_egui::session::StudioData;
 use arboard::Clipboard;
 use chrono::Local;
@@ -84,6 +85,7 @@ impl Win32HotkeyListener {
         studio: Arc<Mutex<StudioData>>,
         flush_signal: Arc<SpeechFlushSignal>,
         copy_options: Arc<TranscriptCopyOptions>,
+        overlay_notifier: OverlayNotifier,
         ctx: Context,
     ) -> Option<Self> {
         let (ready_tx, ready_rx) = mpsc::channel::<u32>();
@@ -96,6 +98,7 @@ impl Win32HotkeyListener {
                     &studio,
                     &flush_signal,
                     &copy_options,
+                    &overlay_notifier,
                     &ctx,
                 );
             })
@@ -131,6 +134,7 @@ fn run_message_loop(
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
+    overlay_notifier: &OverlayNotifier,
     ctx: &Context,
 ) {
     // Force creation of this thread's Win32 message queue before exposing our thread ID.
@@ -165,6 +169,7 @@ fn run_message_loop(
                         studio,
                         flush_signal,
                         copy_options,
+                        overlay_notifier,
                         ctx,
                     );
                 }
@@ -261,6 +266,7 @@ fn handle_hotkey_trigger(
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
+    overlay_notifier: &OverlayNotifier,
     ctx: &Context,
 ) {
     match binding.action {
@@ -278,6 +284,7 @@ fn handle_hotkey_trigger(
                 studio,
                 flush_signal,
                 copy_options,
+                overlay_notifier,
                 ctx,
             );
         }
@@ -290,6 +297,7 @@ fn toggle_dictation_overlay(
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
+    overlay_notifier: &OverlayNotifier,
     ctx: &Context,
 ) {
     let phase = shared
@@ -299,12 +307,8 @@ fn toggle_dictation_overlay(
     match phase {
         OverlayPhase::Hidden => {
             info!(hotkey = %chord.display_label(), "Opening dictation overlay");
-            open_dictation_overlay(
-                shared,
-                studio,
-                chord.display_label(),
-                ctx.pixels_per_point(),
-            );
+            open_dictation_overlay(shared, studio, chord.display_label());
+            overlay_notifier.notify();
             ctx.request_repaint();
         }
         OverlayPhase::Listening => {
@@ -312,12 +316,14 @@ fn toggle_dictation_overlay(
             if let Ok(mut state) = shared.lock() {
                 state.overlay.phase = OverlayPhase::Finishing;
             }
+            overlay_notifier.notify();
             ctx.request_repaint();
 
             let shared = Arc::clone(shared);
             let studio = Arc::clone(studio);
             let flush_signal = Arc::clone(flush_signal);
             let copy_options = Arc::clone(copy_options);
+            let overlay_notifier = overlay_notifier.clone();
             let ctx = ctx.clone();
             let _ = thread::Builder::new()
                 .name("hotkey-overlay-commit".to_owned())
@@ -328,6 +334,7 @@ fn toggle_dictation_overlay(
                         &studio,
                         &flush_signal,
                         &copy_options,
+                        &overlay_notifier,
                         &ctx,
                     );
                 });
@@ -344,6 +351,7 @@ fn finish_overlay_and_paste(
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
+    overlay_notifier: &OverlayNotifier,
     ctx: &Context,
 ) {
     let target_epoch = flush_signal.request_flush();
@@ -381,6 +389,7 @@ fn finish_overlay_and_paste(
         state.overlay.phase = OverlayPhase::Hidden;
         state.last_feedback = Some(feedback);
     }
+    overlay_notifier.notify();
     ctx.request_repaint();
 }
 

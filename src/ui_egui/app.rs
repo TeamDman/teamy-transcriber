@@ -6,11 +6,9 @@ use crate::paths::CacheHome;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::control_bar;
 use crate::ui_egui::hotkeys::HotkeyManager;
-use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::nav::NavRailState;
 use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
-use crate::ui_egui::overlay;
 use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::SessionController;
@@ -295,7 +293,7 @@ impl StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
     }
-    fn tick_background(&mut self, ctx: &Context) -> bool {
+    fn tick_background(&mut self, ctx: &Context) {
         self.handle_tray_and_minimize(ctx);
         self.session.poll();
         if self.hotkeys.take_overlay_start_request() && !self.session.is_running() {
@@ -309,22 +307,18 @@ impl StudioApp {
             self.session.stop();
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        self.hotkeys.overlay_state().phase != OverlayPhase::Hidden
     }
 }
 
 impl eframe::App for StudioApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        let overlay_visible = self.tick_background(ctx);
-        if overlay_visible {
-            ctx.request_repaint();
-        }
+        self.tick_background(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_window_min_size_for_dpi(&ctx);
-        let overlay_visible = self.tick_background(&ctx);
+        self.tick_background(&ctx);
         if self.active_page != PageKind::Hotkeys && self.views.hotkeys.is_capturing() {
             self.views.hotkeys.cancel_capture();
             self.hotkeys.set_paused(false);
@@ -359,21 +353,9 @@ impl eframe::App for StudioApp {
 
         nav_rail::show_drawer(ui, rail_rect, &mut self.active_page, &mut self.rail_state);
 
-        let overlay_state = self.hotkeys.overlay_state();
-        overlay::show(
-            &ctx,
-            &overlay_state,
-            self.session.studio(),
-            &self.views.live.transcript,
-            &self.hotkeys,
-        );
-
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         let main_visible = !minimized && !self.hidden_to_tray;
-        if overlay_visible
-            || (main_visible
-                && (self.has_visible_live_waveform() || self.rail_state.is_animating()))
-        {
+        if main_visible && (self.has_visible_live_waveform() || self.rail_state.is_animating()) {
             ctx.request_repaint();
         } else {
             let busy = self.session.is_running() || self.player.is_playing();

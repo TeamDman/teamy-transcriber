@@ -36,6 +36,12 @@ pub fn configure_studio_fonts(context: &Context) {
     context.set_fonts(build_font_definitions());
 }
 
+/// Load the primary host proportional font bytes with verified IPA coverage.
+#[must_use]
+pub(crate) fn load_primary_ui_font_bytes() -> Option<Vec<u8>> {
+    load_verified_host_font(&proportional_candidates()).map(|(_, bytes)| bytes)
+}
+
 /// Build `egui` font definitions with host IPA-capable faces ahead of bundled fallbacks.
 #[must_use]
 pub fn build_font_definitions() -> FontDefinitions {

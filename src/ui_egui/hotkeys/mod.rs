@@ -5,9 +5,9 @@ mod win32_listener;
 
 use crate::live_microphone::SpeechFlushSignal;
 use crate::paths::AppHome;
+use crate::ui_egui::overlay::DictationOverlay;
 use crate::ui_egui::session::StudioData;
 use crate::ui_egui::views::live::format_transcript;
-use crate::ui_egui::win32_window;
 use chrono::DateTime;
 use chrono::Local;
 use eframe::egui::Context;
@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use tracing::info;
 use tracing::warn;
 
 const HOTKEYS_FILE: &str = "hotkeys.json";
@@ -669,18 +668,14 @@ pub enum OverlayPhase {
     Finishing,
 }
 
-/// Snapshot of the floating dictation overlay state read by the `egui` viewport each frame.
+/// Snapshot of the floating dictation overlay state shared with the native overlay thread.
 #[derive(Clone, Debug, Default)]
 pub struct OverlayState {
     pub phase: OverlayPhase,
-    pub position: Option<[f32; 2]>,
     pub hotkey_label: String,
     pub open_generation: u64,
     pub request_start_session: bool,
 }
-
-/// Default logical dimensions of the floating dictation overlay card.
-pub const OVERLAY_DEFAULT_SIZE: [f32; 2] = [380.0, 176.0];
 
 #[derive(Debug, Default)]
 pub(crate) struct SharedHotkeyState {
@@ -691,18 +686,12 @@ pub(crate) struct SharedHotkeyState {
     pub overlay: OverlayState,
 }
 
-/// Open the floating dictation overlay near the cursor and prepare a fresh document if needed.
+/// Prepare a fresh document if needed and mark the native dictation overlay as Listening.
 pub(crate) fn open_dictation_overlay(
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
     hotkey_label: String,
-    pixels_per_point: f32,
 ) {
-    let position = win32_window::cursor_overlay_position(OVERLAY_DEFAULT_SIZE, pixels_per_point);
-    info!(
-        ?position,
-        pixels_per_point, "Prepared dictation overlay position"
-    );
     if let Ok(mut data) = studio.lock() {
         if !data.active_document().is_empty() {
             data.new_document();
@@ -711,7 +700,6 @@ pub(crate) fn open_dictation_overlay(
     }
     if let Ok(mut state) = shared.lock() {
         state.overlay.phase = OverlayPhase::Listening;
-        state.overlay.position = position;
         state.overlay.hotkey_label = hotkey_label;
         state.overlay.open_generation = state.overlay.open_generation.wrapping_add(1);
         state.overlay.request_start_session = true;
@@ -778,12 +766,13 @@ pub(crate) fn format_copy_paste_feedback(
     out
 }
 
-/// Owns persisted hotkey bindings and the background Windows global hotkey listener.
+/// Owns persisted hotkey bindings, the native dictation overlay, and the global listener.
 pub struct HotkeyManager {
     app_home: AppHome,
     config: HotkeyConfig,
     shared: Arc<Mutex<SharedHotkeyState>>,
     copy_options: Arc<TranscriptCopyOptions>,
+    overlay: DictationOverlay,
     last_error: Option<String>,
     #[cfg(windows)]
     listener: Option<win32_listener::Win32HotkeyListener>,
@@ -822,6 +811,11 @@ impl HotkeyManager {
             overlay: OverlayState::default(),
         }));
         let copy_options = Arc::new(TranscriptCopyOptions::default());
+        let overlay = DictationOverlay::start(
+            Arc::clone(&shared),
+            Arc::clone(&studio),
+            Arc::clone(&copy_options),
+        );
 
         #[cfg(windows)]
         let listener = win32_listener::Win32HotkeyListener::start(
@@ -829,6 +823,7 @@ impl HotkeyManager {
             studio,
             flush_signal,
             Arc::clone(&copy_options),
+            overlay.notifier(),
             ctx,
         );
         #[cfg(not(windows))]
@@ -839,6 +834,7 @@ impl HotkeyManager {
             config,
             shared,
             copy_options,
+            overlay,
             last_error: load_error,
             #[cfg(windows)]
             listener,
@@ -868,6 +864,7 @@ impl HotkeyManager {
         if let Ok(mut state) = self.shared.lock() {
             state.overlay.phase = OverlayPhase::Hidden;
         }
+        self.overlay.notifier().notify();
     }
 
     /// Mirror Live view transcript formatting toggles (`Show IPA`, `Timestamps`).
@@ -991,12 +988,13 @@ impl HotkeyManager {
         }
     }
 
-    /// Stop the background listener cleanly.
+    /// Stop the background listener and native overlay cleanly.
     pub fn shutdown(&mut self) {
         #[cfg(windows)]
         if let Some(mut listener) = self.listener.take() {
             listener.shutdown();
         }
+        self.overlay.shutdown();
     }
 
     fn persist_and_sync(&mut self) {
