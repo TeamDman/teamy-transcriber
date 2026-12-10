@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use tracing::info;
 use tracing::warn;
 
 const HOTKEYS_FILE: &str = "hotkeys.json";
@@ -698,6 +699,10 @@ pub(crate) fn open_dictation_overlay(
     pixels_per_point: f32,
 ) {
     let position = win32_window::cursor_overlay_position(OVERLAY_DEFAULT_SIZE, pixels_per_point);
+    info!(
+        ?position,
+        pixels_per_point, "Prepared dictation overlay position"
+    );
     if let Ok(mut data) = studio.lock() {
         if !data.active_document().is_empty() {
             data.new_document();

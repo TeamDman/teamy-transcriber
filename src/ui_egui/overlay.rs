@@ -1,4 +1,4 @@
-//! Translucent, always-on-top floating dictation overlay viewport.
+//! Always-on-top floating dictation overlay viewport.
 //!
 //! Opens near the mouse cursor without stealing keyboard focus from the target app,
 //! previews live voice activity and streaming transcript lines, and stays visible
@@ -17,13 +17,11 @@ use crate::ui_egui::views::live::TranscriptDisplayOptions;
 use crate::ui_egui::views::live::format_transcript;
 use crate::ui_egui::views::waveforms::WaveformCanvasOptions;
 use crate::ui_egui::views::waveforms::paint_waveform_canvas;
-use crate::ui_egui::win32_window;
 use eframe::egui::Align;
 use eframe::egui::Button;
 use eframe::egui::CentralPanel;
 use eframe::egui::Color32;
 use eframe::egui::Context;
-use eframe::egui::CornerRadius;
 use eframe::egui::Frame;
 use eframe::egui::Layout;
 use eframe::egui::Margin;
@@ -42,14 +40,7 @@ use std::sync::Mutex;
 
 const OVERLAY_WINDOW_TITLE: &str = "Teamy Transcriber Overlay";
 const OVERLAY_CARD_FILL: Color32 = Color32::from_rgb(18, 20, 25);
-const OVERLAY_ALPHA: u8 = 236;
 const OVERLAY_WAVEFORM_HEIGHT: f32 = 42.0;
-
-/// Stable viewport ID for the persistent floating dictation overlay window.
-#[must_use]
-pub fn viewport_id() -> ViewportId {
-    ViewportId::from_hash_of("dictation-overlay")
-}
 
 struct OverlaySnapshot {
     session: SessionStatus,
@@ -58,7 +49,7 @@ struct OverlaySnapshot {
     transcript: String,
 }
 
-/// Keep the persistent floating dictation overlay viewport registered and render it when visible.
+/// Render the floating dictation overlay viewport while active.
 pub fn show(
     ctx: &Context,
     overlay: &OverlayState,
@@ -66,7 +57,12 @@ pub fn show(
     display: &TranscriptDisplayOptions,
     hotkeys: &HotkeyManager,
 ) {
-    let visible = overlay.phase != OverlayPhase::Hidden;
+    if overlay.phase == OverlayPhase::Hidden {
+        return;
+    }
+
+    let snapshot = collect_snapshot(studio, display);
+    let viewport_id = ViewportId::from_hash_of(("dictation-overlay", overlay.open_generation));
     let mut builder = ViewportBuilder::default()
         .with_title(OVERLAY_WINDOW_TITLE)
         .with_inner_size(OVERLAY_DEFAULT_SIZE)
@@ -74,25 +70,31 @@ pub fn show(
         .with_always_on_top()
         .with_taskbar(false)
         .with_active(false)
-        .with_resizable(false)
-        .with_visible(visible);
+        .with_resizable(false);
     if let Some([x, y]) = overlay.position {
         builder = builder.with_position(pos2(x, y));
     }
 
-    let snapshot = visible.then(|| collect_snapshot(studio, display));
-    ctx.show_viewport_immediate(viewport_id(), builder, |ui, _class| {
+    ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
         if ui.ctx().input(|input| input.viewport().close_requested()) {
             hotkeys.dismiss_overlay();
             return;
         }
-        let Some(snapshot) = &snapshot else {
-            return;
+        let border_color = match overlay.phase {
+            OverlayPhase::Listening => StudioTheme::ACCENT,
+            OverlayPhase::Finishing => StudioTheme::WARNING,
+            OverlayPhase::Hidden => StudioTheme::BORDER,
         };
-        win32_window::apply_overlay_opacity(OVERLAY_WINDOW_TITLE, OVERLAY_ALPHA);
-        CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-            show_overlay_card(ui, overlay, snapshot, hotkeys);
-        });
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(OVERLAY_CARD_FILL)
+                    .stroke(Stroke::new(1.5, border_color))
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| {
+                show_overlay_contents(ui, overlay, &snapshot, hotkeys);
+            });
     });
 }
 
@@ -121,42 +123,28 @@ fn collect_snapshot(
     }
 }
 
-fn show_overlay_card(
+fn show_overlay_contents(
     ui: &mut Ui,
     overlay: &OverlayState,
     snapshot: &OverlaySnapshot,
     hotkeys: &HotkeyManager,
 ) {
-    let border_color = match overlay.phase {
-        OverlayPhase::Listening => StudioTheme::ACCENT.gamma_multiply(0.75),
-        OverlayPhase::Finishing => StudioTheme::WARNING.gamma_multiply(0.85),
-        OverlayPhase::Hidden => StudioTheme::BORDER,
-    };
-
-    Frame::new()
-        .fill(OVERLAY_CARD_FILL)
-        .stroke(Stroke::new(1.5, border_color))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            show_overlay_header(ui, overlay, hotkeys);
-            ui.add_space(6.0);
-            paint_waveform_canvas(
-                ui,
-                &snapshot.waveform_bins,
-                &snapshot.levels,
-                WaveformCanvasOptions {
-                    is_live: snapshot.session == SessionStatus::Live,
-                    show_vad: true,
-                    height: OVERLAY_WAVEFORM_HEIGHT,
-                    show_corner_labels: false,
-                    empty_hint: Some("Listening..."),
-                },
-            );
-            ui.add_space(6.0);
-            show_overlay_transcript(ui, overlay.phase, &snapshot.transcript);
-        });
+    show_overlay_header(ui, overlay, hotkeys);
+    ui.add_space(6.0);
+    paint_waveform_canvas(
+        ui,
+        &snapshot.waveform_bins,
+        &snapshot.levels,
+        WaveformCanvasOptions {
+            is_live: snapshot.session == SessionStatus::Live,
+            show_vad: true,
+            height: OVERLAY_WAVEFORM_HEIGHT,
+            show_corner_labels: false,
+            empty_hint: Some("Listening..."),
+        },
+    );
+    ui.add_space(6.0);
+    show_overlay_transcript(ui, overlay.phase, &snapshot.transcript);
 }
 
 fn show_overlay_header(ui: &mut Ui, overlay: &OverlayState, hotkeys: &HotkeyManager) {

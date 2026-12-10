@@ -39,7 +39,6 @@ use eframe::egui::Margin;
 use eframe::egui::Modifiers;
 use eframe::egui::Ui;
 use eframe::egui::ViewportCommand;
-use eframe::egui::pos2;
 use eframe::egui::vec2;
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,8 +101,6 @@ struct StudioApp {
     tray: StudioTray,
     hidden_to_tray: bool,
     restore_grace_until: Option<Instant>,
-    last_overlay_visible: bool,
-    last_overlay_generation: u64,
     player: AudioPlayer,
     settings: SessionSettings,
     devices: DeviceInventory,
@@ -149,8 +146,6 @@ impl StudioApp {
             tray,
             hidden_to_tray: false,
             restore_grace_until: None,
-            last_overlay_visible: false,
-            last_overlay_generation: 0,
             player: AudioPlayer::new(),
             settings,
             devices,
@@ -300,26 +295,6 @@ impl StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
     }
-    fn sync_overlay_window(&mut self, ctx: &Context) -> bool {
-        let overlay_state = self.hotkeys.overlay_state();
-        let visible = overlay_state.phase != OverlayPhase::Hidden;
-        let overlay_id = overlay::viewport_id();
-        if visible && overlay_state.open_generation != self.last_overlay_generation {
-            self.last_overlay_generation = overlay_state.open_generation;
-            if let Some([x, y]) = overlay_state.position {
-                ctx.send_viewport_cmd_to(overlay_id, ViewportCommand::OuterPosition(pos2(x, y)));
-            }
-        }
-        if visible != self.last_overlay_visible {
-            self.last_overlay_visible = visible;
-            ctx.send_viewport_cmd_to(overlay_id, ViewportCommand::Visible(visible));
-        }
-        if visible {
-            ctx.request_repaint_of(overlay_id);
-        }
-        visible
-    }
-
     fn tick_background(&mut self, ctx: &Context) -> bool {
         self.handle_tray_and_minimize(ctx);
         self.session.poll();
@@ -334,7 +309,7 @@ impl StudioApp {
             self.session.stop();
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        self.sync_overlay_window(ctx)
+        self.hotkeys.overlay_state().phase != OverlayPhase::Hidden
     }
 }
 
