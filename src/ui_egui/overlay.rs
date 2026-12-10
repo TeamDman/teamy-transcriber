@@ -39,8 +39,14 @@ use eframe::egui::vec2;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-const OVERLAY_CARD_FILL: Color32 = Color32::from_rgba_premultiplied(16, 18, 22, 232);
+const OVERLAY_CARD_FILL: Color32 = Color32::from_rgba_premultiplied(15, 16, 20, 232);
 const OVERLAY_WAVEFORM_HEIGHT: f32 = 42.0;
+
+/// Stable viewport ID for the persistent floating dictation overlay window.
+#[must_use]
+pub fn viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("dictation-overlay")
+}
 
 struct OverlaySnapshot {
     session: SessionStatus,
@@ -49,7 +55,7 @@ struct OverlaySnapshot {
     transcript: String,
 }
 
-/// Show the floating dictation overlay viewport whenever active.
+/// Keep the persistent floating dictation overlay viewport registered and render it when visible.
 pub fn show(
     ctx: &Context,
     overlay: &OverlayState,
@@ -57,12 +63,7 @@ pub fn show(
     display: &TranscriptDisplayOptions,
     hotkeys: &HotkeyManager,
 ) {
-    if overlay.phase == OverlayPhase::Hidden {
-        return;
-    }
-
-    let snapshot = collect_snapshot(studio, display);
-    let viewport_id = ViewportId::from_hash_of(("dictation-overlay", overlay.open_generation));
+    let visible = overlay.phase != OverlayPhase::Hidden;
     let mut builder = ViewportBuilder::default()
         .with_title("Dictation Overlay")
         .with_inner_size(OVERLAY_DEFAULT_SIZE)
@@ -71,18 +72,23 @@ pub fn show(
         .with_always_on_top()
         .with_taskbar(false)
         .with_active(false)
-        .with_resizable(false);
+        .with_resizable(false)
+        .with_visible(visible);
     if let Some([x, y]) = overlay.position {
         builder = builder.with_position(pos2(x, y));
     }
 
-    ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+    let snapshot = visible.then(|| collect_snapshot(studio, display));
+    ctx.show_viewport_immediate(viewport_id(), builder, |ui, _class| {
         if ui.ctx().input(|input| input.viewport().close_requested()) {
             hotkeys.dismiss_overlay();
             return;
         }
+        let Some(snapshot) = &snapshot else {
+            return;
+        };
         CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-            show_overlay_card(ui, overlay, &snapshot, hotkeys);
+            show_overlay_card(ui, overlay, snapshot, hotkeys);
         });
     });
 }

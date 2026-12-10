@@ -41,6 +41,7 @@ use eframe::egui::Modifiers;
 use eframe::egui::Ui;
 use eframe::egui::ViewportCommand;
 use eframe::egui::Visuals;
+use eframe::egui::pos2;
 use eframe::egui::vec2;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +68,7 @@ pub fn run(
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
         .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
+        .with_transparent(true)
         .with_title("Teamy Transcriber");
     if let Some(icon) = window_icon::load() {
         viewport = viewport.with_icon(icon);
@@ -103,6 +105,8 @@ struct StudioApp {
     tray: StudioTray,
     hidden_to_tray: bool,
     restore_grace_until: Option<Instant>,
+    last_overlay_visible: bool,
+    last_overlay_generation: u64,
     player: AudioPlayer,
     settings: SessionSettings,
     devices: DeviceInventory,
@@ -148,6 +152,8 @@ impl StudioApp {
             tray,
             hidden_to_tray: false,
             restore_grace_until: None,
+            last_overlay_visible: false,
+            last_overlay_generation: 0,
             player: AudioPlayer::new(),
             settings,
             devices,
@@ -297,17 +303,28 @@ impl StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
     }
-}
-
-impl eframe::App for StudioApp {
-    fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
-        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    fn sync_overlay_window(&mut self, ctx: &Context) -> bool {
+        let overlay_state = self.hotkeys.overlay_state();
+        let visible = overlay_state.phase != OverlayPhase::Hidden;
+        let overlay_id = overlay::viewport_id();
+        if visible && overlay_state.open_generation != self.last_overlay_generation {
+            self.last_overlay_generation = overlay_state.open_generation;
+            if let Some([x, y]) = overlay_state.position {
+                ctx.send_viewport_cmd_to(overlay_id, ViewportCommand::OuterPosition(pos2(x, y)));
+            }
+        }
+        if visible != self.last_overlay_visible {
+            self.last_overlay_visible = visible;
+            ctx.send_viewport_cmd_to(overlay_id, ViewportCommand::Visible(visible));
+        }
+        if visible {
+            ctx.request_repaint_of(overlay_id);
+        }
+        visible
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.sync_window_min_size_for_dpi(&ctx);
-        self.handle_tray_and_minimize(&ctx);
+    fn tick_background(&mut self, ctx: &Context) -> bool {
+        self.handle_tray_and_minimize(ctx);
         self.session.poll();
         if self.hotkeys.take_overlay_start_request() && !self.session.is_running() {
             let _ = self.session.start(&self.settings);
@@ -316,6 +333,30 @@ impl eframe::App for StudioApp {
             self.views.live.transcript.show_phonemes,
             self.views.live.transcript.show_timestamps,
         );
+        if self.cancellation.is_cancelled() {
+            self.session.stop();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        self.sync_overlay_window(ctx)
+    }
+}
+
+impl eframe::App for StudioApp {
+    fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
+        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let overlay_visible = self.tick_background(ctx);
+        if overlay_visible {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.sync_window_min_size_for_dpi(&ctx);
+        let overlay_visible = self.tick_background(&ctx);
         if self.active_page != PageKind::Hotkeys && self.views.hotkeys.is_capturing() {
             self.views.hotkeys.cancel_capture();
             self.hotkeys.set_paused(false);
@@ -323,10 +364,6 @@ impl eframe::App for StudioApp {
         let mut data = self.session.lock();
         data.ingest_logs(&self.log_buffer, &mut self.log_cursor);
         drop(data);
-        if self.cancellation.is_cancelled() {
-            self.session.stop();
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
         self.handle_shortcuts(&ctx);
 
         eframe::egui::Panel::top("studio-controls")
@@ -355,16 +392,13 @@ impl eframe::App for StudioApp {
         nav_rail::show_drawer(ui, rail_rect, &mut self.active_page, &mut self.rail_state);
 
         let overlay_state = self.hotkeys.overlay_state();
-        let overlay_visible = overlay_state.phase != OverlayPhase::Hidden;
-        if overlay_visible {
-            overlay::show(
-                &ctx,
-                &overlay_state,
-                self.session.studio(),
-                &self.views.live.transcript,
-                &self.hotkeys,
-            );
-        }
+        overlay::show(
+            &ctx,
+            &overlay_state,
+            self.session.studio(),
+            &self.views.live.transcript,
+            &self.hotkeys,
+        );
 
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         let main_visible = !minimized && !self.hidden_to_tray;
