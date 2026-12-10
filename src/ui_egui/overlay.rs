@@ -17,6 +17,7 @@ use crate::ui_egui::views::live::TranscriptDisplayOptions;
 use crate::ui_egui::views::live::format_transcript;
 use crate::ui_egui::views::waveforms::WaveformCanvasOptions;
 use crate::ui_egui::views::waveforms::paint_waveform_canvas;
+use crate::ui_egui::win32_window;
 use eframe::egui::Align;
 use eframe::egui::Button;
 use eframe::egui::CentralPanel;
@@ -39,7 +40,9 @@ use eframe::egui::vec2;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-const OVERLAY_CARD_FILL: Color32 = Color32::from_rgba_premultiplied(15, 16, 20, 232);
+const OVERLAY_WINDOW_TITLE: &str = "Teamy Transcriber Overlay";
+const OVERLAY_CARD_FILL: Color32 = Color32::from_rgb(18, 20, 25);
+const OVERLAY_ALPHA: u8 = 236;
 const OVERLAY_WAVEFORM_HEIGHT: f32 = 42.0;
 
 /// Stable viewport ID for the persistent floating dictation overlay window.
@@ -65,10 +68,9 @@ pub fn show(
 ) {
     let visible = overlay.phase != OverlayPhase::Hidden;
     let mut builder = ViewportBuilder::default()
-        .with_title("Dictation Overlay")
+        .with_title(OVERLAY_WINDOW_TITLE)
         .with_inner_size(OVERLAY_DEFAULT_SIZE)
         .with_decorations(false)
-        .with_transparent(true)
         .with_always_on_top()
         .with_taskbar(false)
         .with_active(false)
@@ -87,6 +89,7 @@ pub fn show(
         let Some(snapshot) = &snapshot else {
             return;
         };
+        win32_window::apply_overlay_opacity(OVERLAY_WINDOW_TITLE, OVERLAY_ALPHA);
         CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
             show_overlay_card(ui, overlay, snapshot, hotkeys);
         });
@@ -132,8 +135,8 @@ fn show_overlay_card(
 
     Frame::new()
         .fill(OVERLAY_CARD_FILL)
-        .stroke(Stroke::new(1.25, border_color))
-        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(1.5, border_color))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());

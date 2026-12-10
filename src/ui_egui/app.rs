@@ -32,7 +32,6 @@ use crate::ui_egui::win32_window;
 use crate::ui_egui::win32_window::WindowDpiGuard;
 use crate::ui_egui::window_icon;
 use eframe::egui::CentralPanel;
-use eframe::egui::Color32;
 use eframe::egui::Context;
 use eframe::egui::Frame;
 use eframe::egui::Key;
@@ -40,7 +39,6 @@ use eframe::egui::Margin;
 use eframe::egui::Modifiers;
 use eframe::egui::Ui;
 use eframe::egui::ViewportCommand;
-use eframe::egui::Visuals;
 use eframe::egui::pos2;
 use eframe::egui::vec2;
 use std::sync::Arc;
@@ -68,7 +66,6 @@ pub fn run(
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
         .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
-        .with_transparent(true)
         .with_title("Teamy Transcriber");
     if let Some(icon) = window_icon::load() {
         viewport = viewport.with_icon(icon);
@@ -342,10 +339,6 @@ impl StudioApp {
 }
 
 impl eframe::App for StudioApp {
-    fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
-        Color32::TRANSPARENT.to_normalized_gamma_f32()
-    }
-
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let overlay_visible = self.tick_background(ctx);
         if overlay_visible {

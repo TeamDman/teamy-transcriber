@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 use tracing::debug;
+use tracing::info;
 use tracing::warn;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Foundation::WPARAM;
@@ -297,6 +298,7 @@ fn toggle_dictation_overlay(
 
     match phase {
         OverlayPhase::Hidden => {
+            info!(hotkey = %chord.display_label(), "Opening dictation overlay");
             open_dictation_overlay(
                 shared,
                 studio,
@@ -306,6 +308,7 @@ fn toggle_dictation_overlay(
             ctx.request_repaint();
         }
         OverlayPhase::Listening => {
+            info!(hotkey = %chord.display_label(), "Finishing dictation overlay and flushing speech");
             if let Ok(mut state) = shared.lock() {
                 state.overlay.phase = OverlayPhase::Finishing;
             }

@@ -61,6 +61,7 @@ mod platform {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Foundation::LRESULT;
@@ -75,6 +76,7 @@ mod platform {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::CallWindowProcW;
     use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
     use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
     use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
     use windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC;
@@ -82,10 +84,13 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::GetMenu;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowLongW;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::UI::WindowsAndMessaging::LWA_ALPHA;
     use windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+    use windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowLongW;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
     use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
     use windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE;
@@ -93,6 +98,8 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::WM_GETMINMAXINFO;
     use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
     use windows::Win32::UI::WindowsAndMessaging::WNDPROC;
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED;
+    use windows::core::PCWSTR;
 
     #[derive(Clone, Copy)]
     struct SubclassState {
@@ -392,6 +399,28 @@ mod platform {
 
         Some([x_px / scale, y_px / scale])
     }
+
+    /// Apply uniform Win32 layered-window translucency (`WS_EX_LAYERED` + `LWA_ALPHA`)
+    /// to the floating overlay window without relying on WGL transparent pixel formats.
+    pub(crate) fn apply_overlay_opacity(window_title: &str, alpha: u8) {
+        let wide: Vec<u16> = window_title.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 window title string.
+        let Ok(hwnd) = (unsafe { FindWindowW(None, PCWSTR(wide.as_ptr())) }) else {
+            return;
+        };
+        if hwnd.is_invalid() {
+            return;
+        }
+        // SAFETY: Querying extended window style on our live overlay window.
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+        let layered_flag = WS_EX_LAYERED.0.cast_signed();
+        if (ex_style & layered_flag) == 0 {
+            // SAFETY: Adding `WS_EX_LAYERED` enables `SetLayeredWindowAttributes` alpha compositing.
+            let _ = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | layered_flag) };
+            // SAFETY: Applies uniform opacity `alpha` to our layered overlay window.
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) };
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -445,6 +474,14 @@ pub(crate) const fn cursor_overlay_position(
 ) -> Option<[f32; 2]> {
     None
 }
+
+#[cfg(windows)]
+pub(crate) fn apply_overlay_opacity(window_title: &str, alpha: u8) {
+    platform::apply_overlay_opacity(window_title, alpha);
+}
+
+#[cfg(not(windows))]
+pub(crate) const fn apply_overlay_opacity(_window_title: &str, _alpha: u8) {}
 
 #[cfg(test)]
 mod tests {
