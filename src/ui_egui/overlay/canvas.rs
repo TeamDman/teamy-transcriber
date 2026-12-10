@@ -52,6 +52,7 @@ impl PixelRect {
 pub(crate) struct OverlayFrameInput {
     pub phase: OverlayPhase,
     pub hotkey_label: String,
+    pub accent_color: Color32,
     pub speech_active: bool,
     pub vad_probability: Option<f32>,
     pub waveform_bins: Vec<WaveformBin>,
@@ -138,13 +139,14 @@ impl OverlayRenderer {
         )]
         let card_h = (height as f32) - margin * 2.0;
 
+        let accent_highlight = StudioTheme::lift_for_dark_surface(input.accent_color, 0.22);
         let border_color = match input.phase {
             OverlayPhase::Finishing => StudioTheme::WARNING,
             OverlayPhase::Listening | OverlayPhase::Hidden => {
                 if input.speech_active {
-                    StudioTheme::WAVE
+                    accent_highlight
                 } else {
-                    StudioTheme::ACCENT
+                    input.accent_color
                 }
             }
         };
@@ -218,13 +220,17 @@ impl OverlayRenderer {
         scale: f32,
     ) -> PixelRect {
         let cy = y + height * 0.5;
+        let accent_label = StudioTheme::lift_for_dark_surface(input.accent_color, 0.26);
         let (dot_color, status_label) = match input.phase {
             OverlayPhase::Finishing => (StudioTheme::WARNING, "Finishing transcription..."),
             OverlayPhase::Listening | OverlayPhase::Hidden => {
                 if input.speech_active {
-                    (StudioTheme::SUCCESS, "Listening")
+                    (accent_label, "Listening")
                 } else {
-                    (StudioTheme::ACCENT, "Listening")
+                    (
+                        StudioTheme::lift_for_dark_surface(input.accent_color, 0.14),
+                        "Listening",
+                    )
                 }
             }
         };
@@ -682,9 +688,9 @@ fn draw_waveform_well(
     }
 
     let wave_color = if input.speech_active {
-        StudioTheme::WAVE
+        StudioTheme::lift_for_dark_surface(input.accent_color, 0.24)
     } else {
-        StudioTheme::ACCENT
+        StudioTheme::lift_for_dark_surface(input.accent_color, 0.08)
     };
 
     for (index, &peak) in col_peaks.iter().enumerate() {
@@ -1022,6 +1028,7 @@ mod tests {
             &OverlayFrameInput {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".to_owned(),
+                accent_color: StudioTheme::ACCENT,
                 speech_active: true,
                 vad_probability: Some(0.92),
                 waveform_bins: bins,

@@ -102,7 +102,9 @@ mod platform {
     use crate::ui_egui::hotkeys::SharedHotkeyState;
     use crate::ui_egui::hotkeys::TranscriptCopyOptions;
     use crate::ui_egui::session::StudioData;
+    use crate::ui_egui::theme::StudioTheme;
     use crate::ui_egui::views::live::format_transcript;
+    use eframe::egui::Color32;
     use std::ffi::c_void;
     use std::ptr::copy_nonoverlapping;
     use std::sync::Arc;
@@ -390,6 +392,7 @@ mod platform {
         scale: f32,
         x: i32,
         y: i32,
+        accent_color: Color32,
         close_rect: PixelRect,
         close_hovered: bool,
         dragging: bool,
@@ -420,6 +423,8 @@ mod platform {
                 self.x = x;
                 self.y = y;
                 self.scale = scale;
+                self.accent_color =
+                    StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT);
                 self.close_hovered = false;
                 info!(x, y, scale, "Showing native dictation overlay");
             }
@@ -505,6 +510,7 @@ mod platform {
             OverlayFrameInput {
                 phase,
                 hotkey_label,
+                accent_color: self.accent_color,
                 speech_active,
                 vad_probability,
                 waveform_bins,
@@ -662,6 +668,7 @@ mod platform {
             scale: 1.0,
             x: 100,
             y: 100,
+            accent_color: StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT),
             close_rect: PixelRect::default(),
             close_hovered: false,
             dragging: false,
