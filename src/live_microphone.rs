@@ -6,11 +6,13 @@ use crate::domain::Command;
 use crate::domain::RecordingId;
 use crate::domain::SourceAsset;
 use crate::media::AudioProfile;
+use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::native_whisper::cuda::LoadProgressCallback;
 use crate::paths::PhoneModelDir;
 #[cfg(test)]
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
+use crate::phone_runtime::PhoneChunk;
 use crate::storage::RecordingStore;
 use crate::transcript::TranscriptSpeaker;
 use crate::workflow::TranscriptionOptions;
@@ -26,8 +28,10 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -36,6 +40,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc::channel;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
@@ -72,7 +77,7 @@ enum EmitKind {
     Phonemes,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Recognition {
     Words,
     Phonemes(PhoneModelDir),
@@ -139,7 +144,213 @@ pub(crate) fn transcribe(
 
 struct LoadedModels {
     session: TranscriptionSession,
-    phone_model: Option<teamy_whisper_native::phones::PhoneModel>,
+    phone_model: Option<PhoneModelWorker>,
+}
+
+/// Key identifying the models a live session needs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ModelCacheKey {
+    model_dir: WhisperModelDir,
+    recognition: Recognition,
+    cuda: CudaWhisperOptions,
+}
+
+struct CachedModels {
+    key: ModelCacheKey,
+    models: LoadedModels,
+    detector: Option<endpoint::Detector>,
+}
+
+/// Thread-safe residency cache for loaded live models.
+///
+/// The cache is shared between the studio UI thread and the live-session worker.
+/// Models are checked out for one capture session and returned when it stops, so
+/// the microphone can close while Whisper, `PhoneticXeus`, and Silero stay warm.
+#[derive(Default)]
+pub struct LiveModelCache {
+    inner: Mutex<Option<CachedModels>>,
+}
+
+impl std::fmt::Debug for LiveModelCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveModelCache")
+            .field("loaded", &self.is_loaded())
+            .finish()
+    }
+}
+
+impl LiveModelCache {
+    /// Create an empty model cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    /// Whether any models are currently resident.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.inner.lock().is_ok_and(|cached| cached.is_some())
+    }
+
+    /// Drop resident models, freeing RAM and VRAM.
+    ///
+    /// Returns `true` when models were actually dropped.
+    #[must_use]
+    pub fn unload(&self) -> bool {
+        let Ok(mut cached) = self.inner.lock() else {
+            return false;
+        };
+        let taken = cached.take();
+        drop(cached);
+        taken.is_some()
+    }
+
+    fn take_matching(
+        &self,
+        key: &ModelCacheKey,
+    ) -> Option<(LoadedModels, Option<endpoint::Detector>)> {
+        let Ok(mut cached) = self.inner.lock() else {
+            return None;
+        };
+        if cached.as_ref().is_some_and(|entry| &entry.key == key) {
+            return cached.take().map(|entry| (entry.models, entry.detector));
+        }
+        let stale = cached.take();
+        drop(cached);
+        drop(stale);
+        None
+    }
+
+    fn store(
+        &self,
+        key: ModelCacheKey,
+        models: LoadedModels,
+        detector: Option<endpoint::Detector>,
+    ) {
+        let Ok(mut cached) = self.inner.lock() else {
+            return;
+        };
+        let previous = cached.replace(CachedModels {
+            key,
+            models,
+            detector,
+        });
+        drop(cached);
+        drop(previous);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(&self) {
+        self.store(
+            ModelCacheKey {
+                model_dir: WhisperModelDir::from(PathBuf::from("test-whisper")),
+                recognition: Recognition::Words,
+                cuda: CudaWhisperOptions::default(),
+            },
+            LoadedModels {
+                session: TranscriptionSession::default(),
+                phone_model: None,
+            },
+            None,
+        );
+    }
+}
+
+enum PhoneWorkerRequest {
+    Recognize {
+        path: PathBuf,
+        reply: Sender<Result<Vec<PhoneChunk>>>,
+    },
+    Shutdown,
+}
+
+/// Owns the thread-confined `PhoneModel` while exposing a `Send` handle.
+///
+/// `PhoneModel` holds CUDA buffers backed by `Rc`, so it cannot move between
+/// threads. The model is loaded and used on one dedicated thread; the cache and
+/// live session only hold this handle.
+struct PhoneModelWorker {
+    requests: Sender<PhoneWorkerRequest>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PhoneModelWorker {
+    fn load(model_dir: &PhoneModelDir, telemetry: Option<&LiveTelemetrySink>) -> Result<Self> {
+        let (ready_sender, ready_receiver) = channel();
+        let (requests, request_receiver) = channel();
+        let model_dir = model_dir.clone();
+        let telemetry = telemetry.cloned();
+        let join = std::thread::Builder::new()
+            .name("studio-phone-model".to_owned())
+            .spawn(
+                move || match load_phone_model(Some(&model_dir), telemetry.as_ref()) {
+                    Ok(Some(model)) => {
+                        if ready_sender.send(Ok(())).is_ok() {
+                            serve_phone_model(&model, &request_receiver);
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = ready_sender.send(Ok(()));
+                    }
+                    Err(error) => {
+                        let _ = ready_sender.send(Err(format!("{error:#}")));
+                    }
+                },
+            )
+            .map_err(|error| eyre::eyre!("could not start phone model thread: {error}"))?;
+        match ready_receiver.recv() {
+            Ok(Ok(())) => Ok(Self {
+                requests,
+                join: Some(join),
+            }),
+            Ok(Err(message)) => {
+                let _ = join.join();
+                Err(eyre::eyre!("{message}"))
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(eyre::eyre!("phone model thread stopped before loading"))
+            }
+        }
+    }
+
+    fn recognize(&self, path: &Path) -> Result<Vec<PhoneChunk>> {
+        let (reply, response) = channel();
+        self.requests
+            .send(PhoneWorkerRequest::Recognize {
+                path: path.to_path_buf(),
+                reply,
+            })
+            .map_err(|_error| eyre::eyre!("phone model thread stopped"))?;
+        response
+            .recv()
+            .map_err(|_error| eyre::eyre!("phone model thread stopped"))?
+    }
+}
+
+impl Drop for PhoneModelWorker {
+    fn drop(&mut self) {
+        let _ = self.requests.send(PhoneWorkerRequest::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn serve_phone_model(
+    model: &teamy_whisper_native::phones::PhoneModel,
+    requests: &Receiver<PhoneWorkerRequest>,
+) {
+    for request in requests {
+        match request {
+            PhoneWorkerRequest::Recognize { path, reply } => {
+                let _ = reply.send(crate::phone_runtime::recognize_wav(model, &path, None));
+            }
+            PhoneWorkerRequest::Shutdown => break,
+        }
+    }
 }
 
 /// Run a live capture/transcription session with optional telemetry.
@@ -154,10 +365,6 @@ struct LoadedModels {
 /// # Errors
 ///
 /// Returns an error when capture, model loading, transcription, or output fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the live session keeps parallel model loading, capture, output routing, and telemetry ordering visible in one place"
-)]
 pub fn run_live_session(
     store: &RecordingStore,
     model_dir: &WhisperModelDir,
@@ -166,6 +373,38 @@ pub fn run_live_session(
     cancellation: &CancellationScope,
     captures: Vec<CaptureInput<'_>>,
     output: &mut (dyn Write + Send),
+) -> Result<()> {
+    run_live_session_with_cache(
+        store,
+        model_dir,
+        recognition,
+        options,
+        cancellation,
+        captures,
+        output,
+        None,
+    )
+}
+
+/// Run a live capture session, reusing models from `model_cache` when they match.
+///
+/// # Errors
+///
+/// Returns an error when capture, model loading, transcription, or output fails.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the live session keeps parallel model loading, capture, output routing, cache handoff, and telemetry ordering visible in one place"
+)]
+pub fn run_live_session_with_cache(
+    store: &RecordingStore,
+    model_dir: &WhisperModelDir,
+    recognition: &Recognition,
+    options: &LiveTranscriptionOptions,
+    cancellation: &CancellationScope,
+    captures: Vec<CaptureInput<'_>>,
+    output: &mut (dyn Write + Send),
+    model_cache: Option<&LiveModelCache>,
 ) -> Result<()> {
     let telemetry = options.telemetry.as_ref();
     let show_source = captures.len() > 1;
@@ -181,19 +420,85 @@ pub fn run_live_session(
         } else {
             (TranscriptStream::Unnumbered, TranscriptStream::Unnumbered)
         };
+    let cache_key = ModelCacheKey {
+        model_dir: model_dir.clone(),
+        recognition: recognition.clone(),
+        cuda: options.cuda,
+    };
+    let cached = model_cache.and_then(|cache| cache.take_matching(&cache_key));
+    let cache_hit = cached.is_some();
+    let (cached_models, mut base_detector) = match cached {
+        Some((models, detector)) => (Some(models), detector),
+        None => (None, None),
+    };
+    if let Some(models) = &cached_models {
+        if recognition.includes_words() {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Whisper,
+                    stage: ModelLoadStage::Ready { elapsed_ms: 0 },
+                },
+            );
+        }
+        if models.phone_model.is_some() {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Phone,
+                    stage: ModelLoadStage::Ready { elapsed_ms: 0 },
+                },
+            );
+        }
+    }
+    let capture_count = captures.len();
+    let mut returned_models = None;
+    let mut loaded_detector = None;
     // Capture starts immediately while models load concurrently; cancellation
     // stops capture while recognition drains saved windows.
     let result = TranscriptOutput::run(output, options.inactivity, cancellation, |output| {
         std::thread::scope(|vad_scope| {
-            let detector_states = spawn_vad_loader(vad_scope, captures.len(), model_dir, telemetry);
-            pipeline_with_setup(
+            let (detector_states, detector_loader) = if cache_hit {
+                if let Some(detector) = &base_detector {
+                    telemetry::emit(
+                        telemetry,
+                        LiveTelemetryEvent::ModelStage {
+                            component: ModelComponent::Vad,
+                            stage: ModelLoadStage::Ready { elapsed_ms: 0 },
+                        },
+                    );
+                    (
+                        (0..capture_count)
+                            .map(|_| DetectorState::Ready(Some(Box::new(detector.new_stream()))))
+                            .collect(),
+                        None,
+                    )
+                } else {
+                    telemetry::emit(
+                        telemetry,
+                        LiveTelemetryEvent::ModelStage {
+                            component: ModelComponent::Vad,
+                            stage: ModelLoadStage::Idle,
+                        },
+                    );
+                    ((0..capture_count).map(|_| DetectorState::Ready(None)).collect(), None)
+                }
+            } else {
+                let (states, receiver) =
+                    spawn_vad_loader(vad_scope, capture_count, model_dir, telemetry);
+                (states, Some(receiver))
+            };
+            let pipeline_result = pipeline_with_setup(
                 store,
                 options,
                 detector_states,
                 persist_windows,
                 cancellation,
                 captures,
-                || load_recognition_models(model_dir, recognition, options, telemetry),
+                || {
+                    cached_models
+                        .map_or_else(|| load_recognition_models(model_dir, recognition, options, telemetry), Ok)
+                },
                 |models, window, queue| {
                 let id = window.id;
                 let source = window.source;
@@ -252,7 +557,7 @@ pub fn run_live_session(
                                 },
                             );
                             let started = Instant::now();
-                            let chunks = crate::phone_runtime::recognize_wav(model, &audio.normalized_path, None)?;
+                            let chunks = model.recognize(&audio.normalized_path)?;
                             phones_ms = Some(elapsed_millis(started.elapsed()));
                             telemetry::emit(
                                 telemetry,
@@ -378,10 +683,24 @@ pub fn run_live_session(
                     Recognition::MonitorOnly => format!("Monitor-only recording {id} was retained."),
                 })
             },
-        )
+                |models| returned_models = Some(models),
+            );
+            if model_cache.is_some() && !cache_hit {
+                loaded_detector =
+                    detector_loader.and_then(|receiver| receiver.recv().ok().flatten());
+            }
+            pipeline_result
         })
         .wrap_err("live transcription stopped; failed or unprocessed windows remain available through recording list")
     });
+    if let (Some(cache), Some(models)) = (model_cache, returned_models) {
+        let detector = if cache_hit {
+            base_detector.take()
+        } else {
+            loaded_detector
+        };
+        cache.store(cache_key, models, detector);
+    }
     telemetry::emit(telemetry, LiveTelemetryEvent::SessionStopped);
     result
 }
@@ -403,7 +722,7 @@ fn load_recognition_models(
                     load_whisper_model(&mut whisper_session, model_dir, options, telemetry);
                 outcome.map(|()| whisper_session)
             });
-            phone_result = Some(load_phone_model(recognition.phone_model_dir(), telemetry));
+            phone_result = Some(load_phone_worker(recognition.phone_model_dir(), telemetry));
             whisper_result = Some(
                 whisper_thread
                     .join()
@@ -419,7 +738,7 @@ fn load_recognition_models(
             phone_model,
         });
     }
-    let phone_model = load_phone_model(recognition.phone_model_dir(), telemetry)?;
+    let phone_model = load_phone_worker(recognition.phone_model_dir(), telemetry)?;
     if recognition.includes_words() {
         load_whisper_model(&mut session, model_dir, options, telemetry)?;
     }
@@ -485,6 +804,15 @@ fn load_whisper_model(
             Err(error)
         }
     }
+}
+
+fn load_phone_worker(
+    model_dir: Option<&PhoneModelDir>,
+    telemetry: Option<&LiveTelemetrySink>,
+) -> Result<Option<PhoneModelWorker>> {
+    model_dir
+        .map(|model_dir| PhoneModelWorker::load(model_dir, telemetry))
+        .transpose()
 }
 
 fn load_phone_model(
@@ -637,7 +965,7 @@ fn spawn_vad_loader<'scope, 'env>(
     capture_count: usize,
     model_dir: &'env WhisperModelDir,
     telemetry: Option<&'env LiveTelemetrySink>,
-) -> Vec<DetectorState> {
+) -> (Vec<DetectorState>, Receiver<Option<endpoint::Detector>>) {
     let mut senders = Vec::with_capacity(capture_count);
     let mut states = Vec::with_capacity(capture_count);
     for _ in 0..capture_count {
@@ -648,20 +976,23 @@ fn spawn_vad_loader<'scope, 'env>(
             pending: Vec::new(),
         });
     }
+    let (detector_sender, detector_receiver) = channel();
     scope.spawn(move || match load_detector(model_dir, telemetry) {
         Ok(detector) => {
             for vad_tx in senders {
                 let _ = vad_tx.send(Ok(detector.as_ref().map(|det| Box::new(det.new_stream()))));
             }
+            let _ = detector_sender.send(detector);
         }
         Err(error) => {
             let message = format!("{error:#}");
             for vad_tx in senders {
                 let _ = vad_tx.send(Err(eyre::eyre!("{message}")));
             }
+            let _ = detector_sender.send(None);
         }
     });
-    states
+    (states, detector_receiver)
 }
 
 #[cfg(test)]
@@ -686,6 +1017,7 @@ fn pipeline(
         captures,
         || Ok(()),
         |(), window, queue| consume(window, queue),
+        |()| {},
     )
 }
 
@@ -703,6 +1035,7 @@ fn pipeline_with_setup<T>(
     captures: Vec<CaptureInput<'_>>,
     setup_consumer: impl FnOnce() -> Result<T>,
     mut consume: impl FnMut(&mut T, SavedWindow, QueueSnapshot) -> Result<()>,
+    finish_consumer: impl FnOnce(T),
 ) -> Result<()> {
     // Each source saves its own windows. Capture starts immediately while
     // Silero VAD and recognition models load in parallel; the single consumer
@@ -840,6 +1173,7 @@ fn pipeline_with_setup<T>(
                     })?;
                 }
             }
+            finish_consumer(consumer_state);
             Ok(())
         }))
         .map_err(|_panic| eyre::eyre!("live transcription consumer panicked"))
@@ -1219,7 +1553,6 @@ fn packet_sample_time(
 mod tests {
     use super::*;
     use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
-    use crate::native_whisper::cuda::CudaWhisperOptions;
     use crate::paths::AppHome;
     use std::io::Error;
     use std::sync::mpsc;
@@ -1255,6 +1588,43 @@ mod tests {
         assert!(!recognition.includes_words());
         assert!(!recognition.includes_phonemes());
         assert!(recognition.is_monitor_only());
+    }
+
+    fn cache_key(name: &str) -> ModelCacheKey {
+        ModelCacheKey {
+            model_dir: WhisperModelDir::from(PathBuf::from(name)),
+            recognition: Recognition::Words,
+            cuda: CudaWhisperOptions::default(),
+        }
+    }
+
+    fn cache_models() -> LoadedModels {
+        LoadedModels {
+            session: TranscriptionSession::default(),
+            phone_model: None,
+        }
+    }
+
+    #[test]
+    fn model_cache_tracks_residency_and_unload() {
+        let cache = LiveModelCache::new();
+        assert!(!cache.is_loaded());
+        assert!(!cache.unload());
+        cache.store(cache_key("a"), cache_models(), None);
+        assert!(cache.is_loaded());
+        assert!(cache.unload());
+        assert!(!cache.is_loaded());
+        assert!(!cache.unload());
+    }
+
+    #[test]
+    fn model_cache_drops_entries_when_the_key_changes() {
+        let cache = LiveModelCache::new();
+        cache.store(cache_key("a"), cache_models(), None);
+        assert!(cache.take_matching(&cache_key("a")).is_some());
+        cache.store(cache_key("a"), cache_models(), None);
+        assert!(cache.take_matching(&cache_key("b")).is_none());
+        assert!(!cache.is_loaded());
     }
 
     #[test]
@@ -1625,6 +1995,7 @@ mod tests {
                     transcribed_starts.push((window.started_at - start).num_milliseconds());
                     Ok(())
                 },
+                |_| {},
             )
         })?;
         assert_eq!(transcribed_lengths, [500, 500, 200]);
@@ -1674,6 +2045,7 @@ mod tests {
                         starts.push((window.started_at - start).num_milliseconds());
                         Ok(())
                     },
+                    |()| {},
                 )
             })?;
             loader

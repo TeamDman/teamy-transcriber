@@ -22,6 +22,7 @@ use eframe::egui::ProgressBar;
 use eframe::egui::RichText;
 use eframe::egui::Ui;
 use eframe::egui::vec2;
+use std::time::Duration;
 
 /// Fixed transport button width accommodates `"Start"`, `"Stop"`, and `"Draining..."`.
 pub const TRANSPORT_BUTTON_WIDTH: f32 = 112.0;
@@ -105,6 +106,23 @@ fn show_session_controls(
                 }
             });
         ui.checkbox(&mut settings.keep_recording, "Keep recordings");
+        ui.checkbox(&mut settings.listen_only_in_overlay, "Overlay only").on_hover_text(
+            "Privacy mode: the microphone opens only while the dictation overlay is active. Models stay warm for the idle cooldown.",
+        );
+        ComboBox::from_id_salt("studio-model-cooldown")
+            .width(74.0)
+            .selected_text(cooldown_label(settings.model_idle_unload_minutes))
+            .show_ui(ui, |ui| {
+                for minutes in [0_u32, 5, 15, 30, 60] {
+                    ui.selectable_value(
+                        &mut settings.model_idle_unload_minutes,
+                        minutes,
+                        cooldown_label(minutes),
+                    );
+                }
+            })
+            .response
+            .on_hover_text("Unload models after this much idle time while the microphone is stopped");
         ui.separator();
         show_transport_controls(ui, settings, session, telemetry);
     });
@@ -210,6 +228,45 @@ fn show_transport_controls(
             })
             .response
             .on_hover_text("Maximum speech window duration before transcription");
+    });
+    show_model_residency(ui, settings, session);
+}
+
+fn cooldown_label(minutes: u32) -> String {
+    if minutes == 0 {
+        "Off".to_owned()
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+fn idle_timeout(settings: &SessionSettings) -> Option<Duration> {
+    let minutes = settings.model_idle_unload_minutes;
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+fn show_model_residency(ui: &mut Ui, settings: &SessionSettings, session: &mut SessionController) {
+    if session.is_running() || !session.models_loaded() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        let remaining =
+            idle_timeout(settings).and_then(|timeout| session.idle_unload_remaining(timeout));
+        let label = remaining.map_or_else(
+            || "Models warm".to_owned(),
+            |remaining| {
+                let minutes = remaining.as_secs().div_ceil(60);
+                format!("Models warm ({minutes}m)")
+            },
+        );
+        ui.label(RichText::new(label).small().color(StudioTheme::MUTED));
+        if ui
+            .small_button("Unload")
+            .on_hover_text("Free model memory now")
+            .clicked()
+        {
+            let _ = session.unload_models();
+        }
     });
 }
 

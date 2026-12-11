@@ -11,6 +11,7 @@ mod canvas;
 use crate::ui_egui::hotkeys::SharedHotkeyState;
 use crate::ui_egui::hotkeys::TranscriptCopyOptions;
 use crate::ui_egui::session::StudioData;
+use eframe::egui::Context;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -53,10 +54,11 @@ impl DictationOverlay {
         shared: Arc<Mutex<SharedHotkeyState>>,
         studio: Arc<Mutex<StudioData>>,
         copy_options: Arc<TranscriptCopyOptions>,
+        ctx: Context,
     ) -> Self {
         #[cfg(windows)]
         {
-            let inner = platform::Win32Overlay::start(shared, studio, copy_options);
+            let inner = platform::Win32Overlay::start(shared, studio, copy_options, ctx);
             let notifier = OverlayNotifier {
                 hwnd_bits: inner.as_ref().map(platform::Win32Overlay::hwnd_bits),
             };
@@ -64,7 +66,7 @@ impl DictationOverlay {
         }
         #[cfg(not(windows))]
         {
-            let _ = (shared, studio, copy_options);
+            let _ = (shared, studio, copy_options, ctx);
             Self {
                 notifier: OverlayNotifier::default(),
             }
@@ -105,6 +107,7 @@ mod platform {
     use crate::ui_egui::theme::StudioTheme;
     use crate::ui_egui::views::live::format_transcript;
     use eframe::egui::Color32;
+    use eframe::egui::Context;
     use std::ffi::c_void;
     use std::ptr::copy_nonoverlapping;
     use std::sync::Arc;
@@ -218,12 +221,15 @@ mod platform {
             shared: Arc<Mutex<SharedHotkeyState>>,
             studio: Arc<Mutex<StudioData>>,
             copy_options: Arc<TranscriptCopyOptions>,
+            ctx: Context,
         ) -> Option<Self> {
             let (ready_tx, ready_rx) = sync_channel::<Result<isize, String>>(1);
             let thread = thread::Builder::new()
                 .name("dictation-overlay".to_owned())
                 .spawn(move || {
-                    if let Err(error) = run_overlay_loop(shared, studio, copy_options, &ready_tx) {
+                    if let Err(error) =
+                        run_overlay_loop(shared, studio, copy_options, ctx, &ready_tx)
+                    {
                         let _ = ready_tx.send(Err(error));
                     }
                 })
@@ -385,6 +391,7 @@ mod platform {
         shared: Arc<Mutex<SharedHotkeyState>>,
         studio: Arc<Mutex<StudioData>>,
         copy_options: Arc<TranscriptCopyOptions>,
+        ctx: Context,
         renderer: OverlayRenderer,
         dib: Option<DibSurface>,
         visible: bool,
@@ -526,6 +533,7 @@ mod platform {
                     shared.overlay.phase = OverlayPhase::Hidden;
                 }
                 self.hide(hwnd);
+                self.ctx.request_repaint();
                 return;
             }
             let mut cursor = POINT::default();
@@ -640,6 +648,7 @@ mod platform {
         shared: Arc<Mutex<SharedHotkeyState>>,
         studio: Arc<Mutex<StudioData>>,
         copy_options: Arc<TranscriptCopyOptions>,
+        ctx: Context,
         ready_tx: &SyncSender<Result<isize, String>>,
     ) -> Result<(), String> {
         // SAFETY: Querying the current module handle has no preconditions.
@@ -661,6 +670,7 @@ mod platform {
             shared,
             studio,
             copy_options,
+            ctx,
             renderer: OverlayRenderer::new(),
             dib: None,
             visible: false,

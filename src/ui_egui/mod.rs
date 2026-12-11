@@ -11,6 +11,7 @@ pub mod icons;
 pub mod nav;
 pub mod overlay;
 pub mod session;
+pub mod studio_settings;
 pub mod theme;
 pub mod tray;
 pub mod views;

@@ -7,6 +7,7 @@ use crate::capture::LiveAudioSource;
 use crate::capture::list_audio_input_devices;
 use crate::capture::list_audio_output_devices;
 use crate::live_microphone::CaptureInput;
+use crate::live_microphone::LiveModelCache;
 use crate::live_microphone::LiveTelemetryEvent;
 use crate::live_microphone::LiveTelemetrySink;
 use crate::live_microphone::LiveTranscriptionOptions;
@@ -15,7 +16,7 @@ use crate::live_microphone::ModelLoadProgress;
 use crate::live_microphone::ModelLoadStage;
 use crate::live_microphone::Recognition;
 use crate::live_microphone::SpeechFlushSignal;
-use crate::live_microphone::run_live_session;
+use crate::live_microphone::run_live_session_with_cache;
 use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
 use crate::logging_init::shared_log_buffer;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
@@ -55,6 +56,8 @@ const WAVEFORM_RETENTION_SECS: i64 = LEVEL_HISTORY_SECS + 1;
 const WAVEFORM_MAX_BINS: usize = 4_096;
 /// Clock error above which the waveform PLL snaps forward across a genuine pause.
 const WAVEFORM_PLL_SNAP_THRESHOLD: Duration = Duration::from_millis(150);
+/// Default idle time before resident live models are unloaded.
+pub const DEFAULT_MODEL_IDLE_UNLOAD_MINUTES: u32 = 15;
 
 /// Audio source as a comparable studio value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -782,10 +785,20 @@ impl StudioData {
         self.vad = ModelStatus::Loading(initial);
     }
 
-    fn clear_in_flight_loads(&mut self) {
+    fn settle_model_statuses(&mut self, models_cached: bool) {
         for status in [&mut self.whisper, &mut self.phone, &mut self.vad] {
-            if status.is_loading() {
-                *status = ModelStatus::Unknown;
+            match status {
+                ModelStatus::Loading(_) | ModelStatus::Transcribing => {
+                    *status = if models_cached {
+                        ModelStatus::Idle
+                    } else {
+                        ModelStatus::Unknown
+                    };
+                }
+                ModelStatus::Ready { .. } if !models_cached => {
+                    *status = ModelStatus::Unknown;
+                }
+                _ => {}
             }
         }
     }
@@ -1043,7 +1056,6 @@ impl StudioData {
                 self.vad_probability = None;
                 self.queue.draining = false;
                 self.queue.remaining_windows = 0;
-                self.clear_in_flight_loads();
             }
         }
     }
@@ -1273,7 +1285,7 @@ impl StudioMode {
 }
 
 /// User choices for the next live session.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SessionSettings {
     pub microphone: Option<String>,
     pub computer_audio: bool,
@@ -1281,6 +1293,23 @@ pub struct SessionSettings {
     pub mode: StudioMode,
     pub keep_recording: bool,
     pub chunk_ms: MicrophoneChunkMilliseconds,
+    pub listen_only_in_overlay: bool,
+    pub model_idle_unload_minutes: u32,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            microphone: None,
+            computer_audio: false,
+            playback: None,
+            mode: StudioMode::default(),
+            keep_recording: false,
+            chunk_ms: MicrophoneChunkMilliseconds::default(),
+            listen_only_in_overlay: false,
+            model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
+        }
+    }
 }
 
 /// Owns the live worker thread and cancellation token.
@@ -1293,6 +1322,8 @@ pub struct SessionController {
     app_home: AppHome,
     cache_home: CacheHome,
     cuda: CudaWhisperOptions,
+    model_cache: Arc<LiveModelCache>,
+    last_activity_at: Option<Instant>,
 }
 
 impl SessionController {
@@ -1307,6 +1338,8 @@ impl SessionController {
             app_home,
             cache_home,
             cuda,
+            model_cache: Arc::new(LiveModelCache::new()),
+            last_activity_at: None,
         }
     }
 
@@ -1337,6 +1370,43 @@ impl SessionController {
         self.thread.is_some()
     }
 
+    /// Whether live models are resident in memory even if the microphone is closed.
+    #[must_use]
+    pub fn models_loaded(&self) -> bool {
+        self.model_cache.is_loaded()
+    }
+
+    /// Remaining time before idle models unload, or `None` when not applicable.
+    #[must_use]
+    pub fn idle_unload_remaining(&self, idle_timeout: Duration) -> Option<Duration> {
+        if self.is_running() || !self.models_loaded() {
+            return None;
+        }
+        let last_activity_at = self.last_activity_at?;
+        Some(idle_timeout.saturating_sub(last_activity_at.elapsed()))
+    }
+
+    /// Drop resident models when the microphone is stopped.
+    ///
+    /// Returns `true` when models were unloaded.
+    #[must_use]
+    pub fn unload_models(&mut self) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        let unloaded = self.model_cache.unload();
+        if unloaded {
+            let mut data = self.lock();
+            data.whisper = ModelStatus::Unknown;
+            data.phone = ModelStatus::Unknown;
+            data.vad = ModelStatus::Unknown;
+            drop(data);
+            self.last_activity_at = None;
+            tracing::info!("Unloaded live models");
+        }
+        unloaded
+    }
+
     /// Attempt to start live microphone capture immediately on GUI launch.
     ///
     /// Falls back gracefully to idle with a non-fatal notice if no microphone is
@@ -1348,6 +1418,12 @@ impl SessionController {
         settings: &mut SessionSettings,
     ) {
         if self.is_running() {
+            return;
+        }
+        if settings.listen_only_in_overlay {
+            if let Some(mode) = select_auto_start_mode(settings.mode, diagnostics) {
+                settings.mode = mode;
+            }
             return;
         }
         if devices.microphones.is_empty() {
@@ -1415,6 +1491,7 @@ impl SessionController {
         self.token = Some(token.clone());
         let studio = Arc::clone(&self.studio);
         let flush_signal = Arc::clone(&self.flush_signal);
+        let model_cache = Arc::clone(&self.model_cache);
         let cuda = self.cuda;
         let chunk_ms = settings.chunk_ms;
         let keep_recording = settings.keep_recording;
@@ -1440,7 +1517,7 @@ impl SessionController {
                 };
                 tracing::info!(mode = recognition_name, "Studio live session starting");
                 let result = token.with_scope(|cancellation| {
-                    run_live_session(
+                    run_live_session_with_cache(
                         &store,
                         &model,
                         &recognition,
@@ -1448,6 +1525,7 @@ impl SessionController {
                         &cancellation,
                         captures,
                         &mut std::io::sink(),
+                        Some(model_cache.as_ref()),
                     )
                 });
                 flush_signal.clear_recorders();
@@ -1461,17 +1539,19 @@ impl SessionController {
                         }
                     }
                 }
+                let models_cached = model_cache.is_loaded();
                 if let Ok(mut data) = studio.lock() {
                     data.session = SessionStatus::Idle;
                     data.speech_active = false;
                     data.vad_probability = None;
                     data.queue.draining = false;
                     data.queue.remaining_windows = 0;
-                    data.clear_in_flight_loads();
+                    data.settle_model_statuses(models_cached);
                 }
             })
             .map_err(|error| format!("could not start the live session thread: {error}"))?;
         self.thread = Some(thread);
+        self.last_activity_at = Some(Instant::now());
         Ok(())
     }
 
@@ -1489,12 +1569,36 @@ impl SessionController {
 
     /// Reap a finished worker thread.
     pub fn poll(&mut self) {
+        if self.is_running() {
+            self.last_activity_at = Some(Instant::now());
+        }
         let finished = self.thread.as_ref().is_some_and(JoinHandle::is_finished);
         if finished {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
             self.token = None;
+            self.last_activity_at = Some(Instant::now());
+        }
+    }
+
+    /// Unload resident models once the configured idle timeout has elapsed.
+    pub fn poll_idle_unload(&mut self, idle_timeout: Option<Duration>) {
+        let Some(idle_timeout) = idle_timeout else {
+            return;
+        };
+        if self.is_running() || !self.models_loaded() {
+            return;
+        }
+        if self
+            .last_activity_at
+            .is_some_and(|last| last.elapsed() >= idle_timeout)
+            && self.unload_models()
+        {
+            tracing::info!(
+                idle_minutes = idle_timeout.as_secs() / 60,
+                "Unloaded live models after inactivity"
+            );
         }
     }
 
@@ -1849,6 +1953,76 @@ mod tests {
             None,
             "loading progress indicator must hide once all active models are ready"
         );
+    }
+
+    #[test]
+    fn auto_start_respects_overlay_only_privacy_mode() {
+        let root = std::env::temp_dir().join(format!("studio-privacy-{}", uuid::Uuid::new_v4()));
+        let mut controller = SessionController::new(
+            AppHome(root.clone()),
+            CacheHome(root),
+            CudaWhisperOptions::default(),
+        );
+        let mut settings = SessionSettings {
+            listen_only_in_overlay: true,
+            ..SessionSettings::default()
+        };
+        let devices = DeviceInventory {
+            microphones: vec![InputDevice {
+                id: Some("mic".to_owned()),
+                name: "Test microphone".to_owned(),
+                is_default: true,
+                sample_rate_hz: Some(48_000),
+                channels: Some(1),
+            }],
+            ..DeviceInventory::default()
+        };
+        let diagnostics = DiagnosticsInfo {
+            whisper_model: Ok(PathBuf::from("whisper")),
+            phone_model: Ok(PathBuf::from("phone")),
+            vad_present: true,
+            cuda_label: "CUDA".to_owned(),
+        };
+        controller.auto_start(&devices, &diagnostics, &mut settings);
+        assert!(!controller.is_running());
+        assert_eq!(controller.lock().session, SessionStatus::Idle);
+        assert_eq!(settings.mode, StudioMode::WordsAndPhonemes);
+    }
+
+    #[test]
+    fn idle_cooldown_unloads_models_after_the_timeout() {
+        let root = std::env::temp_dir().join(format!("studio-idle-{}", uuid::Uuid::new_v4()));
+        let mut controller = SessionController::new(
+            AppHome(root.clone()),
+            CacheHome(root),
+            CudaWhisperOptions::default(),
+        );
+        controller.model_cache.load_for_test();
+        let timeout = Duration::from_mins(15);
+        controller.last_activity_at = Some(
+            Instant::now()
+                .checked_sub(Duration::from_mins(14))
+                .expect("clock supports fourteen minutes"),
+        );
+        let remaining = controller
+            .idle_unload_remaining(timeout)
+            .expect("warm models should expose a cooldown");
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(60));
+
+        controller.last_activity_at = Some(
+            Instant::now()
+                .checked_sub(Duration::from_mins(16))
+                .expect("clock supports sixteen minutes"),
+        );
+        assert_eq!(
+            controller.idle_unload_remaining(timeout),
+            Some(Duration::ZERO)
+        );
+        controller.poll_idle_unload(Some(timeout));
+        assert!(!controller.models_loaded());
+        assert_eq!(controller.lock().whisper, ModelStatus::Unknown);
+        assert_eq!(controller.lock().phone, ModelStatus::Unknown);
+        assert_eq!(controller.lock().vad, ModelStatus::Unknown);
     }
 
     #[test]

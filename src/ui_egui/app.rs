@@ -6,6 +6,7 @@ use crate::paths::CacheHome;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::control_bar;
 use crate::ui_egui::hotkeys::HotkeyManager;
+use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::nav::NavRailState;
 use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
@@ -15,6 +16,7 @@ use crate::ui_egui::session::SessionController;
 use crate::ui_egui::session::SessionSettings;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::studio_log_buffer;
+use crate::ui_egui::studio_settings::StudioSettings;
 use crate::ui_egui::theme::StudioTheme;
 use crate::ui_egui::tray::StudioTray;
 use crate::ui_egui::tray::TrayCommand;
@@ -110,6 +112,10 @@ struct StudioApp {
     dpi_guard: WindowDpiGuard,
     last_pixels_per_point: Option<f32>,
     last_zoom_factor: f32,
+    last_overlay_phase: OverlayPhase,
+    overlay_started_generation: Option<u64>,
+    last_listen_only_in_overlay: bool,
+    saved_studio_settings: StudioSettings,
 }
 
 impl StudioApp {
@@ -126,6 +132,14 @@ impl StudioApp {
         let devices = DeviceInventory::refresh();
         let diagnostics = DiagnosticsInfo::collect(&app_home, &cache_home, cuda);
         let mut settings = SessionSettings::default();
+        let saved_studio_settings = match StudioSettings::load(&app_home) {
+            Ok(saved) => saved,
+            Err(error) => {
+                tracing::warn!(error = %error, "Failed to load studio settings");
+                StudioSettings::default()
+            }
+        };
+        saved_studio_settings.apply_to(&mut settings);
         let mut session = SessionController::new(app_home.clone(), cache_home, cuda);
         session.auto_start(&devices, &diagnostics, &mut settings);
         let hotkeys = HotkeyManager::new(
@@ -135,6 +149,8 @@ impl StudioApp {
             cc.egui_ctx.clone(),
         );
         let tray = StudioTray::start(cc.egui_ctx.clone(), dpi_guard.hwnd_bits());
+        let last_overlay_phase = hotkeys.overlay_state().phase;
+        let last_listen_only_in_overlay = settings.listen_only_in_overlay;
         Self {
             active_page: PageKind::default(),
             rail_state: NavRailState::default(),
@@ -155,6 +171,10 @@ impl StudioApp {
             dpi_guard,
             last_pixels_per_point: None,
             last_zoom_factor: zoom_factor,
+            last_overlay_phase,
+            overlay_started_generation: None,
+            last_listen_only_in_overlay,
+            saved_studio_settings,
         }
     }
 
@@ -218,6 +238,7 @@ impl StudioApp {
                     self.session.studio(),
                     &self.diagnostics,
                     self.settings.mode,
+                    self.settings.listen_only_in_overlay,
                 );
             }
             PageKind::Timeline => {
@@ -293,16 +314,58 @@ impl StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
     }
+    fn model_idle_timeout(&self) -> Option<Duration> {
+        let minutes = self.settings.model_idle_unload_minutes;
+        (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+    }
+
     fn tick_background(&mut self, ctx: &Context) {
         self.handle_tray_and_minimize(ctx);
         self.session.poll();
-        if self.hotkeys.take_overlay_start_request() && !self.session.is_running() {
-            let _ = self.session.start(&self.settings);
+        self.session.poll_idle_unload(self.model_idle_timeout());
+        let overlay = self.hotkeys.overlay_state();
+        let overlay_active = matches!(
+            overlay.phase,
+            OverlayPhase::Listening | OverlayPhase::Finishing
+        );
+        let overlay_was_active = matches!(
+            self.last_overlay_phase,
+            OverlayPhase::Listening | OverlayPhase::Finishing
+        );
+        let _ = self.hotkeys.take_overlay_start_request();
+        if overlay.phase == OverlayPhase::Listening
+            && !self.session.is_running()
+            && self.overlay_started_generation != Some(overlay.open_generation)
+        {
+            self.overlay_started_generation = Some(overlay.open_generation);
+            if let Err(error) = self.session.start(&self.settings) {
+                self.session.lock().last_error = Some(error);
+            }
         }
+        let listen_only = self.settings.listen_only_in_overlay;
+        if listen_only
+            && !self.last_listen_only_in_overlay
+            && overlay.phase == OverlayPhase::Hidden
+            && self.session.is_running()
+        {
+            self.session.stop();
+        }
+        if listen_only && overlay_was_active && !overlay_active {
+            self.session.stop();
+        }
+        self.last_overlay_phase = overlay.phase;
+        self.last_listen_only_in_overlay = listen_only;
         self.hotkeys.sync_copy_options(
             self.views.live.transcript.show_phonemes,
             self.views.live.transcript.show_timestamps,
         );
+        let current_settings = StudioSettings::from_session(&self.settings);
+        if current_settings != self.saved_studio_settings {
+            match current_settings.save(&self.app_home) {
+                Ok(()) => self.saved_studio_settings = current_settings,
+                Err(error) => tracing::warn!(error = %error, "Failed to save studio settings"),
+            }
+        }
         if self.cancellation.is_cancelled() {
             self.session.stop();
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -313,6 +376,9 @@ impl StudioApp {
 impl eframe::App for StudioApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.tick_background(ctx);
+        if !self.session.is_running() && self.session.models_loaded() {
+            ctx.request_repaint_after(Duration::from_secs(15));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {

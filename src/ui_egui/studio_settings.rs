@@ -1,0 +1,163 @@
+//! Persisted studio privacy and model-cooldown preferences.
+use super::session::DEFAULT_MODEL_IDLE_UNLOAD_MINUTES;
+use super::session::SessionSettings;
+use crate::paths::AppHome;
+use eyre::Context;
+use eyre::Result;
+use eyre::bail;
+use facet::Facet;
+use facet_json::RawJson;
+use std::io::ErrorKind;
+
+const SETTINGS_FILE: &str = "studio-settings.json";
+const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Facet)]
+struct VersionHeader {
+    #[facet(default = RawJson::new("0"))]
+    schema_version: RawJson<'static>,
+}
+
+#[derive(Facet)]
+#[facet(deny_unknown_fields)]
+struct StudioSettingsV1 {
+    schema_version: u32,
+    listen_only_in_overlay: bool,
+    model_idle_unload_minutes: u32,
+}
+
+/// Studio preferences that survive a restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioSettings {
+    pub listen_only_in_overlay: bool,
+    pub model_idle_unload_minutes: u32,
+}
+
+impl Default for StudioSettings {
+    fn default() -> Self {
+        Self {
+            listen_only_in_overlay: false,
+            model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
+        }
+    }
+}
+
+impl StudioSettings {
+    /// Read `AppHome/studio-settings.json`, falling back to defaults when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file exists but cannot be read or decoded.
+    pub fn load(app_home: &AppHome) -> Result<Self> {
+        let path = app_home.file_path(SETTINGS_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => Self::decode(&bytes)
+                .wrap_err_with(|| format!("invalid studio settings at {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).wrap_err_with(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Save settings atomically to `AppHome/studio-settings.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings directory or file cannot be written.
+    pub fn save(&self, app_home: &AppHome) -> Result<()> {
+        let encoded = self.encode()?;
+        app_home.ensure_dir()?;
+        let temporary =
+            app_home.file_path(&format!(".studio-settings-{}.tmp", uuid::Uuid::new_v4()));
+        let result: Result<()> = (|| {
+            std::fs::write(&temporary, encoded)?;
+            std::fs::rename(&temporary, app_home.file_path(SETTINGS_FILE))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.wrap_err("saving studio settings")
+    }
+
+    /// Apply persisted values to live session settings.
+    pub fn apply_to(self, settings: &mut SessionSettings) {
+        settings.listen_only_in_overlay = self.listen_only_in_overlay;
+        settings.model_idle_unload_minutes = self.model_idle_unload_minutes;
+    }
+
+    /// Capture the persisted subset of live session settings.
+    #[must_use]
+    pub const fn from_session(settings: &SessionSettings) -> Self {
+        Self {
+            listen_only_in_overlay: settings.listen_only_in_overlay,
+            model_idle_unload_minutes: settings.model_idle_unload_minutes,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let header: VersionHeader = facet_json::from_slice(bytes)?;
+        let version = header
+            .schema_version
+            .as_str()
+            .trim()
+            .parse::<u32>()
+            .wrap_err("studio settings schema_version must be an unsigned JSON integer")?;
+        if version != CURRENT_SCHEMA_VERSION {
+            bail!("unsupported studio settings schema_version {version}");
+        }
+        let parsed: StudioSettingsV1 = facet_json::from_slice(bytes)?;
+        Ok(Self {
+            listen_only_in_overlay: parsed.listen_only_in_overlay,
+            model_idle_unload_minutes: parsed.model_idle_unload_minutes,
+        })
+    }
+
+    fn encode(self) -> Result<String> {
+        Ok(facet_json::to_string_pretty(&StudioSettingsV1 {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            listen_only_in_overlay: self.listen_only_in_overlay,
+            model_idle_unload_minutes: self.model_idle_unload_minutes,
+        })?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_privacy_and_cooldown_preferences() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("studio-settings-{}", uuid::Uuid::new_v4()));
+        let app_home = AppHome(root.clone());
+        assert_eq!(StudioSettings::load(&app_home)?, StudioSettings::default());
+
+        let expected = StudioSettings {
+            listen_only_in_overlay: true,
+            model_idle_unload_minutes: 30,
+        };
+        expected.save(&app_home)?;
+        assert_eq!(StudioSettings::load(&app_home)?, expected);
+
+        let mut session = SessionSettings::default();
+        expected.apply_to(&mut session);
+        assert!(session.listen_only_in_overlay);
+        assert_eq!(session.model_idle_unload_minutes, 30);
+        assert_eq!(StudioSettings::from_session(&session), expected);
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_schema_versions() {
+        let error = StudioSettings::decode(
+            br#"{"schema_version":2,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported studio settings schema_version 2")
+        );
+    }
+}

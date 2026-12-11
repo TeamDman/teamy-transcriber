@@ -815,6 +815,7 @@ impl HotkeyManager {
             Arc::clone(&shared),
             Arc::clone(&studio),
             Arc::clone(&copy_options),
+            ctx.clone(),
         );
 
         #[cfg(windows)]

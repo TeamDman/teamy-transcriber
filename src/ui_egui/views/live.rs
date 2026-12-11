@@ -109,6 +109,7 @@ struct LiveSnapshot {
     documents: Vec<TranscriptDocument>,
     active_document_id: TranscriptDocumentId,
     viewing_document_id: TranscriptDocumentId,
+    listen_only_in_overlay: bool,
 }
 
 impl LiveSnapshot {
@@ -143,6 +144,7 @@ pub fn show(
     studio: &Arc<Mutex<StudioData>>,
     diagnostics: &DiagnosticsInfo,
     mode: StudioMode,
+    listen_only_in_overlay: bool,
 ) {
     let mut action = DocumentAction::None;
     let snapshot = {
@@ -159,6 +161,7 @@ pub fn show(
             documents: data.documents.clone(),
             active_document_id: data.active_document_id,
             viewing_document_id: data.viewing_document_id,
+            listen_only_in_overlay,
         }
     };
     if state
@@ -291,6 +294,7 @@ fn show_transcript_section(
         snapshot.session,
         snapshot.models_loading,
         snapshot.queued_windows,
+        snapshot.listen_only_in_overlay,
         &transcript,
         state.transcript.auto_scroll,
     );
@@ -544,6 +548,7 @@ fn drag_edge_scroll_delta(pointer_y: f32, viewport_top: f32, viewport_bottom: f3
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "transcript body renders a read-only projection of live session and document state"
 )]
 fn show_transcript_body(
@@ -553,6 +558,7 @@ fn show_transcript_body(
     session: SessionStatus,
     models_loading: bool,
     queued_windows: usize,
+    listen_only_in_overlay: bool,
     transcript: &str,
     auto_scroll: bool,
 ) {
@@ -581,6 +587,9 @@ fn show_transcript_body(
                         ui.add_space(12.0);
                         let placeholder = if is_viewing_active {
                             match session {
+                                SessionStatus::Idle if listen_only_in_overlay => {
+                                    "Privacy mode: microphone opens only while the dictation overlay is active."
+                                }
                                 SessionStatus::Idle => {
                                     "Press Start and speak into your microphone."
                                 }
@@ -762,6 +771,7 @@ mod tests {
             documents: default_studio.documents,
             active_document_id: default_studio.active_document_id,
             viewing_document_id: default_studio.viewing_document_id,
+            listen_only_in_overlay: false,
         };
         assert_eq!(
             collect_model_issues(&snapshot, &healthy_diag, StudioMode::WordsAndPhonemes),
