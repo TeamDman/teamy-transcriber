@@ -13,6 +13,7 @@ use crate::ui_egui::session::SessionSettings;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::StudioMode;
 use crate::ui_egui::theme::StudioTheme;
+use crate::ui_egui::transcript_directory::TranscriptDirectory;
 use crate::ui_egui::views::fixed_slot;
 use crate::ui_egui::views::format_count;
 use crate::ui_egui::views::format_percent_u8;
@@ -70,6 +71,7 @@ pub fn show(
 ) {
     let telemetry = ControlTelemetry::read(session);
     show_session_controls(ui, settings, devices, session, &telemetry);
+    show_transcript_controls(ui, settings, session);
     if let Some(loading) = &telemetry.loading {
         ui.add_space(4.0);
         show_loading_strip(ui, loading, telemetry.session, telemetry.queued_windows);
@@ -125,6 +127,64 @@ fn show_session_controls(
             .on_hover_text("Unload models after this much idle time while the microphone is stopped");
         ui.separator();
         show_transport_controls(ui, settings, session, telemetry);
+    });
+}
+
+fn show_transcript_controls(
+    ui: &mut Ui,
+    settings: &mut SessionSettings,
+    session: &SessionController,
+) {
+    let running = session.is_running();
+    let id = ui.make_persistent_id("transcript-folder-error");
+    let mut error = ui.data(|data| data.get_temp::<String>(id));
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!running, |ui| {
+            ui.checkbox(&mut settings.keep_transcripts, "Keep transcripts")
+                .on_hover_text("Save a live transcript journal independently of Keep recordings. Monitor mode does not produce transcripts.");
+            let mut use_default = settings.transcript_directory == TranscriptDirectory::Default;
+            let changed = ui.checkbox(&mut use_default, "Use default folder").changed();
+            if changed && use_default {
+                settings.transcript_directory = TranscriptDirectory::Default;
+                error = None;
+            }
+            let browse = ui.button("Browse…");
+            let browse = match &settings.transcript_directory {
+                TranscriptDirectory::Default => browse,
+                TranscriptDirectory::Custom(path) => browse.on_hover_text(path.display().to_string()),
+            };
+            if (changed && !use_default) || browse.clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if let TranscriptDirectory::Custom(path) = &settings.transcript_directory {
+                    dialog = dialog.set_directory(path);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    settings.transcript_directory = TranscriptDirectory::Custom(path);
+                    error = None;
+                }
+            }
+        });
+        if ui.button("Open transcript folder").clicked() {
+            error = session
+                .transcript_directory(&settings.transcript_directory)
+                .and_then(|path| {
+                    open::that_detached(path).map_err(|error| format!("Could not open folder: {error}"))
+                })
+                .err();
+        }
+        if running {
+            ui.label("Stop the session to change transcript settings.");
+        }
+    });
+    if let Some(message) = &error {
+        ui.colored_label(StudioTheme::DANGER, message);
+    }
+    ui.data_mut(|data| {
+        if let Some(error) = error {
+            data.insert_temp(id, error);
+        } else {
+            data.remove::<String>(id);
+        }
     });
 }
 

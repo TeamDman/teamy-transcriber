@@ -1,16 +1,17 @@
 //! Persisted studio privacy and model-cooldown preferences.
 use super::session::DEFAULT_MODEL_IDLE_UNLOAD_MINUTES;
 use super::session::SessionSettings;
+use super::transcript_directory::TranscriptDirectory;
 use crate::paths::AppHome;
 use eyre::Context;
 use eyre::Result;
-use eyre::bail;
+use eyre::eyre;
 use facet::Facet;
 use facet_json::RawJson;
 use std::io::ErrorKind;
 
 const SETTINGS_FILE: &str = "studio-settings.json";
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Facet)]
 struct VersionHeader {
@@ -26,11 +27,23 @@ struct StudioSettingsV1 {
     model_idle_unload_minutes: u32,
 }
 
+#[derive(Facet)]
+#[facet(deny_unknown_fields)]
+struct StudioSettingsV2 {
+    schema_version: u32,
+    listen_only_in_overlay: bool,
+    model_idle_unload_minutes: u32,
+    keep_transcripts: bool,
+    transcript_directory: TranscriptDirectory,
+}
+
 /// Studio preferences that survive a restart.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StudioSettings {
     pub listen_only_in_overlay: bool,
     pub model_idle_unload_minutes: u32,
+    pub keep_transcripts: bool,
+    pub transcript_directory: TranscriptDirectory,
 }
 
 impl Default for StudioSettings {
@@ -38,6 +51,8 @@ impl Default for StudioSettings {
         Self {
             listen_only_in_overlay: false,
             model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
+            keep_transcripts: false,
+            transcript_directory: TranscriptDirectory::default(),
         }
     }
 }
@@ -80,17 +95,21 @@ impl StudioSettings {
     }
 
     /// Apply persisted values to live session settings.
-    pub fn apply_to(self, settings: &mut SessionSettings) {
+    pub fn apply_to(&self, settings: &mut SessionSettings) {
         settings.listen_only_in_overlay = self.listen_only_in_overlay;
         settings.model_idle_unload_minutes = self.model_idle_unload_minutes;
+        settings.keep_transcripts = self.keep_transcripts;
+        settings.transcript_directory = self.transcript_directory.clone();
     }
 
     /// Capture the persisted subset of live session settings.
     #[must_use]
-    pub const fn from_session(settings: &SessionSettings) -> Self {
+    pub fn from_session(settings: &SessionSettings) -> Self {
         Self {
             listen_only_in_overlay: settings.listen_only_in_overlay,
             model_idle_unload_minutes: settings.model_idle_unload_minutes,
+            keep_transcripts: settings.keep_transcripts,
+            transcript_directory: settings.transcript_directory.clone(),
         }
     }
 
@@ -102,21 +121,37 @@ impl StudioSettings {
             .trim()
             .parse::<u32>()
             .wrap_err("studio settings schema_version must be an unsigned JSON integer")?;
-        if version != CURRENT_SCHEMA_VERSION {
-            bail!("unsupported studio settings schema_version {version}");
+        match version {
+            1 => {
+                let parsed: StudioSettingsV1 = facet_json::from_slice(bytes)?;
+                Ok(Self {
+                    listen_only_in_overlay: parsed.listen_only_in_overlay,
+                    model_idle_unload_minutes: parsed.model_idle_unload_minutes,
+                    ..Self::default()
+                })
+            }
+            CURRENT_SCHEMA_VERSION => {
+                let parsed: StudioSettingsV2 = facet_json::from_slice(bytes)?;
+                Ok(Self {
+                    listen_only_in_overlay: parsed.listen_only_in_overlay,
+                    model_idle_unload_minutes: parsed.model_idle_unload_minutes,
+                    keep_transcripts: parsed.keep_transcripts,
+                    transcript_directory: parsed.transcript_directory,
+                })
+            }
+            _ => Err(eyre!(
+                "unsupported studio settings schema_version {version}"
+            )),
         }
-        let parsed: StudioSettingsV1 = facet_json::from_slice(bytes)?;
-        Ok(Self {
-            listen_only_in_overlay: parsed.listen_only_in_overlay,
-            model_idle_unload_minutes: parsed.model_idle_unload_minutes,
-        })
     }
 
-    fn encode(self) -> Result<String> {
-        Ok(facet_json::to_string_pretty(&StudioSettingsV1 {
+    fn encode(&self) -> Result<String> {
+        Ok(facet_json::to_string_pretty(&StudioSettingsV2 {
             schema_version: CURRENT_SCHEMA_VERSION,
             listen_only_in_overlay: self.listen_only_in_overlay,
             model_idle_unload_minutes: self.model_idle_unload_minutes,
+            keep_transcripts: self.keep_transcripts,
+            transcript_directory: self.transcript_directory.clone(),
         })?)
     }
 }
@@ -134,6 +169,8 @@ mod tests {
         let expected = StudioSettings {
             listen_only_in_overlay: true,
             model_idle_unload_minutes: 30,
+            keep_transcripts: true,
+            transcript_directory: TranscriptDirectory::Custom(root.clone()),
         };
         expected.save(&app_home)?;
         assert_eq!(StudioSettings::load(&app_home)?, expected);
@@ -149,15 +186,27 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v1_without_enabling_transcript_capture() -> Result<()> {
+        let settings = StudioSettings::decode(
+            br#"{"schema_version":1,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
+        )?;
+        assert!(settings.listen_only_in_overlay);
+        assert_eq!(settings.model_idle_unload_minutes, 15);
+        assert!(!settings.keep_transcripts);
+        assert_eq!(settings.transcript_directory, TranscriptDirectory::Default);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unknown_schema_versions() {
         let error = StudioSettings::decode(
-            br#"{"schema_version":2,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
+            br#"{"schema_version":3,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
         )
         .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("unsupported studio settings schema_version 2")
+                .contains("unsupported studio settings schema_version 3")
         );
     }
 }

@@ -13,6 +13,7 @@ pub mod overlay;
 pub mod session;
 pub mod studio_settings;
 pub mod theme;
+pub mod transcript_directory;
 pub mod tray;
 pub mod views;
 mod win32_window;

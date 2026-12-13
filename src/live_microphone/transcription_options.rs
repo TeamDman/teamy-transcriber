@@ -75,6 +75,7 @@ pub struct LiveTranscriptionOptions {
     pub(crate) keep_recording: bool,
     pub(crate) inactivity: Option<Duration>,
     pub(crate) transcript_file: Option<PathBuf>,
+    pub(crate) studio_transcript_file: Option<PathBuf>,
     /// Optional UI sink for device, level, model-stage, and window events.
     pub(crate) telemetry: Option<LiveTelemetrySink>,
     /// Optional signal to force immediate flushing of buffered speech windows.
@@ -89,6 +90,7 @@ impl std::fmt::Debug for LiveTranscriptionOptions {
             .field("keep_recording", &self.keep_recording)
             .field("inactivity", &self.inactivity)
             .field("transcript_file", &self.transcript_file)
+            .field("studio_transcript_file", &self.studio_transcript_file)
             .field("telemetry", &self.telemetry.is_some())
             .field("flush_signal", &self.flush_signal.is_some())
             .finish()

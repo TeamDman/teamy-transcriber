@@ -49,6 +49,7 @@ use teamy_whisper_native::CudaDeviceIndex;
 mod capture_input;
 mod endpoint;
 mod saved_window;
+mod studio_transcript_file;
 pub mod telemetry;
 mod transcript_file;
 mod transcript_output;
@@ -58,6 +59,7 @@ mod transcription_options;
 
 pub(crate) use capture_input::CaptureInput;
 use saved_window::SavedWindow;
+use studio_transcript_file::StudioTranscriptFile;
 pub use telemetry::LiveTelemetryEvent;
 pub use telemetry::LiveTelemetrySink;
 pub use telemetry::ModelComponent;
@@ -414,6 +416,11 @@ pub fn run_live_session_with_cache(
         .as_deref()
         .map(TranscriptFile::create)
         .transpose()?;
+    let mut studio_transcript_file = options
+        .studio_transcript_file
+        .as_deref()
+        .map(|path| StudioTranscriptFile::create(path, Utc::now()))
+        .transpose()?;
     let (phoneme_stream, word_stream) =
         if recognition.includes_words() && recognition.includes_phonemes() {
             (TranscriptStream::Phonemes, TranscriptStream::Words)
@@ -618,6 +625,17 @@ pub fn run_live_session_with_cache(
                     Ok(())
                 })();
                 drop(emit);
+                let journal = studio_transcript_file
+                    .as_mut()
+                    .map(|file| file.write_chunk(
+                        started_at,
+                        duration_ms,
+                        speaker,
+                        phonemes.iter().map(|(_, text)| text),
+                        words.iter().map(|(_, text)| text),
+                    ))
+                    .transpose();
+                let run = run.and(journal.map(|_| ()));
                 match &run {
                     Ok(()) => {
                         let words_count = words.len();
@@ -1577,6 +1595,7 @@ mod tests {
             keep_recording,
             inactivity: None,
             transcript_file: None,
+            studio_transcript_file: None,
             telemetry: None,
             flush_signal: None,
         }

@@ -29,6 +29,7 @@ use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
 use crate::storage::RecordingStore;
+use crate::ui_egui::transcript_directory::TranscriptDirectory;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::TimeDelta;
@@ -1292,6 +1293,8 @@ pub struct SessionSettings {
     pub playback: Option<String>,
     pub mode: StudioMode,
     pub keep_recording: bool,
+    pub keep_transcripts: bool,
+    pub transcript_directory: TranscriptDirectory,
     pub chunk_ms: MicrophoneChunkMilliseconds,
     pub listen_only_in_overlay: bool,
     pub model_idle_unload_minutes: u32,
@@ -1305,6 +1308,8 @@ impl Default for SessionSettings {
             playback: None,
             mode: StudioMode::default(),
             keep_recording: false,
+            keep_transcripts: false,
+            transcript_directory: TranscriptDirectory::default(),
             chunk_ms: MicrophoneChunkMilliseconds::default(),
             listen_only_in_overlay: false,
             model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
@@ -1327,6 +1332,15 @@ pub struct SessionController {
 }
 
 impl SessionController {
+    pub(crate) fn transcript_directory(
+        &self,
+        directory: &TranscriptDirectory,
+    ) -> Result<PathBuf, String> {
+        directory
+            .ensure_available(&self.app_home)
+            .map_err(|error| format!("{error:#}"))
+    }
+
     /// Create a controller with no running session.
     #[must_use]
     pub fn new(app_home: AppHome, cache_home: CacheHome, cuda: CudaWhisperOptions) -> Self {
@@ -1487,6 +1501,10 @@ impl SessionController {
                 None,
             ));
         }
+        let studio_transcript_file = (settings.keep_transcripts && !recognition.is_monitor_only())
+            .then(|| settings.transcript_directory.allocate_path(&self.app_home))
+            .transpose()
+            .map_err(|error| format!("{error:#}"))?;
         let token = CancellationToken::new();
         self.token = Some(token.clone());
         let studio = Arc::clone(&self.studio);
@@ -1512,6 +1530,7 @@ impl SessionController {
                     keep_recording,
                     inactivity: None,
                     transcript_file: None,
+                    studio_transcript_file,
                     telemetry: Some(telemetry),
                     flush_signal: Some(Arc::clone(&flush_signal)),
                 };
