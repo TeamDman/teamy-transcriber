@@ -15,6 +15,8 @@ documentation = "https://github.com/TeamDman/teamy-transcriber"
 exclude = ["native", "tools/rust-whisperx-bench"]
 
 [dependencies]
+cloud_terrastodon_ctmp = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp" }
+cloud_terrastodon_registry = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/registry" }
 teamy-whisper-native = { path = "native" }
 arbitrary = { version = "1.4.1", features = ["derive"] }
 arboard = { version = "3.6.1", default-features = false }
@@ -32,7 +34,7 @@ tokenizers = { version = "0.22.0", default-features = false, features = ["onig"]
 raw-window-handle = "0.6"
 thiserror = "1.0.69"
 tracing = "0.1.41"
-teamy-tracing = { version = "=0.3.0", features = ["eyre", "egui"] }
+teamy-tracing = { version = "=0.3.1", features = ["eyre", "egui"] }
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "persistence"] }
 egui_extras = { version = "0.36.2", default-features = false }
 tracing-subscriber = { version = "0.3.19", default-features = false, features = [
@@ -45,12 +47,12 @@ tracing-tracy = { version = "0.11", optional = true, default-features = false, f
 directories-next = "2"
 tokio = { version = "1.49.0", features = ["full"] }
 uuid = { version = "1.23.4", features = ["v4"] }
-teamy-cancellation = { version = "=0.8.3", features = ["async", "figue", "arbitrary", "io"] }
-facet = { package = "teamy-facet", version = "=0.50.0-rc.10", features = ["uuid", "compact_str", "chrono", "net", "reflect"] }
-facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.12" }
-facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.12" }
-facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.8" }
-figue = { package = "teamy-figue", version = "=6.0.0-rc.8", features = ["arbitrary"] }
+teamy-cancellation = { version = "=0.8.5", features = ["async", "figue", "arbitrary", "io"] }
+facet = { package = "teamy-facet", version = "=0.50.0-rc.11", features = ["uuid", "compact_str", "chrono", "net", "reflect"] }
+facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.13" }
+facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.13" }
+facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.9" }
+figue = { package = "teamy-figue", version = "=6.0.0-rc.10", features = ["arbitrary"] }
 open = "5"
 rfd = "0.15"
 winit = "0.30"

@@ -68,6 +68,7 @@ try {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw "Missing installed executable: $executable"
     }
+    & 'D:/Repos/Azure/Cloud-Terrastodon/tools/package-ctmp.ps1' -Executable $executable -Dependencies @($dependencies.Name)
     # Match the TTS installer's loader check: runtime DLLs must be usable
     # beside the executable, without compiler directories on PATH.
     $savedPath = $env:PATH

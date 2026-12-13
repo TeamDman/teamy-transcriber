@@ -74,6 +74,11 @@ fn version() -> String {
 ///
 /// Panics if the CLI schema is invalid (should never happen with correct code).
 pub fn main() -> eyre::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ctmp-export")) {
+        return cloud_terrastodon_ctmp::Manifest::export_cli::<Cli>(
+            env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), "transcriber",
+        );
+    }
     // Install color_eyre for better error reports
     color_eyre::install()?;
     let cancellation_token = CtrlCHandler::default().install()?;

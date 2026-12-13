@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod cloud_terrastodon;
 pub(crate) mod cuda_whisper_options;
 pub mod decode_token_limit;
 pub mod doctor;
@@ -20,6 +21,7 @@ pub mod transcribe;
 pub mod transcript;
 pub mod verify;
 use crate::cli::cache::CacheArgs;
+use crate::cli::cloud_terrastodon::CloudTerrastodonArgs;
 use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::doctor::DoctorArgs;
 use crate::cli::global_args::GlobalArgs;
@@ -105,6 +107,8 @@ impl Cli {
 pub enum Command {
     /// Cache-related commands.
     Cache(CacheArgs),
+    /// Cloud Terrastodon integration commands.
+    CloudTerrastodon(CloudTerrastodonArgs),
     /// Report local paths and transcription-runtime readiness.
     Doctor(DoctorArgs),
     /// Home-related commands.
@@ -154,6 +158,7 @@ impl Command {
         cancellation.bail_if_cancelled()?;
         match self {
             Command::Cache(args) => args.invoke(cache_home).await,
+            Command::CloudTerrastodon(args) => args.invoke().await,
             Command::Doctor(args) => args.invoke(app_home, cache_home).await,
             Command::Home(args) => args.invoke(app_home).await,
             Command::Gui(args) => args.invoke(app_home, cache_home, cancellation).await,

@@ -550,7 +550,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "miniz_oxide 0.8.9",
- "object",
+ "object 0.37.3",
  "rustc-demangle",
  "windows-link",
 ]
@@ -652,6 +652,16 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "bstr"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
+dependencies = [
+ "memchr",
+ "serde_core",
 ]
 
 [[package]]
@@ -836,6 +846,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
 dependencies = [
  "error-code",
+]
+
+[[package]]
+name = "cloud_terrastodon_ctmp"
+version = "0.38.0"
+dependencies = [
+ "cloud_terrastodon_registry",
+ "eyre",
+ "object 0.32.2",
+ "sha2",
+ "teamy-facet",
+ "teamy-facet-json",
+ "teamy-figue",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cloud_terrastodon_registry"
+version = "0.38.0"
+dependencies = [
+ "arbitrary",
+ "eyre",
+ "linkme",
+ "teamy-cancellation",
+ "teamy-facet",
+ "teamy-facet-reflect",
 ]
 
 [[package]]
@@ -2380,6 +2416,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb",
+]
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2537,6 +2625,26 @@ name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
+
+[[package]]
+name = "linkme"
+version = "0.3.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3045e122bd98aef8ec3ad58ce84f0791f64e70163d1a02710af4aa11a4d54cc5"
+dependencies = [
+ "linkme-impl",
+]
+
+[[package]]
+name = "linkme-impl"
+version = "0.3.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77060ebe535362c3da75682cd17b0431017b6e7c5661e714fc69a7ad017d1301"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -3179,6 +3287,15 @@ dependencies = [
 
 [[package]]
 name = "object"
+version = "0.32.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6a622008b6e321afc04970976f62ee297fdbaa6f95318ca343e3eebb9648441"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "object"
 version = "0.37.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
@@ -3478,6 +3595,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50596ddc09eb5ad5f75cacd40209568e66df71baf86e1499a0e99c4cff12a5a6"
 dependencies = [
  "arrayvec",
+]
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
 ]
 
 [[package]]
@@ -4285,9 +4417,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-cancellation"
-version = "0.8.3"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abbb2cb7ec11da6149c4a4473def4747f498aae5148af709ec90cd8b215b713c"
+checksum = "48cdfbbc8f8265ae13420195a9a3c41779a395138ef45817254da95698a6c579"
 dependencies = [
  "arbitrary",
  "ctrlc",
@@ -4301,9 +4433,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet"
-version = "0.50.0-rc.10"
+version = "0.50.0-rc.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "887f3e332f2f8099abd22a2d4d2990a0880719db4f312d1d225bf560ee5b2c85"
+checksum = "e0deb5739cfd7517b5385561a56cab7ce4a756b9bddff72800b252856fc55921"
 dependencies = [
  "autocfg",
  "teamy-facet-core",
@@ -4313,11 +4445,12 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-core"
-version = "0.50.0-rc.8"
+version = "0.50.0-rc.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5997233b53abf8e0050538d31d2a935ab7a5401ce8d16722a1d4b6dd435c5c34"
+checksum = "97bc0f565328e649f223e117c1ee8e7f7aa41ce307df64567594a4211a8349a9"
 dependencies = [
  "autocfg",
+ "bstr",
  "camino",
  "chrono",
  "compact_str",
@@ -4325,15 +4458,17 @@ dependencies = [
  "iddqd",
  "impls",
  "indexmap",
+ "jiff",
  "taxon",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "teamy-facet-csv"
-version = "0.50.0-rc.12"
+version = "0.50.0-rc.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72d13b09a6d95d5e5f9c79bd99cc27bbfd3c308768a3d3d72ee2b296ae00bf6b"
+checksum = "e03ab936dad1bf2f21c54f1abafc6de9ddb7d004ddd1ae903e69333c776f3b3c"
 dependencies = [
  "teamy-facet",
  "teamy-facet-core",
@@ -4343,9 +4478,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-dessert"
-version = "0.50.0-rc.8"
+version = "0.50.0-rc.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7a54b31329b7c3f0916ce7c5d88006f2c2f400cac40c25fda1e5dcac7ae0ef0"
+checksum = "beb45ae0e05a0ac2d7804a68e306de7ee0d7276e50d695eb964fd2c45ad31054"
 dependencies = [
  "teamy-facet-core",
  "teamy-facet-reflect",
@@ -4353,18 +4488,18 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-error"
-version = "0.50.0-rc.10"
+version = "0.50.0-rc.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d23f1c5cc207cf1052bc1680d303e80bbd55bb866da779a2bb76c13ede20b26b"
+checksum = "1936a548f119ab89b992110c1d83478c0b3bffe7e82bba8b9d757fbbe9c9c7d8"
 dependencies = [
  "teamy-facet",
 ]
 
 [[package]]
 name = "teamy-facet-format"
-version = "0.50.0-rc.11"
+version = "0.50.0-rc.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94175a1bc82b607a6ce9ab89b785fd01d26a27b0ce6aa01c1295d94a24f6968c"
+checksum = "95b3eb0d01be6c2228031d2bb1fb6b4b2e79631eb3ff38d258a6d19f32a64a65"
 dependencies = [
  "teamy-facet-core",
  "teamy-facet-dessert",
@@ -4375,9 +4510,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-json"
-version = "0.50.0-rc.12"
+version = "0.50.0-rc.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a44587a92a2a261ce05bac7f5b84a9fe53e80a5c42d1b70f3b01cbb3339a0b60"
+checksum = "5e29db84fce3dcb71eae21af6a7c5e9294fbb46a8f2ad8f806c93dd7a7f530fe"
 dependencies = [
  "teamy-facet",
  "teamy-facet-core",
@@ -4432,18 +4567,18 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-path"
-version = "0.50.0-rc.8"
+version = "0.50.0-rc.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a4a89b9ce9d3f6ab9ceaa92251a161618a7f55ebbd71430ea83f1452fd24089"
+checksum = "a50eca9cdddcd36ff8edd97d9045c763cb880b57e8b32fe3a0cf71c24abbf207"
 dependencies = [
  "teamy-facet-core",
 ]
 
 [[package]]
 name = "teamy-facet-pretty"
-version = "0.50.0-rc.8"
+version = "0.50.0-rc.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9f0ccea18adde198e0a73b9e59726f1f5ebfad4306217fec5d0d662929c07f9"
+checksum = "79402f5b1569094b32b978651ef05b1f5060f284951c760462a47f3c2ef43b86"
 dependencies = [
  "owo-colors",
  "teamy-facet-core",
@@ -4453,9 +4588,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-reflect"
-version = "0.50.0-rc.8"
+version = "0.50.0-rc.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cb10e51e09192a498c37a59ab97c6b242a409b7b050052cb313b2a446c27277"
+checksum = "27baee92786b20a03da7a502042d50f2dfa0a12de64c895d5cb5dcc73eebfe22"
 dependencies = [
  "hashbrown 0.17.1",
  "smallvec 2.0.0-alpha.12",
@@ -4465,9 +4600,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-facet-solver"
-version = "0.50.0-rc.8"
+version = "0.50.0-rc.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4338b4547ccd9a04942fa06bf5864ab4867251bde3c76f12a83b8cf04c9cf98"
+checksum = "607300b780882545e8f42ce684841a104499bbda1bf0843dee2e40e324ccf9d1"
 dependencies = [
  "strsim",
  "teamy-facet-core",
@@ -4476,9 +4611,9 @@ dependencies = [
 
 [[package]]
 name = "teamy-figue"
-version = "6.0.0-rc.8"
+version = "6.0.0-rc.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b519efdcdc0b3078f3cb7eaf403bf2c417a5637be63d14ae34bf3f43d308eca5"
+checksum = "abbb2307311570cc68ebd71167892436d6cf56c2cc00de8783b3569a11bdb225"
 dependencies = [
  "arbitrary",
  "ariadne",
@@ -4505,18 +4640,18 @@ dependencies = [
 
 [[package]]
 name = "teamy-figue-attrs"
-version = "6.0.0-rc.6"
+version = "6.0.0-rc.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f594354b0d12cbe2fdadb57aacc032952abaf681d0f3967e818fabb782819222"
+checksum = "bb831eb98e3ebc293a9b54d6246f80766b33841fbb7968c3ee8244144d66543e"
 dependencies = [
  "teamy-facet",
 ]
 
 [[package]]
 name = "teamy-tracing"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4505d071333f42b5f4bc6d589ca946647a18c51b3c0619169f22ea45d538075"
+checksum = "567845d413275559871be5968576ce5531aac72de69d7d8785f387e396d0350a"
 dependencies = [
  "egui",
  "eyre",
@@ -4537,6 +4672,8 @@ dependencies = [
  "ash",
  "ash-window",
  "chrono",
+ "cloud_terrastodon_ctmp",
+ "cloud_terrastodon_registry",
  "color-eyre",
  "cpal",
  "directories-next",
@@ -5992,9 +6129,9 @@ dependencies = [
 
 [[package]]
 name = "zcheapstr"
-version = "1.4.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+checksum = "939f186d9ecebe044315a5cb6d6f78568bbc21152adc954d5a0c2f58bdbc9920"
 dependencies = [
  "serde",
 ]
