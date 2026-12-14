@@ -74,9 +74,35 @@ fn version() -> String {
 ///
 /// Panics if the CLI schema is invalid (should never happen with correct code).
 pub fn main() -> eyre::Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ctmp-export")) {
-        return cloud_terrastodon_ctmp::Manifest::export_cli::<Cli>(
-            env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), "transcriber",
+    if matches!(
+        std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(|arg| arg.to_str()),
+        Some("--ctmp-export" | "--ctmp-call")
+    ) {
+        return cloud_terrastodon_ctmp_vox::dispatch::<Cli>(
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION"),
+            "transcriber",
+            &["microphone", "transcribe"],
+            true,
+            |leaf| {
+                leaf.description = Some("Stream microphone transcripts until cancelled or --duration-ms elapses.".into());
+            },
+            |args, token, events| {
+                tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).try_init().ok();
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                let parsed = figue::from_slice::<
+                    cli::microphone::transcribe::MicrophoneTranscribeArgs,
+                >(&args)
+                .into_result()
+                .map_err(|error| {
+                    eyre::eyre!("Invalid MicrophoneTranscribeArgs arguments: {error:?}")
+                })?
+                .get();
+                token.with_scope(|scope| parsed.stream(&scope,events))
+            },
         );
     }
     // Install color_eyre for better error reports

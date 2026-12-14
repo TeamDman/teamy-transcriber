@@ -63,6 +63,23 @@ impl LiveTranscribeArgs {
         cancellation: &CancellationScope,
         devices: [(LiveAudioSource, Option<String>); N],
     ) -> Result<CliOutput> {
+        self.invoke_to(
+            app_home,
+            cache_home,
+            cancellation,
+            devices,
+            &mut std::io::stdout(),
+        )
+    }
+
+    pub(crate) fn invoke_to<const N: usize>(
+        self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        cancellation: &CancellationScope,
+        devices: [(LiveAudioSource, Option<String>); N],
+        output: &mut (dyn std::io::Write + Send),
+    ) -> Result<CliOutput> {
         let phone_model_dir = self.phone_model_dir.as_deref();
         let recognition = match self.mode {
             LiveTranscribeMode::Words => Recognition::Words,
@@ -139,7 +156,7 @@ impl LiveTranscribeArgs {
             },
             cancellation,
             captures,
-            &mut std::io::stdout(),
+            output,
         )?;
         tracing::info!("Capture stopped; all queued transcription drained.");
         Ok(CliOutput::none(elapsed_duration_warn_threshold))
