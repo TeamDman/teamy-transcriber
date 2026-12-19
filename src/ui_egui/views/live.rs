@@ -683,7 +683,9 @@ pub fn format_transcript(
             let local_time = utterance.at.with_timezone(&Local).format("%H:%M:%S");
             let _ = write!(out, "[{local_time}] ");
         }
-        if has_multiple_sources {
+        if let Some(label) = &utterance.speaker {
+            let _ = write!(out, "{label}: ");
+        } else if has_multiple_sources {
             let _ = write!(out, "{}: ", utterance.source.label());
         }
         out.push_str(primary);
@@ -703,6 +705,7 @@ mod tests {
 
     fn utterance(source: StudioSource, words: &str, phonemes: &str) -> TranscriptUtterance {
         TranscriptUtterance {
+            speaker: None,
             at: Utc::now(),
             source,
             words: words.to_owned(),
@@ -736,6 +739,16 @@ mod tests {
     fn format_transcript_falls_back_to_phonemes_in_phoneme_only_mode() {
         let items = vec![utterance(StudioSource::Microphone, "", "həˈloʊ")];
         assert_eq!(format_transcript(&items, false, false), "həˈloʊ");
+    }
+
+    #[test]
+    fn custom_label_is_used_even_before_second_speaker_talks() {
+        let mut line = utterance(StudioSource::Playback, "Hello", "");
+        line.speaker = Some("Guest".into());
+        assert_eq!(
+            format_transcript(&[line], false, false).trim(),
+            "Guest: Hello"
+        );
     }
 
     #[test]

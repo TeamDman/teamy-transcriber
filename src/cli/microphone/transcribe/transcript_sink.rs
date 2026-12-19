@@ -1,29 +1,48 @@
-use cloud_terrastodon_ctmp_vox::AudioEvent;
-use tokio::sync::mpsc::UnboundedSender;
-use std::io::{self,Write};
+use cloud_terrastodon_ctmp::CtmpStreamEvent;
+use std::io::Write;
+use std::io::{self};
+use std::mem;
+use tokio::sync::mpsc::Sender;
 
-/// TranscriptOutput flushes each finalized line, including phoneme lines.
-pub(super) struct TranscriptSink{
-    events:UnboundedSender<AudioEvent>,
-    pending:Vec<u8>,
-    items:u64,
-    bytes:u64,
+/// Bounded receiver backpressure is applied on the capture worker, never the Vox runtime.
+pub(super) struct TranscriptSink {
+    events: Sender<CtmpStreamEvent>,
+    pending: Vec<u8>,
+    items: u64,
+    bytes: u64,
 }
-impl TranscriptSink{
-    pub fn new(events:UnboundedSender<AudioEvent>)->Self{Self{events,pending:Vec::new(),items:0,bytes:0}}
+impl TranscriptSink {
+    pub fn new(events: Sender<CtmpStreamEvent>) -> Self {
+        Self {
+            events,
+            pending: Vec::new(),
+            items: 0,
+            bytes: 0,
+        }
+    }
 }
-impl Write for TranscriptSink{
-    fn write(&mut self,buf:&[u8])->io::Result<usize>{
+impl Write for TranscriptSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.pending.extend_from_slice(buf);
         Ok(buf.len())
     }
-    fn flush(&mut self)->io::Result<()>{
-        let text=String::from_utf8(std::mem::take(&mut self.pending)).map_err(io::Error::other)?;
-        let line=text.trim_end();
-        if line.is_empty() || line=="..."{return Ok(());}
-        self.items+=1;
-        self.bytes+=line.len() as u64;
-        self.events.send(AudioEvent::Batch(vec![Ok(line.to_owned())])).map_err(io::Error::other)?;
-        self.events.send(AudioEvent::Progress{items:self.items,bytes:self.bytes}).map_err(io::Error::other)
+    fn flush(&mut self) -> io::Result<()> {
+        let text = String::from_utf8(mem::take(&mut self.pending)).map_err(io::Error::other)?;
+        let line = text.trim_end();
+        if line.is_empty() || line == "..." {
+            return Ok(());
+        }
+        self.items += 1;
+        self.bytes += u64::try_from(line.len()).unwrap_or(u64::MAX);
+        let json = facet_json::to_string(line).map_err(io::Error::other)?;
+        self.events
+            .blocking_send(CtmpStreamEvent::Item(Ok(json)))
+            .map_err(io::Error::other)?;
+        self.events
+            .blocking_send(CtmpStreamEvent::Progress {
+                items: self.items,
+                bytes: self.bytes,
+            })
+            .map_err(io::Error::other)
     }
 }

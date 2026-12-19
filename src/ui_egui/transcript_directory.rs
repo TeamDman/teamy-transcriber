@@ -16,6 +16,12 @@ pub enum TranscriptDirectory {
 }
 
 impl TranscriptDirectory {
+    /// Ensure the configured transcript directory exists and is usable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the default folder cannot be created or if a custom
+    /// directory is not an existing absolute path.
     pub fn ensure_available(&self, app_home: &AppHome) -> Result<PathBuf> {
         match self {
             Self::Default => {
@@ -35,6 +41,11 @@ impl TranscriptDirectory {
         }
     }
 
+    /// Allocate a unique timestamped transcript journal path inside the target directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target directory is unavailable.
     pub fn allocate_path(&self, app_home: &AppHome) -> Result<PathBuf> {
         Ok(self.ensure_available(app_home)?.join(format!(
             "transcript-{}-{}.txt",
@@ -71,11 +82,9 @@ mod tests {
             std::env::temp_dir().join(format!("studio-transcripts-{}", uuid::Uuid::new_v4()));
         let app_home = AppHome(root.clone());
         let custom = root.join("unavailable");
-        assert!(
-            TranscriptDirectory::Custom(custom.clone())
-                .allocate_path(&app_home)
-                .is_err()
-        );
+        let _error = TranscriptDirectory::Custom(custom.clone())
+            .allocate_path(&app_home)
+            .unwrap_err();
         assert!(!custom.exists());
         assert!(!root.exists());
     }

@@ -313,9 +313,12 @@ fn toggle_dictation_overlay(
         }
         OverlayPhase::Listening => {
             info!(hotkey = %chord.display_label(), "Finishing dictation overlay and flushing speech");
-            if let Ok(mut state) = shared.lock() {
+            let generation = if let Ok(mut state) = shared.lock() {
                 state.overlay.phase = OverlayPhase::Finishing;
-            }
+                state.overlay.open_generation
+            } else {
+                return;
+            };
             overlay_notifier.notify();
             ctx.request_repaint();
 
@@ -329,6 +332,7 @@ fn toggle_dictation_overlay(
                 .name("hotkey-overlay-commit".to_owned())
                 .spawn(move || {
                     finish_overlay_and_paste(
+                        generation,
                         chord,
                         &shared,
                         &studio,
@@ -345,7 +349,12 @@ fn toggle_dictation_overlay(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overlay drain worker coordinates shared hotkey, studio, flush, clipboard, and UI handles"
+)]
 fn finish_overlay_and_paste(
+    generation: u64,
     chord: HotkeyChord,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
@@ -357,7 +366,7 @@ fn finish_overlay_and_paste(
     let target_epoch = flush_signal.request_flush();
     let flush_deadline = Instant::now() + FLUSH_ACK_TIMEOUT;
     while !flush_signal.is_flushed(target_epoch) && Instant::now() < flush_deadline {
-        if is_overlay_cancelled(shared) {
+        if is_overlay_cancelled(shared, generation) {
             return;
         }
         thread::sleep(DRAIN_POLL_INTERVAL);
@@ -368,7 +377,7 @@ fn finish_overlay_and_paste(
 
     let drain_deadline = Instant::now() + TRANSCRIPTION_DRAIN_TIMEOUT;
     while Instant::now() < drain_deadline {
-        if is_overlay_cancelled(shared) {
+        if is_overlay_cancelled(shared, generation) {
             return;
         }
         let pending = studio
@@ -380,12 +389,44 @@ fn finish_overlay_and_paste(
         thread::sleep(DRAIN_POLL_INTERVAL);
     }
 
-    if is_overlay_cancelled(shared) {
+    if is_overlay_cancelled(shared, generation) {
         return;
     }
 
-    let feedback = execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx);
+    let Some(paste) = shared.lock().ok().and_then(|s| {
+        (s.overlay.open_generation == generation && s.overlay.phase == OverlayPhase::Finishing)
+            .then_some(s.overlay.delivery.paste_on_close)
+    }) else {
+        return;
+    };
+    let (committed, dot_discarded) = studio.lock().map_or((false, false), |mut data| {
+        let complete = !data.has_pending_transcription() && flush_signal.is_flushed(target_epoch);
+        let discarded = data.dot_batches.finish_popup(complete);
+        (complete, discarded)
+    });
+    let mut feedback = if paste {
+        execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx)
+    } else {
+        TriggerFeedback {
+            at: Local::now(),
+            message: "Dictation finished without clipboard or paste".into(),
+            ok: true,
+        }
+    };
+    if !committed {
+        if dot_discarded {
+            feedback
+                .message
+                .push_str(" · Flush incomplete, pending Dot text discarded");
+        } else {
+            feedback.message.push_str(" · Dictation flush incomplete");
+        }
+        feedback.ok = false;
+    }
     if let Ok(mut state) = shared.lock() {
+        if state.overlay.open_generation != generation {
+            return;
+        }
         state.overlay.phase = OverlayPhase::Hidden;
         state.last_feedback = Some(feedback);
     }
@@ -393,10 +434,10 @@ fn finish_overlay_and_paste(
     ctx.request_repaint();
 }
 
-fn is_overlay_cancelled(shared: &Arc<Mutex<SharedHotkeyState>>) -> bool {
-    shared
-        .lock()
-        .is_ok_and(|state| state.overlay.phase == OverlayPhase::Hidden)
+fn is_overlay_cancelled(shared: &Arc<Mutex<SharedHotkeyState>>, generation: u64) -> bool {
+    shared.lock().ok().is_none_or(|state| {
+        state.overlay.phase == OverlayPhase::Hidden || state.overlay.open_generation != generation
+    })
 }
 
 fn execute_copy_new_doc_and_paste(

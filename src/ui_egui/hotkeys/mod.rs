@@ -48,7 +48,7 @@ impl HotkeyAction {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CopyNewDocAndPaste => "Copy, new document & paste",
-            Self::ToggleDictationOverlay => "Dictation overlay (start / finish & paste)",
+            Self::ToggleDictationOverlay => "Dictation overlay (open / finish)",
         }
     }
 
@@ -60,7 +60,7 @@ impl HotkeyAction {
                 "Copy the active transcript to the clipboard, start a fresh document, and paste into the focused app."
             }
             Self::ToggleDictationOverlay => {
-                "First press opens a floating waveform and live transcript near your cursor. Second press finishes transcribing, copies, starts a new document, and pastes."
+                "First press opens a floating waveform and live transcript near your cursor. Second press finishes dictation using the popup’s paste and Dot settings. × cancels pending dictation."
             }
         }
     }
@@ -670,11 +670,21 @@ pub enum OverlayPhase {
 
 /// Snapshot of the floating dictation overlay state shared with the native overlay thread.
 #[derive(Clone, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "overlay snapshot carries independent UI readiness and toggle flags"
+)]
 pub struct OverlayState {
     pub phase: OverlayPhase,
     pub hotkey_label: String,
     pub open_generation: u64,
     pub request_start_session: bool,
+    pub(crate) delivery: crate::transcript_batcher::DeliveryOptions,
+    pub(crate) delivery_changed: bool,
+    pub(crate) dot_ready: bool,
+    pub(crate) dot_armed: bool,
+    pub(crate) dot_arming: bool,
+    pub(crate) arm_request: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -697,6 +707,8 @@ pub(crate) fn open_dictation_overlay(
             data.new_document();
         }
         data.return_to_live_document();
+        data.dot_batches
+            .open_popup(chrono::Utc::now().timestamp_micros());
     }
     if let Ok(mut state) = shared.lock() {
         state.overlay.phase = OverlayPhase::Listening;
@@ -842,6 +854,31 @@ impl HotkeyManager {
         };
         manager.notify_listener();
         manager
+    }
+
+    /// Native popup changes are consumed once. Never serialize session consent.
+    pub(crate) fn sync_delivery(
+        &self,
+        options: &mut crate::transcript_batcher::DeliveryOptions,
+        ready: bool,
+        armed: bool,
+        arming: bool,
+    ) -> Option<bool> {
+        let mut shared = self.shared.lock().ok()?;
+        let overlay = &mut shared.overlay;
+        if overlay.delivery_changed {
+            options.paste_on_close = overlay.delivery.paste_on_close;
+            options.continuous = overlay.delivery.continuous;
+            overlay.delivery_changed = false;
+        }
+        overlay.delivery = *options;
+        overlay.dot_ready = ready;
+        overlay.dot_armed = armed;
+        overlay.dot_arming = arming;
+        overlay
+            .arm_request
+            .take()
+            .filter(|enabled| !enabled || (ready && overlay.phase == OverlayPhase::Listening))
     }
 
     /// Snapshot of the floating dictation overlay state.
@@ -1115,6 +1152,7 @@ mod tests {
             .expect("default studio has an active document")
             .utterances
             .push(TranscriptUtterance {
+                speaker: None,
                 at: Utc::now(),
                 source: StudioSource::Microphone,
                 words: "Hello Gemini".to_owned(),

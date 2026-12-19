@@ -4,6 +4,7 @@ use super::diagnostics;
 use super::event_log;
 use super::hotkeys;
 use super::live;
+use super::private_library::PrivateLibrary;
 use super::recordings;
 use super::timeline;
 use super::waveforms;
@@ -16,6 +17,7 @@ pub struct StudioViews {
     pub timeline: timeline::TimelineViewState,
     pub waveforms: waveforms::WaveformsViewState,
     pub event_log: event_log::EventLogViewState,
+    pub(crate) private: PrivateLibrary,
     pub recordings: recordings::RecordingsViewState,
     pub hotkeys: hotkeys::HotkeysViewState,
     pub diagnostics: diagnostics::DiagnosticsViewState,

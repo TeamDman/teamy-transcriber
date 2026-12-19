@@ -3,6 +3,7 @@ pub mod cloud_terrastodon;
 pub(crate) mod cuda_whisper_options;
 pub mod decode_token_limit;
 pub mod doctor;
+pub mod dot_bridge;
 pub mod facet_shape;
 pub mod global_args;
 pub mod gui;
@@ -111,6 +112,8 @@ pub enum Command {
     CloudTerrastodon(CloudTerrastodonArgs),
     /// Report local paths and transcription-runtime readiness.
     Doctor(DoctorArgs),
+    /// Inspect the local opt-in Send to Dot bridge.
+    DotBridge(dot_bridge::DotBridgeArgs),
     /// Home-related commands.
     Home(HomeArgs),
     /// Open the native Teamy-Transcriber desktop window.
@@ -123,7 +126,7 @@ pub enum Command {
     Playback(PlaybackArgs),
     /// Recording and clip commands.
     Recording(RecordingArgs),
-    /// Transcribe a media file, printing text and cleaning up successful work.
+    /// Transcribe one or more media files, printing text or writing sidecar files.
     Transcribe(transcribe::TranscribeArgs),
     /// Transcribe a call live or merge timestamped transcript files.
     Transcript(transcript::TranscriptArgs),
@@ -160,6 +163,7 @@ impl Command {
             Command::Cache(args) => args.invoke(cache_home).await,
             Command::CloudTerrastodon(args) => args.invoke().await,
             Command::Doctor(args) => args.invoke(app_home, cache_home).await,
+            Command::DotBridge(args) => args.invoke(app_home, cancellation).await,
             Command::Home(args) => args.invoke(app_home).await,
             Command::Gui(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Model(args) => args.invoke(app_home, cache_home).await,

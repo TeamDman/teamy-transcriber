@@ -75,7 +75,7 @@ pub struct LiveTranscriptionOptions {
     pub(crate) keep_recording: bool,
     pub(crate) inactivity: Option<Duration>,
     pub(crate) transcript_file: Option<PathBuf>,
-    pub(crate) studio_transcript_file: Option<PathBuf>,
+    pub(crate) studio_transcript_file: Option<(PathBuf, [String; 2])>,
     /// Optional UI sink for device, level, model-stage, and window events.
     pub(crate) telemetry: Option<LiveTelemetrySink>,
     /// Optional signal to force immediate flushing of buffered speech windows.

@@ -1,10 +1,11 @@
-//! Shared `egui` toolkit re-exports for the desktop front end.
+//! `eframe`/`egui` live studio application.
 //!
-//! Capture, telemetry, and transcription code stay UI-agnostic; the `egui`
+//! `egui` is re-exported from `eframe::egui` so every module inside the
 //! application builds its views on this single import path.
 mod app;
 pub mod audio_player;
 pub mod control_bar;
+mod dot_delivery;
 pub mod fonts;
 pub mod hotkeys;
 pub mod icons;
@@ -16,8 +17,9 @@ pub mod theme;
 pub mod transcript_directory;
 pub mod tray;
 pub mod views;
-mod win32_window;
+pub(crate) mod win32_window;
 pub mod window_icon;
 pub use app::run;
+pub(crate) use app::run_with_capture;
 pub use eframe::egui;
 pub use egui_extras;

@@ -401,6 +401,7 @@ mod platform {
         y: i32,
         accent_color: Color32,
         close_rect: PixelRect,
+        buttons: [PixelRect; 4],
         close_hovered: bool,
         dragging: bool,
         drag_offset_x: i32,
@@ -476,6 +477,7 @@ mod platform {
             let input = self.collect_frame_input(phase, hotkey_label);
             let frame = self.renderer.render(&input, self.scale);
             self.close_rect = frame.close_rect;
+            self.buttons = frame.buttons;
 
             let needs_new_dib = self
                 .dib
@@ -515,6 +517,10 @@ mod platform {
                 };
 
             OverlayFrameInput {
+                controls: self
+                    .shared
+                    .lock()
+                    .map_or_default(|state| state.overlay.clone()),
                 phase,
                 hotkey_label,
                 accent_color: self.accent_color,
@@ -532,7 +538,36 @@ mod platform {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.overlay.phase = OverlayPhase::Hidden;
                 }
+                if let Ok(mut data) = self.studio.lock() {
+                    let _discarded = data.dot_batches.finish_popup(false);
+                }
                 self.hide(hwnd);
+                self.ctx.request_repaint();
+                return;
+            }
+            if let Some(index) = self
+                .buttons
+                .iter()
+                .position(|r| r.contains(client_x, client_y))
+            {
+                if let Ok(mut s) = self.shared.lock() {
+                    let o = &mut s.overlay;
+                    if o.phase != OverlayPhase::Listening
+                        || o.open_generation != self.seen_generation
+                    {
+                        return;
+                    }
+                    match index {
+                        0 => o.delivery.paste_on_close = !o.delivery.paste_on_close,
+                        1 if o.dot_ready || o.dot_armed => o.arm_request = Some(!o.dot_armed),
+                        2 if o.dot_ready || o.dot_armed => o.delivery.continuous = false,
+                        3 if o.dot_ready || o.dot_armed => o.delivery.continuous = true,
+                        _ => return,
+                    }
+                    if index != 1 {
+                        o.delivery_changed = true;
+                    }
+                }
                 self.ctx.request_repaint();
                 return;
             }
@@ -680,6 +715,7 @@ mod platform {
             y: 100,
             accent_color: StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT),
             close_rect: PixelRect::default(),
+            buttons: [PixelRect::default(); 4],
             close_hovered: false,
             dragging: false,
             drag_offset_x: 0,

@@ -1,10 +1,13 @@
 //! `eframe` application: clean single-view navigation, live session wiring, and views.
 
+use crate::dot_share_request;
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::control_bar;
+use crate::ui_egui::dot_delivery::DotBatcherSnapshot;
+use crate::ui_egui::dot_delivery::DotDelivery;
 use crate::ui_egui::hotkeys::HotkeyManager;
 use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::nav::NavRailState;
@@ -41,6 +44,9 @@ use eframe::egui::Ui;
 use eframe::egui::ViewportCommand;
 use eframe::egui::vec2;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
@@ -50,6 +56,8 @@ use teamy_tracing::capture::LogBuffer;
 const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1200.0, 780.0];
 /// Compact minimum inner window size in logical points across all monitor DPIs.
 const MIN_WINDOW_INNER_SIZE: [f32; 2] = [440.0, 320.0];
+/// Delay before persisting rapidly changing UI settings (such as speaker name text edits).
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Launch the studio window.
 ///
@@ -62,6 +70,17 @@ pub fn run(
     cuda: CudaWhisperOptions,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
+    run_with_capture(app_home, cache_home, cuda, cancellation, true)
+}
+
+pub(crate) fn run_with_capture(
+    app_home: &AppHome,
+    cache_home: &CacheHome,
+    cuda: CudaWhisperOptions,
+    cancellation: &CancellationScope,
+    capture_enabled: bool,
+) -> eyre::Result<()> {
+    win32_window::detach_standalone_studio_console();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
         .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
@@ -86,6 +105,7 @@ pub fn run(
                 cache_home,
                 cuda,
                 cancellation,
+                capture_enabled,
             )))
         }),
     )
@@ -94,6 +114,10 @@ pub fn run(
 
 struct StudioApp {
     active_page: PageKind,
+    dot_delivery: DotDelivery,
+    dot_request_pending: Arc<AtomicBool>,
+    dot_request_stop: Arc<AtomicBool>,
+    dot_prompt_until: Option<Instant>,
     rail_state: NavRailState,
     views: StudioViews,
     session: SessionController,
@@ -116,6 +140,7 @@ struct StudioApp {
     overlay_started_generation: Option<u64>,
     last_listen_only_in_overlay: bool,
     saved_studio_settings: StudioSettings,
+    settings_dirty_since: Option<Instant>,
 }
 
 impl StudioApp {
@@ -125,11 +150,16 @@ impl StudioApp {
         cache_home: CacheHome,
         cuda: CudaWhisperOptions,
         cancellation: CancellationScope,
+        capture_enabled: bool,
     ) -> Self {
         StudioTheme::apply(&cc.egui_ctx);
         let zoom_factor = cc.egui_ctx.zoom_factor();
         let dpi_guard = win32_window::install_dpi_guard(cc, MIN_WINDOW_INNER_SIZE, zoom_factor);
-        let devices = DeviceInventory::refresh();
+        let devices = if capture_enabled {
+            DeviceInventory::refresh()
+        } else {
+            DeviceInventory::default()
+        };
         let diagnostics = DiagnosticsInfo::collect(&app_home, &cache_home, cuda);
         let mut settings = SessionSettings::default();
         let saved_studio_settings = match StudioSettings::load(&app_home) {
@@ -141,7 +171,11 @@ impl StudioApp {
         };
         saved_studio_settings.apply_to(&mut settings);
         let mut session = SessionController::new(app_home.clone(), cache_home, cuda);
-        session.auto_start(&devices, &diagnostics, &mut settings);
+        if capture_enabled {
+            session.auto_start(&devices, &diagnostics, &mut settings);
+        } else {
+            session.disable_capture();
+        }
         let hotkeys = HotkeyManager::new(
             app_home.clone(),
             Arc::clone(session.studio()),
@@ -149,10 +183,22 @@ impl StudioApp {
             cc.egui_ctx.clone(),
         );
         let tray = StudioTray::start(cc.egui_ctx.clone(), dpi_guard.hwnd_bits());
+        let dot_request_pending = Arc::new(AtomicBool::new(false));
+        let dot_request_stop = Arc::new(AtomicBool::new(false));
+        spawn_dot_request_watcher(
+            app_home.clone(),
+            Arc::clone(&dot_request_pending),
+            Arc::clone(&dot_request_stop),
+            cc.egui_ctx.clone(),
+        );
         let last_overlay_phase = hotkeys.overlay_state().phase;
         let last_listen_only_in_overlay = settings.listen_only_in_overlay;
         Self {
             active_page: PageKind::default(),
+            dot_delivery: DotDelivery::default(),
+            dot_request_pending,
+            dot_request_stop,
+            dot_prompt_until: None,
             rail_state: NavRailState::default(),
             views: StudioViews::default(),
             session,
@@ -175,6 +221,7 @@ impl StudioApp {
             overlay_started_generation: None,
             last_listen_only_in_overlay,
             saved_studio_settings,
+            settings_dirty_since: None,
         }
     }
 
@@ -261,6 +308,14 @@ impl StudioApp {
                 event_log::show(ui, &mut self.views.event_log, &self.log_buffer);
             }
             PageKind::Recordings => {
+                if self.views.private.show(
+                    ui,
+                    &self.app_home,
+                    &mut self.player,
+                    self.session.is_running(),
+                ) {
+                    return;
+                }
                 recordings::show(
                     ui,
                     &mut self.views.recordings,
@@ -321,7 +376,35 @@ impl StudioApp {
 
     fn tick_background(&mut self, ctx: &Context) {
         self.handle_tray_and_minimize(ctx);
+        let now = Instant::now();
+        if self.settings.private || self.dot_delivery.is_armed() {
+            self.dot_prompt_until = None;
+            if self.dot_request_pending.swap(false, Ordering::AcqRel) {
+                let _consumed = dot_share_request::take(&self.app_home);
+            }
+        } else if !self.hidden_to_tray
+            && self.dot_request_pending.swap(false, Ordering::AcqRel)
+            && dot_share_request::take(&self.app_home)
+            && self.dot_prompt_until.is_none_or(|until| until <= now)
+        {
+            self.dot_prompt_until = Some(now + Duration::from_secs(30));
+        }
         self.session.poll();
+        let request = self.hotkeys.sync_delivery(
+            &mut self.settings.delivery,
+            !self.settings.private && self.dot_delivery.ready(),
+            self.dot_delivery.is_armed(),
+            self.dot_delivery.arming(),
+        );
+        let mut data = self.session.lock();
+        data.dot_batches.configure(self.settings.delivery);
+        if let Some(enable) = request.filter(|_| !self.settings.private) {
+            self.dot_delivery
+                .popup_request(&mut data.dot_batches, enable);
+        }
+        self.dot_delivery
+            .tick(&mut data.dot_batches, self.settings.private);
+        drop(data);
         self.session.poll_idle_unload(self.model_idle_timeout());
         let overlay = self.hotkeys.overlay_state();
         let overlay_active = matches!(
@@ -360,10 +443,21 @@ impl StudioApp {
             self.views.live.transcript.show_timestamps,
         );
         let current_settings = StudioSettings::from_session(&self.settings);
-        if current_settings != self.saved_studio_settings {
-            match current_settings.save(&self.app_home) {
-                Ok(()) => self.saved_studio_settings = current_settings,
-                Err(error) => tracing::warn!(error = %error, "Failed to save studio settings"),
+        if current_settings == self.saved_studio_settings {
+            self.settings_dirty_since = None;
+        } else {
+            let dirty_since = *self.settings_dirty_since.get_or_insert(now);
+            if now.saturating_duration_since(dirty_since) >= SETTINGS_SAVE_DEBOUNCE {
+                match current_settings.save(&self.app_home) {
+                    Ok(()) => {
+                        self.saved_studio_settings = current_settings;
+                        self.settings_dirty_since = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "Failed to save studio settings");
+                        self.settings_dirty_since = Some(now);
+                    }
+                }
             }
         }
         if self.cancellation.is_cancelled() {
@@ -373,9 +467,52 @@ impl StudioApp {
     }
 }
 
+fn spawn_dot_request_watcher(
+    app_home: AppHome,
+    pending: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    ctx: Context,
+) {
+    if let Err(error) = ThreadBuilder::new()
+        .name("transcriber-dot-request".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if dot_share_request::peek(&app_home) {
+                    pending.store(true, Ordering::Release);
+                    ctx.request_repaint();
+                }
+                for _ in 0..4 {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        })
+    {
+        tracing::warn!(%error, "could not start Dot share-request watcher thread");
+    }
+}
+
+fn studio_header(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(StudioTheme::PANEL)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+    ui.separator();
+}
 impl eframe::App for StudioApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.tick_background(ctx);
+        if self.dot_delivery.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.settings_dirty_since.is_some() {
+            ctx.request_repaint_after(SETTINGS_SAVE_DEBOUNCE);
+        }
         if !self.session.is_running() && self.session.models_loaded() {
             ctx.request_repaint_after(Duration::from_secs(15));
         }
@@ -394,17 +531,38 @@ impl eframe::App for StudioApp {
         drop(data);
         self.handle_shortcuts(&ctx);
 
-        eframe::egui::Panel::top("studio-controls")
-            .frame(
-                Frame::new()
-                    .fill(StudioTheme::PANEL)
-                    .inner_margin(Margin::symmetric(10, 6)),
-            )
-            .show_separator_line(true)
-            .show(ui, |ui| {
-                control_bar::show(ui, &mut self.settings, &mut self.devices, &mut self.session);
-            });
-
+        // The top Panel clips to its previously stored size during resize. A
+        // regular frame measures the wrapped controls before the page takes space.
+        studio_header(ui, |ui| {
+            control_bar::show(ui, &mut self.settings, &mut self.devices, &mut self.session);
+            if !self.settings.private
+                && !self.dot_delivery.is_armed()
+                && self
+                    .dot_prompt_until
+                    .is_some_and(|until| until > Instant::now())
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("A local tool requested Send to Dot. Arm below to allow it.");
+                    if ui.small_button("Dismiss").clicked() {
+                        self.dot_prompt_until = None;
+                    }
+                });
+            }
+            let dot_snapshot = DotBatcherSnapshot::from_batcher(&self.session.lock().dot_batches);
+            let dot_action = self.dot_delivery.show(
+                ui,
+                dot_snapshot,
+                self.settings.private,
+                &mut self.settings.delivery,
+            );
+            let mut data = self.session.lock();
+            data.dot_batches.configure(self.settings.delivery);
+            if let Some(action) = dot_action {
+                self.dot_delivery
+                    .apply_action(&mut data.dot_batches, action);
+            }
+            drop(data);
+        });
         let rail_rect = nav_rail::reserve_rail_strip(ui, self.active_page);
 
         CentralPanel::default()
@@ -430,6 +588,15 @@ impl eframe::App for StudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dot_request_stop.store(true, Ordering::Release);
+        let current_settings = StudioSettings::from_session(&self.settings);
+        if current_settings != self.saved_studio_settings
+            && let Err(error) = current_settings.save(&self.app_home)
+        {
+            tracing::warn!(error = %error, "Failed to save studio settings on exit");
+        }
+        self.dot_delivery
+            .disconnect(&mut self.session.lock().dot_batches);
         self.hotkeys.shutdown();
         self.tray.shutdown();
         self.session.shutdown(Duration::from_secs(2));
@@ -440,6 +607,45 @@ impl eframe::App for StudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_measures_its_new_height_on_the_first_resize_frame() {
+        let ctx = Context::default();
+        let mut heights = Vec::new();
+        for width in [1758.0, 440.0, 1758.0] {
+            let viewport = eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(width, 320.0),
+            );
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                let mut last = None;
+                studio_header(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for _ in 0..12 {
+                            let control = ui.add_sized(
+                                [140.0, 20.0],
+                                eframe::egui::Button::new("Header control"),
+                            );
+                            assert!(ui.clip_rect().contains_rect(control.rect));
+                            last = Some(control.rect);
+                        }
+                    });
+                });
+                let page = ui.label("Main page");
+                assert!(last.unwrap().bottom() < page.rect.top());
+                if heights.len() < 3 {
+                    heights.push(page.rect.top());
+                }
+            });
+            frame.textures_delta.clear();
+        }
+        assert!(heights[1] > heights[0]);
+        assert_eq!(heights[0], heights[2]);
+    }
 
     #[test]
     fn studio_defaults_to_live_view_with_collapsed_rail_and_ipa_enabled() {

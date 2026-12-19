@@ -204,6 +204,12 @@ pub enum LiveTelemetryEvent {
         queued_windows: usize,
         unprocessed_secs: f32,
     },
+    StudioTranscriptOpened {
+        path: PathBuf,
+    },
+    StudioPlaybackUnavailable {
+        message: String,
+    },
     SessionStopped,
 }
 

@@ -28,6 +28,7 @@ use crate::transcription::NativeWhisperBackend;
 use crate::transcription::NativeWhisperConfig;
 use crate::transcription::NativeWhisperReadiness;
 use crate::transcription::RuntimeAssetStatus;
+use crate::ui_egui::win32_window;
 use crate::workflow::ClipAppendReport;
 use crate::workflow::ClipDeleteReport;
 use crate::workflow::ClipMoveReport;
@@ -120,6 +121,7 @@ const INACTIVE: Rgba = Rgba::new(0x81, 0xa9, 0x91, 0xff);
 /// Returns an error when the event loop, Vulkan loader, window surface, or
 /// presentation device cannot be initialized.
 pub fn run(app_home: &AppHome, cache_home: &CacheHome, cuda: CudaWhisperOptions) -> Result<()> {
+    win32_window::detach_standalone_studio_console();
     let event_loop = EventLoop::new().wrap_err("failed to create GUI event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut application =

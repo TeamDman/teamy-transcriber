@@ -40,6 +40,7 @@ struct ControlTelemetry {
     model_failure: Option<String>,
     startup_notice: Option<String>,
     last_error: Option<String>,
+    playback_notice: Option<String>,
 }
 
 impl ControlTelemetry {
@@ -58,6 +59,7 @@ impl ControlTelemetry {
             model_failure,
             startup_notice: data.startup_notice.clone(),
             last_error: data.last_error.clone(),
+            playback_notice: data.playback_notice.clone(),
         }
     }
 }
@@ -75,6 +77,9 @@ pub fn show(
     if let Some(loading) = &telemetry.loading {
         ui.add_space(4.0);
         show_loading_strip(ui, loading, telemetry.session, telemetry.queued_windows);
+    }
+    if let Some(notice) = &telemetry.playback_notice {
+        ui.colored_label(StudioTheme::WARNING, notice);
     }
     if let Some(error) = &telemetry.last_error {
         ui.add_space(4.0);
@@ -97,7 +102,14 @@ fn show_session_controls(
     telemetry: &ControlTelemetry,
 ) {
     ui.horizontal_wrapped(|ui| {
+        let previous = (settings.computer_audio, settings.playback.clone());
         show_device_selectors(ui, settings, devices);
+        if previous != (settings.computer_audio, settings.playback.clone()) {
+            session.apply_playback(settings);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        show_transport_controls(ui, settings, session, telemetry);
         ui.separator();
         ComboBox::from_id_salt("studio-mode")
             .width(150.0)
@@ -107,9 +119,9 @@ fn show_session_controls(
                     ui.selectable_value(&mut settings.mode, mode, mode.label());
                 }
             });
-        ui.checkbox(&mut settings.keep_recording, "Keep recordings");
+        ui.add_enabled_ui(!session.is_running(), |ui| {ui.checkbox(&mut settings.keep_recording, "Keep recordings");});
         ui.checkbox(&mut settings.listen_only_in_overlay, "Overlay only").on_hover_text(
-            "Privacy mode: the microphone opens only while the dictation overlay is active. Models stay warm for the idle cooldown.",
+            "The microphone opens only while the dictation overlay is active. Models stay warm for the idle cooldown.",
         );
         ComboBox::from_id_salt("studio-model-cooldown")
             .width(74.0)
@@ -125,8 +137,6 @@ fn show_session_controls(
             })
             .response
             .on_hover_text("Unload models after this much idle time while the microphone is stopped");
-        ui.separator();
-        show_transport_controls(ui, settings, session, telemetry);
     });
 }
 
@@ -140,10 +150,18 @@ fn show_transcript_controls(
     let mut error = ui.data(|data| data.get_temp::<String>(id));
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!running, |ui| {
+            ui.checkbox(&mut settings.private, "Private")
+                .on_hover_text("Separate unencrypted storage. See Recordings → Private.");
             ui.checkbox(&mut settings.keep_transcripts, "Keep transcripts")
-                .on_hover_text("Save a live transcript journal independently of Keep recordings. Monitor mode does not produce transcripts.");
+                .on_hover_text("Save text independently of audio. Unavailable in Monitor mode.");
+            if settings.private {
+                ui.label("private/transcripts");
+                return;
+            }
             let mut use_default = settings.transcript_directory == TranscriptDirectory::Default;
-            let changed = ui.checkbox(&mut use_default, "Use default folder").changed();
+            let changed = ui
+                .checkbox(&mut use_default, "Use default folder")
+                .changed();
             if changed && use_default {
                 settings.transcript_directory = TranscriptDirectory::Default;
                 error = None;
@@ -151,7 +169,9 @@ fn show_transcript_controls(
             let browse = ui.button("Browse…");
             let browse = match &settings.transcript_directory {
                 TranscriptDirectory::Default => browse,
-                TranscriptDirectory::Custom(path) => browse.on_hover_text(path.display().to_string()),
+                TranscriptDirectory::Custom(path) => {
+                    browse.on_hover_text(path.display().to_string())
+                }
             };
             if (changed && !use_default) || browse.clicked() {
                 let mut dialog = rfd::FileDialog::new();
@@ -166,16 +186,33 @@ fn show_transcript_controls(
         });
         if ui.button("Open transcript folder").clicked() {
             error = session
-                .transcript_directory(&settings.transcript_directory)
+                .transcript_directory(settings)
                 .and_then(|path| {
-                    open::that_detached(path).map_err(|error| format!("Could not open folder: {error}"))
+                    open::that_detached(path)
+                        .map_err(|error| format!("Could not open folder: {error}"))
                 })
                 .err();
         }
-        if running {
-            ui.label("Stop the session to change transcript settings.");
-        }
     });
+    show_active_transcript_actions(ui, session, &mut error);
+    if settings.computer_audio {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                ui.label("Mic");
+                ui.add(
+                    eframe::egui::TextEdit::singleline(&mut settings.mic_label)
+                        .hint_text("Mic")
+                        .desired_width(90.),
+                );
+                ui.label("System");
+                ui.add(
+                    eframe::egui::TextEdit::singleline(&mut settings.system_label)
+                        .hint_text("System")
+                        .desired_width(90.),
+                );
+            });
+        });
+    }
     if let Some(message) = &error {
         ui.colored_label(StudioTheme::DANGER, message);
     }
@@ -186,6 +223,92 @@ fn show_transcript_controls(
             data.remove::<String>(id);
         }
     });
+}
+
+fn show_active_transcript_actions(
+    ui: &mut Ui,
+    session: &SessionController,
+    error: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let active = session.lock().active_transcript.clone();
+        let has_file = active.is_some();
+        let copy = ui.add_enabled(
+            has_file,
+            eframe::egui::Button::new("Copy active transcript path"),
+        );
+        if copy.clicked()
+            && let Some(path) = &active
+        {
+            ui.ctx().copy_text(path.display().to_string());
+            *error = None;
+        }
+        let open = ui.add_enabled(
+            has_file,
+            eframe::egui::Button::new("Open active transcript in VS Code"),
+        );
+        if open.clicked()
+            && let Some(path) = &active
+        {
+            *error = open_in_vs_code(path).err();
+        }
+        if !has_file {
+            ui.label("No active transcript file");
+        }
+    });
+}
+
+fn open_in_vs_code(path: &std::path::Path) -> Result<(), String> {
+    use std::env;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    if !path.is_file() {
+        return Err("The active transcript file is no longer available.".into());
+    }
+    #[cfg(windows)]
+    {
+        let candidates = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(env::var_os)
+            .flat_map(|root| {
+                let dir = PathBuf::from(root);
+                [
+                    dir.join("Programs/Microsoft VS Code/Code.exe"),
+                    dir.join("Microsoft VS Code/Code.exe"),
+                ]
+            })
+            .find(|exe| exe.is_file());
+        if let Some(executable) = candidates {
+            return Command::new(executable)
+                .arg("--reuse-window")
+                .arg(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| format!("Could not open VS Code: {error}"));
+        }
+        // Fall back to `code.cmd` or `Code.exe` resolved from PATH (covers Scoop/custom installs).
+        for fallback in ["code.cmd", "Code.exe"] {
+            if Command::new(fallback)
+                .arg("--reuse-window")
+                .arg(path)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err("Could not open VS Code (neither standard install path nor code.cmd/Code.exe on PATH was found).".into())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("code")
+            .arg("--reuse-window")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Could not open VS Code: {error}"))
+    }
 }
 
 fn show_device_selectors(

@@ -1,17 +1,21 @@
 //! Persisted studio privacy and model-cooldown preferences.
+
 use super::session::DEFAULT_MODEL_IDLE_UNLOAD_MINUTES;
 use super::session::SessionSettings;
 use super::transcript_directory::TranscriptDirectory;
 use crate::paths::AppHome;
+use crate::transcript_batcher::DeliveryOptions;
 use eyre::Context;
 use eyre::Result;
 use eyre::eyre;
 use facet::Facet;
 use facet_json::RawJson;
+use std::fs;
 use std::io::ErrorKind;
+use uuid::Uuid;
 
 const SETTINGS_FILE: &str = "studio-settings.json";
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Facet)]
 struct VersionHeader {
@@ -28,30 +32,62 @@ struct StudioSettingsV1 {
 }
 
 #[derive(Facet)]
-#[facet(deny_unknown_fields)]
 struct StudioSettingsV2 {
+    #[facet(default)]
+    delivery: DeliveryOptions,
     schema_version: u32,
     listen_only_in_overlay: bool,
     model_idle_unload_minutes: u32,
     keep_transcripts: bool,
     transcript_directory: TranscriptDirectory,
+    #[facet(default)]
+    private: bool,
+    #[facet(default)]
+    mic_label: String,
+    #[facet(default)]
+    system_label: String,
+}
+
+#[derive(Facet)]
+struct StudioSettingsV3 {
+    schema_version: u32,
+    #[facet(default)]
+    delivery: DeliveryOptions,
+    listen_only_in_overlay: bool,
+    model_idle_unload_minutes: u32,
+    keep_transcripts: bool,
+    transcript_directory: TranscriptDirectory,
+    #[facet(default)]
+    private: bool,
+    #[facet(default)]
+    mic_label: String,
+    #[facet(default)]
+    system_label: String,
 }
 
 /// Studio preferences that survive a restart.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StudioSettings {
+    pub delivery: DeliveryOptions,
     pub listen_only_in_overlay: bool,
     pub model_idle_unload_minutes: u32,
     pub keep_transcripts: bool,
+    pub private: bool,
+    pub mic_label: String,
+    pub system_label: String,
     pub transcript_directory: TranscriptDirectory,
 }
 
 impl Default for StudioSettings {
     fn default() -> Self {
         Self {
+            delivery: DeliveryOptions::default(),
             listen_only_in_overlay: false,
             model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
             keep_transcripts: false,
+            private: false,
+            mic_label: String::new(),
+            system_label: String::new(),
             transcript_directory: TranscriptDirectory::default(),
         }
     }
@@ -65,7 +101,7 @@ impl StudioSettings {
     /// Returns an error when the file exists but cannot be read or decoded.
     pub fn load(app_home: &AppHome) -> Result<Self> {
         let path = app_home.file_path(SETTINGS_FILE);
-        match std::fs::read(&path) {
+        match fs::read(&path) {
             Ok(bytes) => Self::decode(&bytes)
                 .wrap_err_with(|| format!("invalid studio settings at {}", path.display())),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
@@ -81,34 +117,43 @@ impl StudioSettings {
     pub fn save(&self, app_home: &AppHome) -> Result<()> {
         let encoded = self.encode()?;
         app_home.ensure_dir()?;
-        let temporary =
-            app_home.file_path(&format!(".studio-settings-{}.tmp", uuid::Uuid::new_v4()));
+        let temporary = app_home.file_path(&format!(".studio-settings-{}.tmp", Uuid::new_v4()));
         let result: Result<()> = (|| {
-            std::fs::write(&temporary, encoded)?;
-            std::fs::rename(&temporary, app_home.file_path(SETTINGS_FILE))?;
+            fs::write(&temporary, encoded)?;
+            fs::rename(&temporary, app_home.file_path(SETTINGS_FILE))?;
             Ok(())
         })();
         if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+            let _cleanup = fs::remove_file(&temporary);
         }
         result.wrap_err("saving studio settings")
     }
 
     /// Apply persisted values to live session settings.
     pub fn apply_to(&self, settings: &mut SessionSettings) {
+        settings.delivery = self.delivery;
         settings.listen_only_in_overlay = self.listen_only_in_overlay;
         settings.model_idle_unload_minutes = self.model_idle_unload_minutes;
         settings.keep_transcripts = self.keep_transcripts;
-        settings.transcript_directory = self.transcript_directory.clone();
+        settings.private = self.private;
+        settings.mic_label.clone_from(&self.mic_label);
+        settings.system_label.clone_from(&self.system_label);
+        settings
+            .transcript_directory
+            .clone_from(&self.transcript_directory);
     }
 
     /// Capture the persisted subset of live session settings.
     #[must_use]
     pub fn from_session(settings: &SessionSettings) -> Self {
         Self {
+            delivery: settings.delivery.normalized(),
             listen_only_in_overlay: settings.listen_only_in_overlay,
             model_idle_unload_minutes: settings.model_idle_unload_minutes,
             keep_transcripts: settings.keep_transcripts,
+            private: settings.private,
+            mic_label: settings.mic_label.clone(),
+            system_label: settings.system_label.clone(),
             transcript_directory: settings.transcript_directory.clone(),
         }
     }
@@ -130,12 +175,29 @@ impl StudioSettings {
                     ..Self::default()
                 })
             }
-            CURRENT_SCHEMA_VERSION => {
+            2 => {
                 let parsed: StudioSettingsV2 = facet_json::from_slice(bytes)?;
                 Ok(Self {
                     listen_only_in_overlay: parsed.listen_only_in_overlay,
                     model_idle_unload_minutes: parsed.model_idle_unload_minutes,
+                    delivery: parsed.delivery.normalized(),
                     keep_transcripts: parsed.keep_transcripts,
+                    private: parsed.private,
+                    mic_label: parsed.mic_label,
+                    system_label: parsed.system_label,
+                    transcript_directory: parsed.transcript_directory,
+                })
+            }
+            CURRENT_SCHEMA_VERSION => {
+                let parsed: StudioSettingsV3 = facet_json::from_slice(bytes)?;
+                Ok(Self {
+                    listen_only_in_overlay: parsed.listen_only_in_overlay,
+                    model_idle_unload_minutes: parsed.model_idle_unload_minutes,
+                    delivery: parsed.delivery.normalized(),
+                    keep_transcripts: parsed.keep_transcripts,
+                    private: parsed.private,
+                    mic_label: parsed.mic_label,
+                    system_label: parsed.system_label,
                     transcript_directory: parsed.transcript_directory,
                 })
             }
@@ -146,11 +208,15 @@ impl StudioSettings {
     }
 
     fn encode(&self) -> Result<String> {
-        Ok(facet_json::to_string_pretty(&StudioSettingsV2 {
+        Ok(facet_json::to_string_pretty(&StudioSettingsV3 {
             schema_version: CURRENT_SCHEMA_VERSION,
+            delivery: self.delivery.normalized(),
             listen_only_in_overlay: self.listen_only_in_overlay,
             model_idle_unload_minutes: self.model_idle_unload_minutes,
             keep_transcripts: self.keep_transcripts,
+            private: self.private,
+            mic_label: self.mic_label.clone(),
+            system_label: self.system_label.clone(),
             transcript_directory: self.transcript_directory.clone(),
         })?)
     }
@@ -159,17 +225,27 @@ impl StudioSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     #[test]
     fn round_trips_privacy_and_cooldown_preferences() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("studio-settings-{}", uuid::Uuid::new_v4()));
+        let root = env::temp_dir().join(format!("studio-settings-{}", Uuid::new_v4()));
         let app_home = AppHome(root.clone());
         assert_eq!(StudioSettings::load(&app_home)?, StudioSettings::default());
 
         let expected = StudioSettings {
+            delivery: DeliveryOptions {
+                continuous: true,
+                paste_on_close: false,
+                quiet_secs: 7,
+                ..DeliveryOptions::default()
+            },
             listen_only_in_overlay: true,
             model_idle_unload_minutes: 30,
             keep_transcripts: true,
+            private: true,
+            mic_label: "Me".into(),
+            system_label: "Them".into(),
             transcript_directory: TranscriptDirectory::Custom(root.clone()),
         };
         expected.save(&app_home)?;
@@ -181,32 +257,39 @@ mod tests {
         assert_eq!(session.model_idle_unload_minutes, 30);
         assert_eq!(StudioSettings::from_session(&session), expected);
 
-        let _ = std::fs::remove_dir_all(root);
+        let _cleanup = fs::remove_dir_all(root);
         Ok(())
     }
 
     #[test]
-    fn migrates_v1_without_enabling_transcript_capture() -> Result<()> {
-        let settings = StudioSettings::decode(
+    fn migrates_v1_and_v2_without_enabling_transcript_capture() -> Result<()> {
+        let v1 = StudioSettings::decode(
             br#"{"schema_version":1,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
         )?;
-        assert!(settings.listen_only_in_overlay);
-        assert_eq!(settings.model_idle_unload_minutes, 15);
-        assert!(!settings.keep_transcripts);
-        assert_eq!(settings.transcript_directory, TranscriptDirectory::Default);
+        assert!(v1.listen_only_in_overlay);
+        assert_eq!(v1.model_idle_unload_minutes, 15);
+        assert!(!v1.keep_transcripts);
+        assert_eq!(v1.transcript_directory, TranscriptDirectory::Default);
+
+        let v2 = StudioSettings::decode(
+            br#"{"schema_version":2,"listen_only_in_overlay":false,"model_idle_unload_minutes":10,"keep_transcripts":true,"transcript_directory":"Default","private":true,"mic_label":"Speaker A"}"#,
+        )?;
+        assert!(v2.keep_transcripts);
+        assert!(v2.private);
+        assert_eq!(v2.mic_label, "Speaker A");
         Ok(())
     }
 
     #[test]
     fn rejects_unknown_schema_versions() {
         let error = StudioSettings::decode(
-            br#"{"schema_version":3,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
+            br#"{"schema_version":99,"listen_only_in_overlay":true,"model_idle_unload_minutes":15}"#,
         )
         .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("unsupported studio settings schema_version 3")
+                .contains("unsupported studio settings schema_version 99")
         );
     }
 }

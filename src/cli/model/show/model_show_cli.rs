@@ -20,7 +20,11 @@ pub struct ModelShowReport {
 
 /// Show the local model directory without downloading or modifying it.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
-pub struct ModelShowArgs;
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "CTMP TypeGraph exports braced empty structs as Thing::Record as required by host invocation"
+)]
+pub struct ModelShowArgs {}
 
 cloud_terrastodon_registry::register_thing!(ModelShowArgs);
 cloud_terrastodon_registry::register_operation!(ModelShowArgs, provider);
@@ -36,7 +40,9 @@ impl cloud_terrastodon_registry::ProviderOperation for ModelShowArgs {
     }
 
     fn subspace_spec(_: Self::Subspace) -> cloud_terrastodon_registry::ActionSubspaceSpec {
-        cloud_terrastodon_registry::ActionSubspaceSpec::leaf(&[cloud_terrastodon_registry::Effect::Read])
+        cloud_terrastodon_registry::ActionSubspaceSpec::leaf(&[
+            cloud_terrastodon_registry::Effect::Read,
+        ])
     }
 
     fn invoke<'a>(
@@ -44,7 +50,7 @@ impl cloud_terrastodon_registry::ProviderOperation for ModelShowArgs {
         service: &'a Self::Service,
         _scope: &'a teamy_cancellation::CancellationScope,
     ) -> cloud_terrastodon_registry::ExecutionFuture<'a, Self::Output> {
-        Box::pin(async move { self.report(&service.0, &service.1) })
+        Box::pin(async move { Self::report(&service.0, &service.1) })
     }
 }
 
@@ -58,20 +64,23 @@ impl ModelShowArgs {
         reason = "command invoke methods share the async CLI dispatch shape"
     )]
     pub async fn invoke(self, app_home: &AppHome, cache_home: &CacheHome) -> Result<CliOutput> {
-        Ok(CliOutput::facet(self.report(app_home, cache_home)?, Some(Duration::from_secs(5))))
+        Ok(CliOutput::facet(
+            Self::report(app_home, cache_home)?,
+            Some(Duration::from_secs(5)),
+        ))
     }
 
-    fn report(self, app_home: &AppHome, cache_home: &CacheHome) -> Result<ModelShowReport> {
+    fn report(app_home: &AppHome, cache_home: &CacheHome) -> Result<ModelShowReport> {
         let model_home = WhisperModelDir::resolve(app_home, cache_home)?;
         let inventory = LocalModelInventory::inspect(model_home)?;
 
         Ok(ModelShowReport {
-                path: inventory.root.display().to_string(),
-                exists: inventory.exists,
-                file_count: inventory.file_count,
-                download_policy: format!(
-                    "download explicitly with hf download {DEFAULT_REPOSITORY} --revision {DEFAULT_REVISION} --quiet; then run teamy-transcriber model prepare"
-                ),
+            path: inventory.root.display().to_string(),
+            exists: inventory.exists,
+            file_count: inventory.file_count,
+            download_policy: format!(
+                "download explicitly with hf download {DEFAULT_REPOSITORY} --revision {DEFAULT_REVISION} --quiet; then run teamy-transcriber model prepare"
+            ),
         })
     }
 }

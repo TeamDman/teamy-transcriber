@@ -346,6 +346,24 @@ pub fn show(
     app_home: &AppHome,
     player: &mut AudioPlayer,
 ) {
+    render(ui, state, app_home, player, true);
+}
+
+pub(super) fn show_without_clear(
+    ui: &mut Ui,
+    state: &mut RecordingsViewState,
+    app_home: &AppHome,
+    player: &mut AudioPlayer,
+) {
+    render(ui, state, app_home, player, false);
+}
+fn render(
+    ui: &mut Ui,
+    state: &mut RecordingsViewState,
+    app_home: &AppHome,
+    player: &mut AudioPlayer,
+    allow_clear: bool,
+) {
     state.poll_scan();
     state.poll_delete(app_home);
     if !state.scanned && !state.is_deleting() {
@@ -354,7 +372,7 @@ pub fn show(
     if state.is_scanning() || state.is_deleting() {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
-    show_toolbar(ui, state, app_home);
+    show_toolbar(ui, state, app_home, allow_clear);
     show_clear_confirmation(ui, state, app_home, player);
     if let Some(error) = &state.error {
         ui.add_space(4.0);
@@ -377,7 +395,12 @@ pub fn show(
     show_recordings_table(ui, &state.entries, player);
 }
 
-fn show_toolbar(ui: &mut Ui, state: &mut RecordingsViewState, app_home: &AppHome) {
+fn show_toolbar(
+    ui: &mut Ui,
+    state: &mut RecordingsViewState,
+    app_home: &AppHome,
+    allow_clear: bool,
+) {
     let scanning = state.is_scanning();
     let deleting = state.is_deleting();
     let busy = scanning || deleting;
@@ -452,6 +475,9 @@ fn show_toolbar(ui: &mut Ui, state: &mut RecordingsViewState, app_home: &AppHome
             }
         }
         ui.with_layout(slot_rtl(), |ui| {
+            if !allow_clear {
+                return;
+            }
             let can_clear = !deleting && has_clearable;
             if ui
                 .add_enabled(

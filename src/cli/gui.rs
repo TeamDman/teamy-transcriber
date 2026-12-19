@@ -15,6 +15,11 @@ pub struct GuiArgs {
     #[facet(args::named, default)]
     #[arbitrary(default)]
     pub legacy_vulkan: bool,
+
+    /// Open Studio with all live capture disabled for this launch only.
+    #[facet(args::named, default)]
+    #[arbitrary(default)]
+    pub no_capture: bool,
 }
 
 impl GuiArgs {
@@ -33,11 +38,21 @@ impl GuiArgs {
         cache_home: &CacheHome,
         cancellation: &CancellationScope,
     ) -> Result<CliOutput> {
+        eyre::ensure!(
+            !(self.no_capture && self.legacy_vulkan),
+            "--no-capture requires Studio"
+        );
         let cuda = resolve_cuda_whisper_options()?;
         if self.legacy_vulkan {
             crate::gui::run(app_home, cache_home, cuda)?;
         } else {
-            crate::ui_egui::run(app_home, cache_home, cuda, cancellation)?;
+            crate::ui_egui::run_with_capture(
+                app_home,
+                cache_home,
+                cuda,
+                cancellation,
+                !self.no_capture,
+            )?;
         }
         Ok(CliOutput::none(
             None, /* User-interactive desktop lifetime. */

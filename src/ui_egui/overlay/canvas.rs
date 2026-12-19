@@ -7,6 +7,7 @@
 
 use crate::ui_egui::fonts;
 use crate::ui_egui::hotkeys::OverlayPhase;
+use crate::ui_egui::hotkeys::OverlayState;
 use crate::ui_egui::session::WaveformBin;
 use crate::ui_egui::theme::StudioTheme;
 use eframe::egui::Color32;
@@ -19,7 +20,7 @@ use std::time::Instant;
 
 /// Logical dimensions of the floating card itself (excluding outer drop-shadow margin).
 pub(crate) const CARD_LOGICAL_WIDTH: f32 = 384.0;
-pub(crate) const CARD_LOGICAL_HEIGHT: f32 = 178.0;
+pub(crate) const CARD_LOGICAL_HEIGHT: f32 = 214.0;
 /// Outer shadow padding on every edge of the layered surface.
 pub(crate) const SHADOW_MARGIN_LOGICAL: f32 = 10.0;
 /// Total logical dimensions of the layered overlay surface.
@@ -59,6 +60,7 @@ pub(crate) struct OverlayFrameInput {
     pub transcript: String,
     pub now: Instant,
     pub close_hovered: bool,
+    pub controls: OverlayState,
 }
 
 /// Rendered premultiplied-BGRA32 frame and interactive hit targets.
@@ -70,6 +72,7 @@ pub(crate) struct OverlayFrameOutput {
     pub bgra: Vec<u8>,
     /// Hit rectangle for the `×` dismiss button.
     pub close_rect: PixelRect,
+    pub buttons: [PixelRect; 4],
 }
 
 struct CachedGlyph {
@@ -193,16 +196,111 @@ impl OverlayRenderer {
         draw_waveform_well(&mut surface, input, inner_x, wave_y, inner_w, wave_h, scale);
 
         let text_y = wave_y + wave_h + 7.0 * scale;
-        let text_bottom = card_y + card_h - pad_y;
+        let text_bottom = card_y + card_h - pad_y - 36.0 * scale;
         let text_h = (text_bottom - text_y).max(16.0);
         self.draw_transcript(&mut surface, input, inner_x, text_y, inner_w, text_h, scale);
 
+        let buttons = self.draw_controls(
+            &mut surface,
+            input,
+            inner_x,
+            text_bottom + 8.0 * scale,
+            scale,
+            accent_highlight,
+        );
         OverlayFrameOutput {
             width,
             height,
             bgra,
             close_rect,
+            buttons,
         }
+    }
+
+    fn draw_controls(
+        &mut self,
+        surface: &mut PremulSurface<'_>,
+        input: &OverlayFrameInput,
+        start_x: f32,
+        y: f32,
+        scale: f32,
+        accent_highlight: Color32,
+    ) -> [PixelRect; 4] {
+        let state = &input.controls;
+        let mut buttons = [PixelRect::default(); 4];
+        let mut x = start_x;
+        let h = 25.0 * scale;
+        let armed = if state.dot_arming {
+            "Arming…"
+        } else if state.dot_armed {
+            "Dot on"
+        } else {
+            "Send to Dot"
+        };
+        let dot_available = state.dot_ready || state.dot_armed;
+        for (i, (label, selected, width)) in [
+            ("Paste on close", state.delivery.paste_on_close, 103.0),
+            (armed, state.dot_armed, 86.0),
+            ("On close", !state.delivery.continuous, 67.0),
+            ("Continuous", state.delivery.continuous, 89.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let enabled = input.phase == OverlayPhase::Listening && (i == 0 || dot_available);
+            let w = width * scale;
+            let fill = if selected {
+                if i == 1 {
+                    StudioTheme::WARNING
+                } else {
+                    accent_highlight
+                }
+            } else {
+                StudioTheme::PANEL_ALT
+            };
+            surface.fill_rounded_rect(
+                x,
+                y,
+                w,
+                h,
+                5.0 * scale,
+                fill,
+                if selected { 232 } else { 214 },
+            );
+            let size = 11.5 * scale;
+            let offset = (w - self.measure_text(label, size)) * 0.5;
+            self.draw_text(
+                surface,
+                label,
+                x + offset,
+                y + h * 0.5 + size * 0.34,
+                size,
+                if !enabled {
+                    StudioTheme::MUTED
+                } else if selected {
+                    StudioTheme::BG
+                } else {
+                    StudioTheme::TEXT
+                },
+                255,
+            );
+            if enabled {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bounded overlay button pixel coordinates fit in i32"
+                )]
+                {
+                    buttons[i] = PixelRect {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                        width: w.round() as i32,
+                        height: h.round() as i32,
+                    };
+                }
+            }
+            x += w + 5.0 * scale;
+        }
+        buttons
     }
 
     #[expect(
@@ -294,7 +392,7 @@ impl OverlayRenderer {
         );
 
         if input.phase == OverlayPhase::Listening && !input.hotkey_label.is_empty() {
-            let hint = format!("{} to paste", input.hotkey_label);
+            let hint = format!("{} to finish", input.hotkey_label);
             let hint_size = 11.0 * scale;
             let hint_w = self.measure_text(&hint, hint_size);
             let hint_x = (close_x - 8.0 * scale - hint_w).max(text_x + 74.0 * scale);
@@ -1012,6 +1110,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connected_popup_controls_have_separate_targets_at_common_scales() {
+        let mut renderer = OverlayRenderer::new();
+        let mut input = OverlayFrameInput {
+            phase: OverlayPhase::Listening,
+            hotkey_label: "F23".into(),
+            accent_color: StudioTheme::ACCENT,
+            speech_active: false,
+            vad_probability: None,
+            waveform_bins: Vec::new(),
+            transcript: "Synthetic dictation".into(),
+            now: Instant::now(),
+            close_hovered: false,
+            controls: OverlayState::default(),
+        };
+        input.controls.dot_ready = true;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let frame = renderer.render(&input, scale);
+            let mut previous = 0;
+            for hit in frame.buttons {
+                assert!(hit.x > previous && hit.width > 0 && hit.height > 0);
+                previous = hit.x + hit.width;
+                assert!(previous < frame.width.cast_signed());
+                assert!(hit.y > frame.close_rect.y + frame.close_rect.height);
+                assert!(hit.y + hit.height < frame.height.cast_signed());
+                assert!(hit.contains(hit.x + hit.width / 2, hit.y + hit.height / 2));
+            }
+        }
+        input.phase = OverlayPhase::Finishing;
+        assert_eq!(
+            renderer.render(&input, 1.0).buttons,
+            [PixelRect::default(); 4]
+        );
+    }
+
+    #[test]
     fn renders_translucent_rounded_card_with_valid_premultiplied_alpha() {
         let mut renderer = OverlayRenderer::new();
         let now = Instant::now();
@@ -1034,6 +1167,7 @@ mod tests {
                 waveform_bins: bins,
                 transcript: "Check one, two.\n  /tʰʃɛkwəntʰu/".to_owned(),
                 now,
+                controls: OverlayState::default(),
                 close_hovered: false,
             },
             1.25,
@@ -1055,5 +1189,7 @@ mod tests {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
         assert!(frame.close_rect.width > 10 && frame.close_rect.height > 10);
+        assert!(frame.buttons[0].width > 0 && frame.buttons[1].width == 0);
+        assert!(frame.buttons[3].x + frame.buttons[3].width < frame.width.cast_signed());
     }
 }

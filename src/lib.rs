@@ -3,7 +3,11 @@
 
 pub mod capture;
 pub mod cli;
+#[cfg(feature = "ctmp-provider")]
+mod ctmp_provider;
 pub mod domain;
+mod dot_bridge;
+mod dot_share_request;
 mod elapsed_duration;
 pub mod gui;
 pub mod live_microphone;
@@ -16,6 +20,7 @@ pub mod presentation;
 mod recording_cleanup;
 pub mod storage;
 pub mod transcript;
+pub mod transcript_batcher;
 pub mod transcription;
 pub mod ui_egui;
 pub mod verify;
@@ -74,36 +79,16 @@ fn version() -> String {
 ///
 /// Panics if the CLI schema is invalid (should never happen with correct code).
 pub fn main() -> eyre::Result<()> {
-    if matches!(
-        std::env::args_os()
-            .nth(1)
-            .as_deref()
-            .and_then(|arg| arg.to_str()),
-        Some("--ctmp-export" | "--ctmp-call")
-    ) {
-        return cloud_terrastodon_ctmp_vox::dispatch::<Cli>(
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION"),
-            "transcriber",
-            &["microphone", "transcribe"],
-            true,
-            |leaf| {
-                leaf.description = Some("Stream microphone transcripts until cancelled or --duration-ms elapses.".into());
-            },
-            |args, token, events| {
-                tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).try_init().ok();
-                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                let parsed = figue::from_slice::<
-                    cli::microphone::transcribe::MicrophoneTranscribeArgs,
-                >(&args)
-                .into_result()
-                .map_err(|error| {
-                    eyre::eyre!("Invalid MicrophoneTranscribeArgs arguments: {error:?}")
-                })?
-                .get();
-                token.with_scope(|scope| parsed.stream(&scope,events))
-            },
-        );
+    #[cfg(feature = "ctmp-provider")]
+    if let Some(flag) = std::env::args_os()
+        .nth(1)
+        .and_then(|value| value.into_string().ok())
+        && matches!(
+            flag.as_str(),
+            "--ctmp-export" | "--ctmp-serve" | "--ctmp-call"
+        )
+    {
+        return crate::ctmp_provider::run(&flag);
     }
     // Install color_eyre for better error reports
     color_eyre::install()?;
@@ -148,11 +133,11 @@ pub fn main() -> eyre::Result<()> {
     // For live transcription cancellation stops the producers; the
     // consumer must finish queued audio and return success after draining.
     let drains_capture = matches!(cli.command.as_ref(), Some(Command::Microphone(args))
-        if matches!(&args.command, MicrophoneCommand::Transcribe(_)))
+    if matches!(&args.command, MicrophoneCommand::Transcribe(_)))
         || matches!(cli.command.as_ref(), Some(Command::Playback(args))
-            if matches!(&args.command, PlaybackCommand::Transcribe(_)))
+    if matches!(&args.command, PlaybackCommand::Transcribe(_)))
         || matches!(cli.command.as_ref(), Some(Command::Transcript(args))
-            if matches!(&args.command, TranscriptCommand::Live(_)));
+    if matches!(&args.command, TranscriptCommand::Live(_)));
     if drains_capture
         && cli
             .global_args
@@ -206,12 +191,28 @@ mod tests {
     }
 
     #[test]
+    fn gui_subcommand_parses_with_capture_disabled() {
+        let cli: Cli = figue::from_slice(&["gui", "--no-capture"])
+            .into_result()
+            .unwrap()
+            .value;
+        assert!(matches!(
+            cli.command,
+            Some(Command::Gui(GuiArgs {
+                legacy_vulkan: false,
+                no_capture: true,
+            }))
+        ));
+    }
+
+    #[test]
     fn gui_subcommand_parses_with_and_without_the_legacy_flag() {
         let cli: Cli = figue::from_slice(&["gui"]).into_result().unwrap().value;
         assert_eq!(
             cli.command,
             Some(Command::Gui(GuiArgs {
-                legacy_vulkan: false
+                legacy_vulkan: false,
+                no_capture: false
             }))
         );
         let cli: Cli = figue::from_slice(&["gui", "--legacy-vulkan"])
@@ -221,7 +222,8 @@ mod tests {
         assert_eq!(
             cli.command,
             Some(Command::Gui(GuiArgs {
-                legacy_vulkan: true
+                legacy_vulkan: true,
+                no_capture: false
             }))
         );
     }

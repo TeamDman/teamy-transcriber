@@ -360,6 +360,24 @@ mod platform {
 
 pub(crate) use platform::WindowDpiGuard;
 
+/// Detach an Explorer-created standalone console window while preserving any shared terminal.
+pub(crate) fn detach_standalone_studio_console() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::FreeConsole;
+        use windows::Win32::System::Console::GetConsoleProcessList;
+
+        let mut processes = [0; 2];
+        // SAFETY: The slice is writable for two process IDs. If more processes
+        // share the console, Windows returns the required length instead.
+        let count = unsafe { GetConsoleProcessList(&mut processes) };
+        if count == 1 && processes[0] == std::process::id() {
+            // SAFETY: This only detaches the current process from a console created solely for it.
+            let _ = unsafe { FreeConsole() };
+        }
+    }
+}
+
 /// Install the platform multi-monitor DPI guard on the root window when supported.
 #[must_use]
 pub(crate) fn install_dpi_guard(

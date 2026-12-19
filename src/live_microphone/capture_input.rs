@@ -18,6 +18,7 @@ type Capture<'a> = dyn FnOnce(
 
 pub struct CaptureInput<'a> {
     pub(super) source: LiveAudioSource,
+    pub(super) playback_control: Option<std::sync::Arc<super::PlaybackControl>>,
     pub(super) capture: Box<Capture<'a>>,
 }
 
@@ -32,7 +33,11 @@ impl std::fmt::Debug for CaptureInput<'_> {
 
 impl<'a> CaptureInput<'a> {
     fn from_capture(source: LiveAudioSource, capture: Box<Capture<'a>>) -> Self {
-        Self { source, capture }
+        Self {
+            source,
+            capture,
+            playback_control: None,
+        }
     }
 
     #[cfg(test)]
@@ -48,6 +53,11 @@ impl<'a> CaptureInput<'a> {
 }
 
 impl CaptureInput<'static> {
+    pub(crate) fn switchable_playback(control: std::sync::Arc<super::PlaybackControl>) -> Self {
+        let mut input = Self::device(LiveAudioSource::Playback, None, None);
+        input.playback_control = Some(control);
+        input
+    }
     pub(crate) fn device(
         source: LiveAudioSource,
         endpoint_id: Option<String>,

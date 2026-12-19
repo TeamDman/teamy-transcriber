@@ -1,5 +1,6 @@
 //! Persist bounded audio windows, transcribe concurrently, and drain on capture stop.
 use crate::capture::LiveAudioSource;
+use crate::capture::live as live_capture;
 use crate::domain::AppState;
 use crate::domain::AssetKind;
 use crate::domain::Command;
@@ -48,6 +49,7 @@ use teamy_whisper_native::CudaDeviceIndex;
 
 mod capture_input;
 mod endpoint;
+mod playback_control;
 mod saved_window;
 mod studio_transcript_file;
 pub mod telemetry;
@@ -58,6 +60,8 @@ mod transcript_text;
 mod transcription_options;
 
 pub(crate) use capture_input::CaptureInput;
+pub(crate) use playback_control::PlaybackControl;
+pub(crate) use playback_control::PlaybackSelection;
 use saved_window::SavedWindow;
 use studio_transcript_file::StudioTranscriptFile;
 pub use telemetry::LiveTelemetryEvent;
@@ -409,7 +413,14 @@ pub fn run_live_session_with_cache(
     model_cache: Option<&LiveModelCache>,
 ) -> Result<()> {
     let telemetry = options.telemetry.as_ref();
-    let show_source = captures.len() > 1;
+    let playback_control = captures
+        .iter()
+        .find_map(|capture| capture.playback_control.as_ref().map(Arc::clone));
+    let static_multi_source = captures
+        .iter()
+        .filter(|capture| capture.playback_control.is_none())
+        .count()
+        > 1;
     let persist_windows = !recognition.is_monitor_only() || options.keep_recording;
     let mut transcript_file = options
         .transcript_file
@@ -418,8 +429,8 @@ pub fn run_live_session_with_cache(
         .transpose()?;
     let mut studio_transcript_file = options
         .studio_transcript_file
-        .as_deref()
-        .map(|path| StudioTranscriptFile::create(path, Utc::now()))
+        .as_ref()
+        .map(|(path, labels)| StudioTranscriptFile::create(path, Utc::now(), labels.clone()))
         .transpose()?;
     let (phoneme_stream, word_stream) =
         if recognition.includes_words() && recognition.includes_phonemes() {
@@ -457,6 +468,14 @@ pub fn run_live_session_with_cache(
                 },
             );
         }
+    }
+    if studio_transcript_file.is_some()
+        && let Some((path, _)) = &options.studio_transcript_file
+    {
+        telemetry::emit(
+            telemetry,
+            LiveTelemetryEvent::StudioTranscriptOpened { path: path.clone() },
+        );
     }
     let capture_count = captures.len();
     let mut returned_models = None;
@@ -513,6 +532,11 @@ pub fn run_live_session_with_cache(
                 let duration_ms = window.duration_ms;
                 let peak_dbfs = window.peak_dbfs;
                 let wav_path = window.wav_path.clone();
+                let show_source = static_multi_source
+                    || matches!(source, LiveAudioSource::Playback)
+                    || playback_control
+                        .as_ref()
+                        .is_some_and(|control| control.is_enabled());
                 let speaker = show_source.then(|| TranscriptSpeaker::from(source));
                 let mut words = Vec::new();
                 let mut phonemes = Vec::new();
@@ -1101,6 +1125,10 @@ fn pipeline_with_setup<T>(
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         let telemetry = recorder.options.telemetry.clone();
                         let vad_level = recorder.vad_level.clone();
+                        if let Some(control) = input.playback_control {
+                            recorder.run_switchable_playback(&control, cancellation);
+                            return Ok(());
+                        }
                         let device_result = (input.capture)(
                             cancellation,
                             &mut |samples, rate, started_at| {
@@ -1403,6 +1431,74 @@ impl WindowRecorder<'_> {
             signal.ack_recorder(target_epoch);
         }
         Ok(())
+    }
+
+    fn run_switchable_playback(
+        &mut self,
+        control: &Arc<PlaybackControl>,
+        parent: &CancellationScope,
+    ) {
+        let notify_control = Arc::clone(control);
+        let _wake_on_cancel = parent.register_listener(move |_| notify_control.notify());
+        let mut seen = 0;
+        while !parent.is_cancelled() {
+            let Some((endpoint, token)) = control.wait_next(&mut seen, Duration::from_millis(200))
+            else {
+                // A stopped recorder has no pending speech but still acknowledges overlay flush.
+                if let Some(signal) = &self.options.flush_signal
+                    && let Some(epoch) = signal.pending_epoch(self.seen_flush_epoch)
+                {
+                    self.seen_flush_epoch = epoch;
+                    signal.ack_recorder(epoch);
+                }
+                continue;
+            };
+            let child = token.clone();
+            let _parent_link =
+                parent.register_listener(move |_| child.request_cancel("Studio stopped"));
+            let telemetry = self.options.telemetry.clone();
+            let vad_level = self.vad_level.clone();
+            let result = token.with_scope(|scope| {
+                live_capture::capture(
+                    LiveAudioSource::Playback,
+                    endpoint.as_deref(),
+                    None,
+                    &scope,
+                    &mut |samples, rate, started| {
+                        if scope.is_cancelled() {
+                            return Ok(());
+                        }
+                        self.push(samples, rate, started)
+                    },
+                    telemetry.as_ref(),
+                    vad_level.as_ref(),
+                )
+            });
+            let finish_result = self.finish();
+            self.clear_buffers(true);
+            self.rate = None;
+            self.next_packet_at = None;
+            let failure = result.err().or_else(|| finish_result.err());
+            if (!token.is_cancelled() || failure.is_some()) && !parent.is_cancelled() {
+                if let Some(error) = failure {
+                    telemetry::emit(
+                        telemetry.as_ref(),
+                        LiveTelemetryEvent::StudioPlaybackUnavailable {
+                            message: format!(
+                                "Computer audio stopped: {error:#}. Toggle Computer Audio to retry."
+                            ),
+                        },
+                    );
+                } else if !token.is_cancelled() {
+                    telemetry::emit(
+                        telemetry.as_ref(),
+                        LiveTelemetryEvent::StudioPlaybackUnavailable {
+                            message: "Computer audio stopped unexpectedly. Toggle Computer Audio to retry.".to_owned(),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     fn clear_buffers(&mut self, reset_detector: bool) {

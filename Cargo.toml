@@ -15,7 +15,10 @@ documentation = "https://github.com/TeamDman/teamy-transcriber"
 exclude = ["native", "tools/rust-whisperx-bench"]
 
 [dependencies]
-cloud_terrastodon_ctmp_vox = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp_vox" }
+tempfile = "3.27.0"
+teamy-dot-bridge-protocol = { path = "../teamy-codex/crates/dot-bridge-protocol" }
+cloud_terrastodon_ctmp = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp", optional = true }
+cloud_terrastodon_ctmp_vox = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp_vox", optional = true }
 cloud_terrastodon_registry = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/registry" }
 teamy-whisper-native = { path = "native" }
 arbitrary = { version = "1.4.1", features = ["derive"] }
@@ -81,6 +84,8 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [features]
+default = ["ctmp-provider"]
+ctmp-provider = ["dep:cloud_terrastodon_ctmp", "dep:cloud_terrastodon_ctmp_vox"]
 extended_observability = []
 tracy = ["extended_observability", "dep:tracing-tracy"]
 
