@@ -1,3 +1,4 @@
+use super::batch;
 use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::decode_token_limit::DecodeTokenLimit;
 use crate::cli::output::CliOutput;
@@ -31,7 +32,6 @@ use eyre::Result;
 use eyre::ensure;
 use facet::Facet;
 use figue as args;
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -41,9 +41,9 @@ use teamy_whisper_native::CudaDeviceIndex;
 /// Import, prepare and transcribe media; remove intermediate work after successful output.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct TranscribeArgs {
-    /// Audio/video file. Omit when using --resume.
-    #[facet(args::positional)]
-    pub source: Option<String>,
+    /// Audio/video files. With multiple inputs, write one sidecar per file. Omit with --resume.
+    #[facet(args::positional, default)]
+    pub sources: Vec<String>,
     /// Resume a retained recording UUID instead of creating another recording.
     #[facet(args::named)]
     pub resume: Option<RecordingId>,
@@ -60,7 +60,7 @@ pub struct TranscribeArgs {
     /// Phone model folder; only applies with --phonemes.
     #[facet(args::named)]
     pub phone_model_dir: Option<String>,
-    /// Also write the output to a new file; existing files are never overwritten.
+    /// Output path for one input or --resume. Batch outputs are named automatically.
     #[facet(args::named)]
     pub output: Option<String>,
     /// Keep the recording and intermediate audio after success.
@@ -139,8 +139,8 @@ impl TranscribeArgs {
         cancellation: &CancellationScope,
     ) -> Result<CliOutput> {
         ensure!(
-            self.source.is_some() != self.resume.is_some(),
-            "supply a media file OR --resume <recording-id>"
+            self.sources.is_empty() == self.resume.is_some(),
+            "supply one or more media files OR --resume <recording-id>"
         );
         ensure!(
             self.resume.is_none() || self.kind.is_none(),
@@ -158,21 +158,90 @@ impl TranscribeArgs {
             !self.phonemes || (!self.no_vad && self.max_decode_tokens.is_none()),
             "--no-vad and --max-decode-tokens only apply to Whisper text mode"
         );
-        let store = RecordingStore::new(app_home.as_ref());
-        let id = self.resume.unwrap_or_default();
+        if self.sources.len() > 1 {
+            ensure!(
+                self.output.is_none(),
+                "--output only accepts one input or --resume; batch outputs are named automatically"
+            );
+            let files = batch::plan(&self.sources)?;
+            let mut model = None;
+            let mut completed = Vec::with_capacity(files.len());
+            for file in &files {
+                cancellation.bail_if_cancelled().wrap_err_with(|| {
+                    format!("batch stopped after {} completed file(s)", completed.len())
+                })?;
+                let output = self
+                    .run_one(
+                        app_home,
+                        cache_home,
+                        Some(file.source.clone()),
+                        Some(&file.output),
+                        cancellation,
+                        &mut model,
+                    )
+                    .wrap_err_with(|| {
+                        format!(
+                            "batch stopped on {} (target: {}); {} earlier file(s) completed and their transcripts were kept; later inputs were not processed",
+                            file.source.display(),
+                            file.output.display(),
+                            completed.len(),
+                        )
+                    })?;
+                // In a batch, the sidecar (already published) is the primary
+                // output. Record completion before cleanup so a cleanup error
+                // accurately reflects that this sidecar is already on disk.
+                let row = BatchReport {
+                    source_path: file.source.display().to_string(),
+                    output_path: file.output.display().to_string(),
+                    recording_id: output.report.recording_id.clone(),
+                    no_speech: output.report.no_speech,
+                    chunk_count: output.report.chunk_count,
+                    recording_retained: self.keep_recording,
+                };
+                completed.push(row);
+                output.after_emit().wrap_err_with(|| {
+                    format!(
+                        "batch stopped during cleanup after publishing {} ({} file(s) completed and kept; later inputs were not processed)",
+                        file.output.display(),
+                        completed.len(),
+                    )
+                })?;
+            }
+            return Ok(CliOutput::custom(BatchOutput(completed), None));
+        }
+        let source = self
+            .sources
+            .first()
+            .map(|source| batch::canonical_source(source))
+            .transpose()?;
+        let output = self.run_one(
+            app_home,
+            cache_home,
+            source,
+            self.output.as_deref().map(Path::new),
+            cancellation,
+            &mut None,
+        )?;
+        Ok(CliOutput::custom(output, None))
+    }
+
+    fn run_one(
+        &self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        source: Option<PathBuf>,
+        output_path: Option<&Path>,
+        cancellation: &CancellationScope,
+        model: &mut Option<ResidentModel>,
+    ) -> Result<TranscribeOutput> {
+        cancellation.bail_if_cancelled()?;
         let recovery = Recovery {
-            store,
-            id,
+            store: RecordingStore::new(app_home.as_ref()),
+            id: self.resume.unwrap_or_default(),
             phonemes: self.phonemes,
         };
-        if let Some(source) = &self.source {
-            let path = Path::new(source)
-                .canonicalize()
-                .wrap_err("source file is unavailable; no recording was created")?;
-            ensure!(
-                path.is_file(),
-                "source must be a file; no recording was created"
-            );
+        let id = recovery.id;
+        if let Some(path) = source {
             let kind = self
                 .kind
                 .map_or_else(|| asset_kind_for_path(&path), RecordingKind::asset_kind);
@@ -197,16 +266,48 @@ impl TranscribeArgs {
                 .map_err(|error| recovery.error("resume", error.into()))?;
         }
         let report = self
-            .run(app_home, cache_home, &recovery, cancellation)
+            .run(
+                app_home,
+                cache_home,
+                &recovery,
+                output_path,
+                cancellation,
+                model,
+            )
             .map_err(|error| recovery.error("transcription workflow", error))?;
-        Ok(CliOutput::custom(
-            TranscribeOutput {
-                report,
-                recovery,
-                cancellation: cancellation.clone(),
+        Ok(TranscribeOutput {
+            report,
+            recovery,
+            cancellation: cancellation.clone(),
+        })
+    }
+
+    fn load_model(&self, app_home: &AppHome, cache_home: &CacheHome) -> Result<ResidentModel> {
+        if self.phonemes {
+            let model_dir = PhoneModelDir::resolve(app_home, self.phone_model_dir.as_deref())?;
+            let model = model_dir
+                .load(CudaDeviceIndex::FIRST)
+                .map_err(|error| eyre::eyre!("{error:#}"))
+                .wrap_err("phone model validation")?;
+            return Ok(ResidentModel::Phones(Box::new(model)));
+        }
+        let model_dir = self.model_dir.as_ref().map_or_else(
+            || WhisperModelDir::resolve(app_home, cache_home).map(PathBuf::from),
+            |path| Ok(PathBuf::from(path)),
+        )?;
+        inspect_model_dir(&model_dir).wrap_err(
+            "model validation: run teamy-transcriber model prepare or supply --model-dir",
+        )?;
+        Ok(ResidentModel::Whisper {
+            session: TranscriptionSession::default(),
+            options: TranscriptionOptions {
+                cuda: resolve_cuda_whisper_options()?,
+                model_dir,
+                max_decode_tokens: self.max_decode_tokens.map_or(448, DecodeTokenLimit::get),
+                chunk_duration_us: self.no_vad.then_some(30_000_000),
+                profile: AudioProfile::Original,
             },
-            None, /* Media duration and inference work are unbounded. */
-        ))
+        })
     }
 
     fn run(
@@ -214,106 +315,95 @@ impl TranscribeArgs {
         app_home: &AppHome,
         cache_home: &CacheHome,
         recovery: &Recovery,
+        output_path: Option<&Path>,
         cancellation: &CancellationScope,
+        model: &mut Option<ResidentModel>,
     ) -> Result<TranscribeReport> {
         cancellation.bail_if_cancelled()?;
-        let phone_model = if self.phonemes {
-            let model_dir = PhoneModelDir::resolve(app_home, self.phone_model_dir.as_deref())?;
-            Some(
-                model_dir
-                    .load(CudaDeviceIndex::FIRST)
-                    .map_err(|error| eyre::eyre!("{error:#}"))
-                    .wrap_err("phone model validation")?,
-            )
-        } else {
-            None
-        };
-        let whisper_model_dir = if self.phonemes {
-            None
-        } else {
-            let model_dir = self.model_dir.as_ref().map_or_else(
-                || WhisperModelDir::resolve(app_home, cache_home).map(PathBuf::from),
-                |path| Ok(PathBuf::from(path)),
-            )?;
-            inspect_model_dir(&model_dir).wrap_err(
-                "model validation: run teamy-transcriber model prepare or supply --model-dir",
-            )?;
-            Some(model_dir)
+        let model = match model {
+            Some(existing) => existing,
+            None => model.insert(self.load_model(app_home, cache_home)?),
         };
         let audio = Self::prepare_audio(recovery)?;
         cancellation.bail_if_cancelled()?;
-        let (text, no_speech, chunk_count) = if let Some(model) = phone_model {
-            let chunks = crate::phone_runtime::recognize_wav(&model, &audio, Some(cancellation))
-                .wrap_err("phone recognition")?;
-            cancellation.bail_if_cancelled()?;
-            let text = chunks
-                .iter()
-                .map(|chunk| chunk.ipa.as_str())
-                .filter(|ipa| !ipa.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let no_speech = text.is_empty();
-            let chunk_count = chunks.len();
-            std::fs::write(
-                recovery
-                    .store
-                    .recording_dir(recovery.id)
-                    .join("phones.json"),
-                facet_json::to_string_pretty(&SavedPhoneResults {
-                    recording_id: recovery.id.to_string(),
-                    chunks,
-                })?,
-            )
-            .wrap_err("saving phone results")?;
-            (text, no_speech, chunk_count)
-        } else {
-            let options = TranscriptionOptions {
-                cuda: resolve_cuda_whisper_options()?,
-                model_dir: whisper_model_dir.expect("text mode selects a Whisper model"),
-                max_decode_tokens: self.max_decode_tokens.map_or(448, DecodeTokenLimit::get),
-                chunk_duration_us: self.no_vad.then_some(30_000_000),
-                profile: AudioProfile::Original,
-            };
-            let report = if self.resume.is_some() {
-                crate::workflow::resume_recording(
-                    &recovery.store,
-                    recovery.id,
-                    options,
-                    Some(cancellation),
+        let (text, no_speech, chunk_count) = match model {
+            ResidentModel::Phones(model) => {
+                let chunks = crate::phone_runtime::recognize_wav(model, &audio, Some(cancellation))
+                    .wrap_err("phone recognition")?;
+                cancellation.bail_if_cancelled()?;
+                let text = chunks
+                    .iter()
+                    .map(|chunk| chunk.ipa.as_str())
+                    .filter(|ipa| !ipa.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let no_speech = text.is_empty();
+                let chunk_count = chunks.len();
+                std::fs::write(
+                    recovery
+                        .store
+                        .recording_dir(recovery.id)
+                        .join("phones.json"),
+                    facet_json::to_string_pretty(&SavedPhoneResults {
+                        recording_id: recovery.id.to_string(),
+                        chunks,
+                    })?,
                 )
-            } else {
-                TranscriptionSession::default().transcribe(
-                    &recovery.store,
-                    recovery.id,
-                    options,
-                    Some(cancellation),
-                    None,
-                )
+                .wrap_err("saving phone results")?;
+                (text, no_speech, chunk_count)
             }
-            .wrap_err("model inference")?;
-            ensure!(
-                !report.cancelled && !cancellation.is_cancelled(),
-                "transcription cancelled"
-            );
-            let text = report
-                .chunks
-                .iter()
-                .map(|chunk| chunk.text.trim())
-                .collect::<Vec<_>>()
-                .join("\n");
-            (text, report.no_speech, report.chunks.len())
+            ResidentModel::Whisper { session, options } => {
+                let report = if self.resume.is_some() {
+                    crate::workflow::resume_recording(
+                        &recovery.store,
+                        recovery.id,
+                        options.clone(),
+                        Some(cancellation),
+                    )
+                } else {
+                    session.transcribe(
+                        &recovery.store,
+                        recovery.id,
+                        options.clone(),
+                        Some(cancellation),
+                        None,
+                    )
+                }
+                .wrap_err("model inference")?;
+                ensure!(
+                    !report.cancelled && !cancellation.is_cancelled(),
+                    "transcription cancelled"
+                );
+                let text = report
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.text.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (text, report.no_speech, report.chunks.len())
+            }
         };
         if !self.keep_recording {
             recovery.checked_directory()?;
         }
-        self.save_output(recovery, &text)?;
+        if let Some(path) = output_path {
+            let parent = batch::canonical_parent(path)?;
+            ensure!(
+                !parent.starts_with(recovery.store.recording_dir(recovery.id).canonicalize()?),
+                "output must be outside the recording directory"
+            );
+            let filename = path
+                .file_name()
+                .ok_or_else(|| eyre::eyre!("missing output filename"))?;
+            batch::publish_new(&parent.join(filename), &text, cancellation)?;
+        }
         Ok(TranscribeReport {
             recording_id: recovery.id.to_string(),
             text,
             no_speech,
             chunk_count,
             cleanup_requested: !self.keep_recording,
-            output_path: self.output.clone(),
+            output_path: output_path.map(|path| path.display().to_string()),
         })
     }
 
@@ -336,38 +426,56 @@ impl TranscribeArgs {
         }
         Ok(audio)
     }
+}
 
-    fn save_output(&self, recovery: &Recovery, text: &str) -> Result<()> {
-        if let Some(output) = &self.output {
-            let path = Path::new(output);
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let parent = parent
-                .canonicalize()
-                .wrap_err("output parent directory is unavailable")?;
-            ensure!(
-                !parent.starts_with(recovery.store.recording_dir(recovery.id).canonicalize()?),
-                "output must be outside the recording directory"
-            );
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .wrap_err(
-                    "creating output file (choose a new path; existing files are preserved)",
+enum ResidentModel {
+    Phones(Box<teamy_whisper_native::phones::PhoneModel>),
+    Whisper {
+        session: TranscriptionSession,
+        options: TranscriptionOptions,
+    },
+}
+
+#[derive(Facet)]
+struct BatchReport {
+    source_path: String,
+    output_path: String,
+    recording_id: String,
+    no_speech: bool,
+    chunk_count: usize,
+    recording_retained: bool,
+}
+
+struct BatchOutput(Vec<BatchReport>);
+
+impl CliOutputValue for BatchOutput {
+    fn default_format(&self) -> Option<OutputFormat> {
+        Some(OutputFormat::Text)
+    }
+
+    fn write_to(
+        &self,
+        format: OutputFormat,
+        stdout_is_terminal: bool,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        if format == OutputFormat::Text {
+            for row in &self.0 {
+                writeln!(
+                    writer,
+                    "{}{}",
+                    row.output_path,
+                    if row.no_speech {
+                        " (no speech recognized)"
+                    } else {
+                        ""
+                    }
                 )?;
-            let saved = file
-                .write_all(text.as_bytes())
-                .and_then(|()| file.sync_all());
-            drop(file);
-            if let Err(error) = saved {
-                let _ = std::fs::remove_file(path);
-                return Err(error).wrap_err("saving transcript output");
             }
+            Ok(())
+        } else {
+            write_facet(&self.0, format, stdout_is_terminal, writer)
         }
-        Ok(())
     }
 }
 

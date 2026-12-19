@@ -124,6 +124,7 @@ impl CudaWhisperRuntime {
                         }
                     })
                     .map_err(|error| error.to_string())?;
+                    tracing::debug!("Resident Whisper CUDA model loaded");
                     if let Some(policy) = policy {
                         engine
                             .configure_greedy(&policy)
