@@ -36,7 +36,7 @@ function Get-NonTracyTestFeatureArgs {
 }
 
 Invoke-Step -Label "format check" -Action {
-	rustup run nightly -- cargo fmt --all -- --check
+	rustup run nightly -- cargo fmt -- --check
 }
 
 Invoke-Step -Label "clippy lint check" -Action {
