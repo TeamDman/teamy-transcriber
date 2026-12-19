@@ -1,4 +1,6 @@
 use crate::cli::global_args::GlobalArgs;
+use crate::console_log_buffer::BufferedTeeMakeWriter;
+use crate::console_log_buffer::CONSOLE_LOG_BUFFER;
 use chrono::Local;
 use eyre::bail;
 use std::fs::File;
@@ -98,11 +100,15 @@ pub fn init_logging(
 ) -> eyre::Result<()> {
     let subscriber = Registry::default();
 
+    let stderr_writer = BufferedTeeMakeWriter::new(
+        CONSOLE_LOG_BUFFER.clone(),
+        BoxMakeWriter::new(std::io::stderr),
+    );
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_file(cfg!(debug_assertions))
         .with_line_number(cfg!(debug_assertions))
         .with_target(true)
-        .with_writer(std::io::stderr)
+        .with_writer(stderr_writer)
         .pretty()
         .without_time()
         .with_filter(default_log_filter(global_args)?.and(filter_fn(exclude_tracy_frame_mark)));

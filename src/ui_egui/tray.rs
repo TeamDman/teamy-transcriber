@@ -68,6 +68,10 @@ impl Drop for StudioTray {
 #[cfg(windows)]
 mod platform {
     use super::TrayCommand;
+    use crate::console_log_buffer::CONSOLE_LOG_BUFFER;
+    use crate::console_log_buffer::ConsoleLogBuffer;
+    use crate::tray_console::ConsoleMode;
+    use crate::tray_console::{self};
     use eframe::egui::Context;
     use std::ffi::c_void;
     use std::sync::mpsc::Sender;
@@ -98,6 +102,7 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::DestroyMenu;
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
     use windows::Win32::UI::WindowsAndMessaging::DispatchMessageW;
+    use windows::Win32::UI::WindowsAndMessaging::EnableMenuItem;
     use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
@@ -107,6 +112,8 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::LR_DEFAULTSIZE;
     use windows::Win32::UI::WindowsAndMessaging::LR_SHARED;
     use windows::Win32::UI::WindowsAndMessaging::LoadImageW;
+    use windows::Win32::UI::WindowsAndMessaging::MF_BYCOMMAND;
+    use windows::Win32::UI::WindowsAndMessaging::MF_GRAYED;
     use windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR;
     use windows::Win32::UI::WindowsAndMessaging::MF_STRING;
     use windows::Win32::UI::WindowsAndMessaging::MSG;
@@ -144,6 +151,8 @@ mod platform {
     const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
     const CMD_SHOW_WINDOW: usize = 0x5100;
     const CMD_EXIT: usize = 0x5101;
+    const CMD_SHOW_LOGS: usize = 0x5102;
+    const CMD_HIDE_LOGS: usize = 0x5103;
 
     pub(super) struct Win32Tray {
         hwnd_bits: isize,
@@ -198,6 +207,9 @@ mod platform {
         ctx: Context,
         main_hwnd_bits: Option<isize>,
         taskbar_created_message: u32,
+        inherited_console: bool,
+        console_mode: ConsoleMode,
+        log_buffer: ConsoleLogBuffer,
     }
 
     impl TrayState {
@@ -213,6 +225,30 @@ mod platform {
                 let _ = unsafe { SetForegroundWindow(main_hwnd) };
             }
             self.ctx.request_repaint();
+        }
+
+        const fn can_show_logs(&self) -> bool {
+            !matches!(self.console_mode, ConsoleMode::Owned)
+        }
+
+        const fn can_hide_logs(&self) -> bool {
+            matches!(self.console_mode, ConsoleMode::Owned)
+        }
+
+        fn show_logs(&mut self) {
+            if let Err(error) =
+                tray_console::show_owned_console(&self.log_buffer, &mut self.console_mode)
+            {
+                warn!(%error, "Failed to open log console");
+            }
+        }
+
+        fn hide_logs(&mut self) {
+            if let Err(error) =
+                tray_console::hide_owned_console(self.inherited_console, &mut self.console_mode)
+            {
+                warn!(%error, "Failed to hide log console");
+            }
         }
     }
 
@@ -236,11 +272,20 @@ mod platform {
         // SAFETY: `wnd_class` points to valid static strings and a valid `WNDPROC`.
         let _atom = unsafe { RegisterClassW(&raw const wnd_class) };
 
+        let inherited_console = tray_console::is_inheriting_console();
+        let console_mode = if inherited_console {
+            ConsoleMode::Inherited
+        } else {
+            ConsoleMode::Detached
+        };
         let state = Box::new(TrayState {
             sender,
             ctx,
             main_hwnd_bits,
             taskbar_created_message,
+            inherited_console,
+            console_mode,
+            log_buffer: CONSOLE_LOG_BUFFER.clone(),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -350,6 +395,12 @@ mod platform {
     }
 
     fn show_context_menu(hwnd: HWND) {
+        let mut can_show_logs = true;
+        let mut can_hide_logs = false;
+        with_state(hwnd, |state| {
+            can_show_logs = state.can_show_logs();
+            can_hide_logs = state.can_hide_logs();
+        });
         // SAFETY: Creates a popup menu destroyed unconditionally below.
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
@@ -363,6 +414,20 @@ mod platform {
                 w!("Show Teamy Transcriber"),
             )
         };
+        // SAFETY: Appending menu separator to the valid popup menu handle.
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+        // SAFETY: Appending static menu string to the valid popup menu handle.
+        let _ = unsafe { AppendMenuW(menu, MF_STRING, CMD_SHOW_LOGS, w!("Show logs")) };
+        // SAFETY: Appending static menu string to the valid popup menu handle.
+        let _ = unsafe { AppendMenuW(menu, MF_STRING, CMD_HIDE_LOGS, w!("Hide logs")) };
+        if !can_show_logs && let Ok(id) = u32::try_from(CMD_SHOW_LOGS) {
+            // SAFETY: Disabling menu item on our valid popup menu handle.
+            let _ = unsafe { EnableMenuItem(menu, id, MF_BYCOMMAND | MF_GRAYED) };
+        }
+        if !can_hide_logs && let Ok(id) = u32::try_from(CMD_HIDE_LOGS) {
+            // SAFETY: Disabling menu item on our valid popup menu handle.
+            let _ = unsafe { EnableMenuItem(menu, id, MF_BYCOMMAND | MF_GRAYED) };
+        }
         // SAFETY: Appending menu separator to the valid popup menu handle.
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
         // SAFETY: Appending static menu string to the valid popup menu handle.
@@ -396,6 +461,8 @@ mod platform {
         };
         with_state(hwnd, |state| match cmd {
             CMD_SHOW_WINDOW => state.emit(TrayCommand::ShowWindow),
+            CMD_SHOW_LOGS => state.show_logs(),
+            CMD_HIDE_LOGS => state.hide_logs(),
             CMD_EXIT => state.emit(TrayCommand::Exit),
             _ => {}
         });
@@ -461,7 +528,8 @@ mod platform {
                 let pointer = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 if pointer != 0 {
                     // SAFETY: Reclaims the `Box<TrayState>` allocated in `run_tray_loop`.
-                    drop(unsafe { Box::from_raw(pointer as *mut TrayState) });
+                    let mut state = unsafe { Box::from_raw(pointer as *mut TrayState) };
+                    let _ = tray_console::hide_owned_console(false, &mut state.console_mode);
                 }
                 // SAFETY: Signals the tray message loop to exit.
                 unsafe { PostQuitMessage(0) };

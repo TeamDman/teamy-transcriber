@@ -9,6 +9,10 @@
 use super::GuiMessage;
 use super::GuiMessageSender;
 use super::TrayAction;
+use crate::console_log_buffer::CONSOLE_LOG_BUFFER;
+use crate::console_log_buffer::ConsoleLogBuffer;
+use crate::tray_console::ConsoleMode;
+use crate::tray_console::{self};
 use eyre::Context;
 use eyre::ContextCompat;
 use eyre::Result;
@@ -45,12 +49,15 @@ use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
 use windows::Win32::UI::WindowsAndMessaging::DestroyMenu;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows::Win32::UI::WindowsAndMessaging::DispatchMessageW;
+use windows::Win32::UI::WindowsAndMessaging::EnableMenuItem;
 use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::LoadIconW;
+use windows::Win32::UI::WindowsAndMessaging::MF_BYCOMMAND;
+use windows::Win32::UI::WindowsAndMessaging::MF_GRAYED;
 use windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR;
 use windows::Win32::UI::WindowsAndMessaging::MF_STRING;
 use windows::Win32::UI::WindowsAndMessaging::MSG;
@@ -87,6 +94,8 @@ const CMD_SHOW_WINDOW: usize = 0x5000;
 const CMD_TOGGLE_RECORDING: usize = 0x5001;
 const CMD_TOGGLE_HOTKEY: usize = 0x5002;
 const CMD_EXIT: usize = 0x5003;
+const CMD_SHOW_LOGS: usize = 0x5004;
+const CMD_HIDE_LOGS: usize = 0x5005;
 
 #[derive(Debug)]
 pub(crate) struct TrayController {
@@ -154,6 +163,9 @@ struct TrayState {
     sender: GuiMessageSender,
     hotkey_enabled: bool,
     taskbar_created_message: u32,
+    inherited_console: bool,
+    console_mode: ConsoleMode,
+    log_buffer: ConsoleLogBuffer,
 }
 
 fn run_tray(
@@ -175,10 +187,19 @@ fn run_tray(
         bail!("RegisterClassW failed for the tray window");
     }
 
+    let inherited_console = tray_console::is_inheriting_console();
+    let console_mode = if inherited_console {
+        ConsoleMode::Inherited
+    } else {
+        ConsoleMode::Detached
+    };
     let state = Box::new(TrayState {
         sender,
         hotkey_enabled: false,
         taskbar_created_message,
+        inherited_console,
+        console_mode,
+        log_buffer: CONSOLE_LOG_BUFFER.clone(),
     });
     let state_pointer = Box::into_raw(state);
     let hwnd = match unsafe {
@@ -268,6 +289,30 @@ impl TrayState {
     fn send_action(&self, action: TrayAction) {
         let _ = self.sender.send(GuiMessage::Tray(action));
     }
+
+    const fn can_show_logs(&self) -> bool {
+        !matches!(self.console_mode, ConsoleMode::Owned)
+    }
+
+    const fn can_hide_logs(&self) -> bool {
+        matches!(self.console_mode, ConsoleMode::Owned)
+    }
+
+    fn show_logs(&mut self) {
+        if let Err(error) =
+            tray_console::show_owned_console(&self.log_buffer, &mut self.console_mode)
+        {
+            tracing::warn!(%error, "Failed to open log console");
+        }
+    }
+
+    fn hide_logs(&mut self) {
+        if let Err(error) =
+            tray_console::hide_owned_console(self.inherited_console, &mut self.console_mode)
+        {
+            tracing::warn!(%error, "Failed to hide log console");
+        }
+    }
 }
 
 fn register_hotkey(hwnd: HWND) -> Result<()> {
@@ -325,6 +370,12 @@ fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
 }
 
 fn show_context_menu(hwnd: HWND) {
+    let mut can_show_logs = true;
+    let mut can_hide_logs = false;
+    with_state(hwnd, |state| {
+        can_show_logs = state.can_show_logs();
+        can_hide_logs = state.can_hide_logs();
+    });
     let Some(menu) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
@@ -342,6 +393,15 @@ fn show_context_menu(hwnd: HWND) {
             CMD_TOGGLE_HOTKEY,
             w!("Toggle Ctrl+Shift+Space hotkey"),
         );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_LOGS, w!("Show logs"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_LOGS, w!("Hide logs"));
+        if !can_show_logs && let Ok(id) = u32::try_from(CMD_SHOW_LOGS) {
+            let _ = EnableMenuItem(menu, id, MF_BYCOMMAND | MF_GRAYED);
+        }
+        if !can_hide_logs && let Ok(id) = u32::try_from(CMD_HIDE_LOGS) {
+            let _ = EnableMenuItem(menu, id, MF_BYCOMMAND | MF_GRAYED);
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit"));
         let _ = SetForegroundWindow(hwnd);
@@ -367,6 +427,8 @@ fn show_context_menu(hwnd: HWND) {
         CMD_SHOW_WINDOW => state.send_action(TrayAction::ShowWindow),
         CMD_TOGGLE_RECORDING => state.send_action(TrayAction::ToggleRecording),
         CMD_TOGGLE_HOTKEY => state.toggle_hotkey(hwnd),
+        CMD_SHOW_LOGS => state.show_logs(),
+        CMD_HIDE_LOGS => state.hide_logs(),
         CMD_EXIT => state.send_action(TrayAction::Exit),
         _ => {}
     });
@@ -428,7 +490,8 @@ unsafe extern "system" fn window_proc(
             let _ = delete_tray_icon(hwnd);
             let pointer = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if pointer != 0 {
-                unsafe { drop(Box::from_raw(pointer as *mut TrayState)) };
+                let mut state = unsafe { Box::from_raw(pointer as *mut TrayState) };
+                let _ = tray_console::hide_owned_console(false, &mut state.console_mode);
             }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)

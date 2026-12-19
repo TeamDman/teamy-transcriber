@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod cli;
+pub mod console_log_buffer;
 #[cfg(feature = "ctmp-provider")]
 mod ctmp_provider;
 pub mod domain;
@@ -22,6 +23,8 @@ pub mod storage;
 pub mod transcript;
 pub mod transcript_batcher;
 pub mod transcription;
+#[cfg(windows)]
+pub(crate) mod tray_console;
 pub mod ui_egui;
 pub mod verify;
 #[cfg(windows)]
