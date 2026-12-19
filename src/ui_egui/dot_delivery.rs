@@ -1,6 +1,7 @@
 //! Send control for finalized microphone words only. No network work on the UI thread.
 
 use crate::dot_bridge::BridgeConfig;
+use crate::dot_bridge::ConnectError;
 use crate::dot_bridge::{self};
 use crate::transcript_batcher::ARM_GUARD;
 use crate::transcript_batcher::DeliveryOptions;
@@ -10,6 +11,7 @@ use chrono::Utc;
 use eframe::egui::Checkbox;
 use eframe::egui::DragValue;
 use eframe::egui::Ui;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -82,7 +84,7 @@ pub(super) struct DotDelivery {
     wake_test: Option<Receiver<Option<String>>>,
     wake_result: Option<String>,
     connected: Option<BridgeConfig>,
-    problem: Option<RelayState>,
+    problem: Option<ConnectError>,
     session: Option<Session>,
     pending_submit: Option<SubmitExcerpt>,
     last_batch_id: Option<String>,
@@ -93,7 +95,7 @@ pub(super) struct DotDelivery {
 }
 
 struct Monitor {
-    rx: Receiver<Result<BridgeConfig, RelayState>>,
+    rx: Receiver<Result<BridgeConfig, ConnectError>>,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 }
@@ -268,7 +270,7 @@ fn start_monitor() -> Option<Monitor> {
 }
 
 async fn watch_connection(
-    tx: SyncSender<Result<BridgeConfig, RelayState>>,
+    tx: SyncSender<Result<BridgeConfig, ConnectError>>,
     stopped: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 ) {
@@ -299,7 +301,7 @@ async fn watch_connection(
         if let Ok(Ok(Some(hello))) = &reply {
             if config.ready() && !hello.delivery_ready {
                 tracing::warn!("Dot connection lost delivery readiness");
-                let _sent = tx.send(Err(RelayState::Unreachable));
+                let _sent = tx.send(Err(ConnectError::Relay(RelayState::Unreachable)));
                 return;
             }
             config.status.state = if hello.delivery_ready {
@@ -324,7 +326,7 @@ async fn watch_connection(
         ) && selection_matches;
         if !healthy {
             tracing::warn!("Dot connection health check failed");
-            let _sent = tx.send(Err(RelayState::Unreachable));
+            let _sent = tx.send(Err(ConnectError::Relay(RelayState::Unreachable)));
             return;
         }
     }
@@ -395,7 +397,7 @@ impl DotDelivery {
                 return;
             }
             Ok(Err(error)) => error,
-            Err(TryRecvError::Disconnected) => RelayState::Unreachable,
+            Err(TryRecvError::Disconnected) => ConnectError::Relay(RelayState::Unreachable),
             Err(TryRecvError::Empty) => return,
         };
         self.disconnect(batcher);
@@ -678,14 +680,14 @@ impl DotDelivery {
             }
         } else if ui
             .button("Connect to Dot")
-            .on_hover_text("Start or reuse Teamy Codex. Sharing stays off.")
+            .on_hover_text("Start or reuse Teamy Broker and Teamy Codex. Sharing stays off.")
             .clicked()
         {
             self.problem = None;
             self.disarm_notice = None;
             self.monitor = start_monitor();
             if self.monitor.is_none() {
-                self.problem = Some(RelayState::Unreachable);
+                self.problem = Some(ConnectError::Relay(RelayState::Unreachable));
             }
         }
         None
@@ -721,7 +723,7 @@ impl DotDelivery {
             } else if let Some(result) = &self.wake_result {
                 ui.label(result);
             }
-        } else if let Some(problem) = self.problem {
+        } else if let Some(problem) = &self.problem {
             ui.label(connection_problem_text(problem));
         }
 
@@ -822,12 +824,21 @@ const fn connection_status_text(connected: Option<&BridgeConfig>) -> &'static st
     }
 }
 
-const fn connection_problem_text(problem: RelayState) -> &'static str {
+fn connection_problem_text(problem: &ConnectError) -> Cow<'static, str> {
     match problem {
-        RelayState::NotConfigured => "Run teamy-codex dot-jobs config set first.",
-        RelayState::Incompatible => "Version or identity mismatch. Check both installations.",
-        RelayState::PairingRejected => "Local pairing rejected. Reconnect as the same user.",
-        _ => "Could not reach Teamy Codex. Reconnect to retry.",
+        ConnectError::Relay(RelayState::NotConfigured) => {
+            Cow::Borrowed("Run teamy-codex dot-jobs config set first.")
+        }
+        ConnectError::Relay(RelayState::Incompatible) => {
+            Cow::Borrowed("Version or identity mismatch. Check both installations.")
+        }
+        ConnectError::Relay(RelayState::PairingRejected) => {
+            Cow::Borrowed("Local pairing rejected. Reconnect as the same user.")
+        }
+        ConnectError::Relay(_) => Cow::Borrowed("Could not reach Teamy Codex. Reconnect to retry."),
+        ConnectError::BrokerStart(detail) => {
+            Cow::Owned(format!("Could not start Teamy Broker: {detail}"))
+        }
     }
 }
 
@@ -865,7 +876,7 @@ mod tests {
         }
     }
 
-    fn test_monitor() -> (mpsc::Sender<Result<BridgeConfig, RelayState>>, Monitor) {
+    fn test_monitor() -> (mpsc::Sender<Result<BridgeConfig, ConnectError>>, Monitor) {
         let (tx, rx) = mpsc::channel();
         (
             tx,
@@ -1015,7 +1026,8 @@ mod tests {
             delivery.arm(&mut batcher);
             assert!(delivery.is_armed());
             if !private {
-                tx.send(Err(RelayState::Unreachable)).unwrap();
+                tx.send(Err(ConnectError::Relay(RelayState::Unreachable)))
+                    .unwrap();
             }
             delivery.tick(&mut batcher, private);
             assert!(!delivery.is_armed());

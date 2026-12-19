@@ -4524,6 +4524,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "teamy-broker-sdk"
+version = "0.1.0"
+source = "git+https://github.com/TeamDman/teamy-broker.git?rev=7bfe82a0f4eeb1c3359627bc9f58f93fc321033a#7bfe82a0f4eeb1c3359627bc9f58f93fc321033a"
+dependencies = [
+ "directories-next",
+ "eyre",
+ "teamy-facet",
+ "teamy-facet-json",
+ "tokio",
+ "uuid",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "teamy-cancellation"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4880,6 +4896,7 @@ dependencies = [
  "rfd",
  "safetensors",
  "sha2",
+ "teamy-broker-sdk",
  "teamy-cancellation",
  "teamy-dot-bridge-protocol",
  "teamy-facet",
@@ -6557,6 +6574,12 @@ dependencies = [
  "syn 2.0.118",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

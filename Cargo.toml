@@ -62,6 +62,7 @@ winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15.3"
+teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "7bfe82a0f4eeb1c3359627bc9f58f93fc321033a" }
 windows = { version = "0.62.2", features = [
     "Win32_Devices_Properties",
     "Win32_Foundation",

@@ -10,12 +10,9 @@ pub struct DotBridgeConnectArgs;
 
 impl DotBridgeConnectArgs {
     pub(crate) async fn invoke(self, scope: &CancellationScope) -> eyre::Result<CliOutput> {
-        let paired = dot_bridge::connect(Some(scope)).await.map_err(|state| {
-            eyre!(
-                "could not connect to Teamy Codex: {}",
-                dot_bridge::describe_state(state)
-            )
-        })?;
+        let paired = dot_bridge::connect(Some(scope))
+            .await
+            .map_err(|error| eyre!("{}", dot_bridge::describe_connect_error(&error)))?;
         Ok(CliOutput::facet(paired.status, None))
     }
 }
