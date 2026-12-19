@@ -74,7 +74,7 @@ try {
     $savedPath = $env:PATH
     try {
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-        # Pipe output so PowerShell waits on the GUI-subsystem executable.
+        # Capture the version for the installer receipt.
         $versionOutput = (& $executable --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed its runtime DLL check.' }
         if (-not [string]::IsNullOrWhiteSpace($versionOutput)) {
