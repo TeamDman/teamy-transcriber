@@ -8,6 +8,7 @@ use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_dot_bridge_protocol::RelayState;
 use teamy_dot_bridge_protocol::RelayStatus;
+use teamy_dot_bridge_protocol::WakeState;
 use teamy_dot_bridge_protocol::launch::Action;
 use teamy_dot_bridge_protocol::managed::Endpoint;
 use teamy_dot_bridge_protocol::managed::Paired;
@@ -196,6 +197,7 @@ pub(crate) async fn connect_with_stop(
 impl BridgeConfig {
     pub const fn ready(&self) -> bool {
         matches!(self.status.state, RelayState::DeliveryReady)
+            && matches!(self.status.wake, WakeState::PushReady)
     }
 
     // A restarted relay or a different selection requires a new consent action.
@@ -208,7 +210,9 @@ impl BridgeConfig {
             tracing::warn!("Dot relay endpoint changed during active delivery session");
             return Err(RelayState::Incompatible);
         }
-        if paired.status.state != RelayState::DeliveryReady {
+        if paired.status.state != RelayState::DeliveryReady
+            || paired.status.wake != WakeState::PushReady
+        {
             tracing::warn!(state = ?paired.status.state, "Dot relay is no longer delivery ready");
             return Err(paired.status.state);
         }

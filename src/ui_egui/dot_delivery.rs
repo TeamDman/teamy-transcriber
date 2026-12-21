@@ -1,4 +1,7 @@
-//! Send control for finalized microphone words only. No network work on the UI thread.
+//! Explicit sharing controls. No network work on the UI thread.
+
+mod manual;
+mod receipt;
 
 use crate::dot_bridge::BridgeConfig;
 use crate::dot_bridge::ConnectError;
@@ -83,6 +86,8 @@ pub(super) struct DotDelivery {
     monitor: Option<Monitor>,
     wake_test: Option<Receiver<Option<String>>>,
     wake_result: Option<String>,
+    receipt: receipt::Form,
+    manual: manual::Form,
     connected: Option<BridgeConfig>,
     problem: Option<ConnectError>,
     session: Option<Session>,
@@ -94,8 +99,14 @@ pub(super) struct DotDelivery {
     disarm_notice: Option<DisarmReason>,
 }
 
+struct MonitorUpdate {
+    config: BridgeConfig,
+    verification: Option<receipt::Verification>,
+}
+
 struct Monitor {
-    rx: Receiver<Result<BridgeConfig, ConnectError>>,
+    rx: Receiver<Result<MonitorUpdate, ConnectError>>,
+    verify: tokio_mpsc::Sender<Uuid>,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 }
@@ -235,12 +246,13 @@ async fn execute_request(
     }
 }
 
-// This worker only handles lifecycle RPCs. It has no access to the batcher or
+// This worker handles lifecycle and receipt RPCs. It has no access to the batcher or
 // the sending queue. Dropping the Monitor sets the stop flag (terminating any
 // pending launcher) and closes the receiver so a late Connect result cannot
 // restore a disconnected or Private session.
 fn start_monitor() -> Option<Monitor> {
     let (tx, rx) = mpsc::sync_channel(1);
+    let (verify, requests) = tokio_mpsc::channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let stop_notify = Arc::new(Notify::new());
@@ -255,7 +267,7 @@ fn start_monitor() -> Option<Monitor> {
                     return;
                 }
             };
-            runtime.block_on(watch_connection(tx, stopped, stopped_notify));
+            runtime.block_on(watch_connection(tx, requests, stopped, stopped_notify));
         })
         .map_err(|error| {
             tracing::warn!(%error, "could not spawn Dot connection monitor thread");
@@ -264,13 +276,15 @@ fn start_monitor() -> Option<Monitor> {
         .ok()?;
     Some(Monitor {
         rx,
+        verify,
         stop,
         stop_notify,
     })
 }
 
 async fn watch_connection(
-    tx: SyncSender<Result<BridgeConfig, ConnectError>>,
+    tx: SyncSender<Result<MonitorUpdate, ConnectError>>,
+    mut requests: tokio_mpsc::Receiver<Uuid>,
     stopped: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 ) {
@@ -288,10 +302,28 @@ async fn watch_connection(
         endpoint: paired.endpoint,
         status: paired.status,
     };
-    while !stopped.load(Ordering::Acquire) && tx.send(Ok(config.clone())).is_ok() {
+    let mut verification = None;
+    while !stopped.load(Ordering::Acquire) {
+        if tx
+            .send(Ok(MonitorUpdate {
+                config: config.clone(),
+                verification: verification.take(),
+            }))
+            .is_err()
+        {
+            return;
+        }
         tokio::select! {
             biased;
             () = stop_notify.notified() => return,
+            request = requests.recv() => {
+                let Some(marker) = request else { return };
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                // Publish the result together with the *next* validated hello.
+                verification = Some(receipt::verify(&config, marker, &stopped).await);
+            }
             () = sleep(Duration::from_secs(2)) => {}
         }
         if stopped.load(Ordering::Acquire) {
@@ -381,6 +413,7 @@ impl DotDelivery {
         self.monitor = None;
         self.wake_test = None;
         self.wake_result = None;
+        self.receipt.reset();
         self.problem = None;
         self.last_state = None;
         self.last_batch_id = None;
@@ -392,7 +425,22 @@ impl DotDelivery {
             return;
         };
         let error = match monitor.rx.try_recv() {
-            Ok(Ok(config)) => {
+            Ok(Ok(MonitorUpdate {
+                config,
+                verification,
+            })) => {
+                if self.connected.as_ref().is_some_and(|old| {
+                    old.endpoint != config.endpoint || old.status.wake != config.status.wake
+                }) {
+                    self.receipt.reset();
+                    self.manual.reset();
+                    self.wake_test = None;
+                    self.wake_result = None;
+                }
+                if let Some(result) = verification {
+                    self.wake_result = None;
+                    self.receipt.finish(result, &config);
+                }
                 self.connected = Some(config);
                 return;
             }
@@ -417,6 +465,7 @@ impl DotDelivery {
     }
 
     pub(super) fn stop(&mut self, batcher: &mut TranscriptBatcher) {
+        self.manual.reset();
         batcher.cancel();
         self.clear_session_state();
         self.disarm_notice = None;
@@ -444,14 +493,28 @@ impl DotDelivery {
             return;
         }
         self.poll_connection(batcher);
+        if self.ready() {
+            self.manual.poll();
+        } else {
+            self.manual.reset();
+        }
         if let Some(rx) = &self.wake_test {
             match rx.try_recv() {
                 Ok(Some(id)) => {
-                    self.wake_result = Some(format!("Wake accepted · {id}"));
+                    self.wake_result = Some(match self.connected.as_ref().map(|c| c.status.wake) {
+                        Some(WakeState::AwaitingApproval) => {
+                            "Wake accepted · Receipt still required".into()
+                        }
+                        Some(WakeState::PushReady) => {
+                            "Test accepted · Check your private Dot chat".into()
+                        }
+                        _ => format!("Wake accepted · {id}"),
+                    });
                     self.wake_test = None;
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => {
-                    self.wake_result = Some("Wake unconfirmed".into());
+                    self.wake_result =
+                        Some("Test unconfirmed · Check Dot or send another test".into());
                     self.wake_test = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -606,12 +669,16 @@ impl DotDelivery {
         snapshot: DotBatcherSnapshot,
         is_private: bool,
         options: &mut DeliveryOptions,
+        latest: impl FnOnce(chrono::DateTime<Utc>) -> Option<(String, String)>,
     ) -> Option<DotUiAction> {
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             action = self.controls(ui, snapshot, is_private);
             ui.menu_button("Dictation settings", |ui| {
                 ui.checkbox(&mut options.paste_on_close, "Paste on close");
+                ui.add_enabled(!self.is_armed(), Checkbox::new(&mut options.send_phonemes, "Send phonemes with words"))
+                    .on_hover_text("Include IPA from the same microphone window when it fits. Choose Words + Phonemes for recognition.")
+                    .on_disabled_hover_text("Turn off automatic sharing before changing what it sends.");
                 ui.separator();
                 ui.strong("When Send messages to Dot is on");
                 ui.radio_value(&mut options.continuous, false, "Send on popup close");
@@ -634,6 +701,30 @@ impl DotDelivery {
                 ui.label("× discards unsent popup text. Sent messages cannot be recalled.");
             });
         });
+        if !is_private
+            && action.is_none()
+            && let (Some(monitor), Some(config)) = (&self.monitor, &self.connected)
+        {
+            match config.status.wake {
+                WakeState::AwaitingApproval => {
+                    self.receipt
+                        .show(ui, &monitor.verify, self.wake_test.is_some());
+                }
+                WakeState::WaitingForSubscription => {
+                    ui.label("Keep this connection open and ask Dot to resume the existing private voice listener.");
+                }
+                _ => {}
+            }
+        }
+        if !is_private
+            && action.is_none()
+            && !self.is_armed()
+            && let Some(config) = self.connected.as_ref().filter(|config| config.ready())
+        {
+            self.manual.show(ui, config, *options, latest);
+        } else {
+            self.manual.reset();
+        }
         action
     }
 
@@ -669,13 +760,17 @@ impl DotDelivery {
             }) {
                 let button = ui
                     .add_enabled(
-                        self.wake_test.is_none(),
+                        self.wake_test.is_none() && !self.receipt.busy(),
                         eframe::egui::Button::new("Send test wake"),
                     )
                     .on_hover_text("Send a generated routing test only. No microphone text.");
                 if button.clicked() {
-                    self.wake_result = None;
+                    self.receipt.reset();
                     self.wake_test = start_wake_test(config.clone());
+                    self.wake_result = self
+                        .wake_test
+                        .is_none()
+                        .then(|| "Couldn’t start the test. Try again.".to_owned());
                 }
             }
         } else if ui
@@ -693,7 +788,7 @@ impl DotDelivery {
         None
     }
 
-    fn arm_checkbox(&self, ui: &mut Ui) -> Option<DotUiAction> {
+    pub(super) fn arm_checkbox(&self, ui: &mut Ui) -> Option<DotUiAction> {
         let mut enabled = self.is_armed();
         if ui
             .add_enabled(
@@ -717,7 +812,11 @@ impl DotDelivery {
 
     fn status_labels(&mut self, ui: &mut Ui, snapshot: DotBatcherSnapshot) {
         if self.monitor.is_some() {
-            ui.label(connection_status_text(self.connected.as_ref()));
+            if self.ready() && self.receipt.verified_here() {
+                ui.label("Receipt verified · Dot ready");
+            } else {
+                ui.label(connection_status_text(self.connected.as_ref()));
+            }
             if self.wake_test.is_some() {
                 ui.label("Testing wake…");
             } else if let Some(result) = &self.wake_result {
@@ -750,7 +849,7 @@ impl DotDelivery {
                 } else if Instant::now() < session.ready_at {
                     ui.label("Arming… Wait to speak.");
                 } else {
-                    ui.label("Sharing new microphone words only");
+                    ui.label("Sharing finalized microphone speech");
                 }
             }
         }
@@ -804,6 +903,7 @@ impl DotDelivery {
         self.clear_session_state();
         self.last_state = None;
         self.disarm_notice = None;
+        self.manual.reset();
         self.session = Some(session);
     }
 }
@@ -811,14 +911,14 @@ impl DotDelivery {
 const fn connection_status_text(connected: Option<&BridgeConfig>) -> &'static str {
     match connected {
         None => "Connecting to Teamy Codex…",
-        Some(config) if config.ready() => "Dot ready",
+        Some(config) if config.ready() => "Dot ready · Saved destination verified",
         Some(config) => match config.status.wake {
             WakeState::Disabled => "Connected locally · Wake off",
             WakeState::Starting => "Starting Dot connection · Check Teamy Broker",
             WakeState::WaitingForSubscription => "Waiting for Dot listener",
             WakeState::Ready => "Connected · Voice sharing unavailable",
-            WakeState::PushReady => "Dot ready",
-            WakeState::AwaitingApproval => "Connected · Verify test receipt to enable sharing",
+            WakeState::PushReady => "Checking Dot readiness…",
+            WakeState::AwaitingApproval => "Verify your private Dot chat",
             WakeState::Unavailable => "Dot connection unavailable · Reconnect to retry",
         },
     }
@@ -863,25 +963,32 @@ const fn disarm_reason_text(reason: DisarmReason) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::HashSet;
     use teamy_dot_bridge_protocol::RelayStatus;
     use teamy_dot_bridge_protocol::managed::Endpoint;
 
-    fn fixture(state: RelayState) -> BridgeConfig {
+    pub(super) fn fixture(state: RelayState) -> BridgeConfig {
         BridgeConfig {
             endpoint: Endpoint::new(Uuid::new_v4()),
-            status: RelayStatus::new(state, Some(std::process::id())),
+            status: {
+                let mut status = RelayStatus::new(state, Some(std::process::id()));
+                if state == RelayState::DeliveryReady {
+                    status.wake = WakeState::PushReady;
+                }
+                status
+            },
         }
     }
 
-    fn test_monitor() -> (mpsc::Sender<Result<BridgeConfig, ConnectError>>, Monitor) {
+    pub(super) fn test_monitor() -> (mpsc::Sender<Result<MonitorUpdate, ConnectError>>, Monitor) {
         let (tx, rx) = mpsc::channel();
         (
             tx,
             Monitor {
                 rx,
+                verify: tokio_mpsc::channel(1).0,
                 stop: Arc::new(AtomicBool::new(false)),
                 stop_notify: Arc::new(Notify::new()),
             },
@@ -1001,7 +1108,11 @@ mod tests {
         let mut batcher = TranscriptBatcher::default();
         let (tx, monitor) = test_monitor();
         delivery.monitor = Some(monitor);
-        tx.send(Ok(fixture(RelayState::Paired))).unwrap();
+        tx.send(Ok(MonitorUpdate {
+            config: fixture(RelayState::Paired),
+            verification: None,
+        }))
+        .unwrap();
         delivery.tick(&mut batcher, false);
         assert!(delivery.connected.is_some());
         assert!(!delivery.is_armed());
@@ -1010,7 +1121,12 @@ mod tests {
         assert!(batcher.next_batch().is_none() && delivery.pending_submit.is_none());
         delivery.disconnect(&mut batcher);
         assert!(delivery.connected.is_none());
-        let _closed = tx.send(Ok(fixture(RelayState::DeliveryReady))).unwrap_err();
+        let _closed = tx
+            .send(Ok(MonitorUpdate {
+                config: fixture(RelayState::DeliveryReady),
+                verification: None,
+            }))
+            .unwrap_err();
     }
 
     #[test]
@@ -1020,7 +1136,11 @@ mod tests {
             let mut batcher = TranscriptBatcher::default();
             let (tx, monitor) = test_monitor();
             delivery.monitor = Some(monitor);
-            tx.send(Ok(fixture(RelayState::DeliveryReady))).unwrap();
+            tx.send(Ok(MonitorUpdate {
+                config: fixture(RelayState::DeliveryReady),
+                verification: None,
+            }))
+            .unwrap();
             delivery.tick(&mut batcher, false);
             assert!(!delivery.is_armed() && delivery.pending_submit.is_none());
             delivery.arm(&mut batcher);
@@ -1190,12 +1310,17 @@ mod tests {
                     .as_micros(),
             )
             .unwrap();
-        assert!(batcher.captured_microphone_words(
+        batcher.configure(DeliveryOptions {
+            continuous: true,
+            send_phonemes: true,
+            ..Default::default()
+        });
+        assert!(batcher.captured_microphone_window(
             Instant::now(),
             wall,
             Some(wall - 200_000),
             150,
-            "retry me",
+            ("retry me", "ɹiː"),
         ));
         batcher.flush();
         delivery.tick(&mut batcher, false);
@@ -1213,6 +1338,8 @@ mod tests {
         };
         assert_eq!(attempt_one.batch_id, attempt_two.batch_id);
         assert_eq!(attempt_one.sequence, attempt_two.sequence);
+        assert_eq!(attempt_one.text, "retry me\nIPA: ɹiː");
+        assert_eq!(attempt_one.session_id, attempt_two.session_id);
         assert_eq!(attempt_one.text, attempt_two.text);
 
         harness

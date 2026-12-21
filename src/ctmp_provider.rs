@@ -230,9 +230,11 @@ mod tests {
         ));
         assert!(!mic.supports_pause);
         let bridge = root.child("dot-bridge").unwrap();
-        assert_eq!(bridge.children.len(), 3);
+        assert_eq!(bridge.children.len(), 4);
         let connect = bridge.child("connect").unwrap().contract.as_ref().unwrap();
         assert!(matches!(connect.output, Output::Unavailable));
+        let send = bridge.child("send").unwrap().contract.as_ref().unwrap();
+        assert!(matches!(send.output, Output::Unavailable));
         let request = bridge
             .child("request-share")
             .unwrap()

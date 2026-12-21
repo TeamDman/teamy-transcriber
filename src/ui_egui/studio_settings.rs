@@ -15,7 +15,8 @@ use std::io::ErrorKind;
 use uuid::Uuid;
 
 const SETTINGS_FILE: &str = "studio-settings.json";
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub(crate) const DEFAULT_MINIMIZE_TO_TRAY: bool = true;
 
 #[derive(Facet)]
 struct VersionHeader {
@@ -48,8 +49,13 @@ struct StudioSettingsV2 {
     system_label: String,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "persisted v4 settings schema stores independent user toggles"
+)]
 #[derive(Facet)]
-struct StudioSettingsV3 {
+struct StudioSettingsV4 {
+    minimize_to_tray: bool,
     schema_version: u32,
     #[facet(default)]
     delivery: DeliveryOptions,
@@ -66,8 +72,13 @@ struct StudioSettingsV3 {
 }
 
 /// Studio preferences that survive a restart.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Studio preferences store independent user toggles"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StudioSettings {
+    pub minimize_to_tray: bool,
     pub delivery: DeliveryOptions,
     pub listen_only_in_overlay: bool,
     pub model_idle_unload_minutes: u32,
@@ -81,6 +92,7 @@ pub struct StudioSettings {
 impl Default for StudioSettings {
     fn default() -> Self {
         Self {
+            minimize_to_tray: DEFAULT_MINIMIZE_TO_TRAY,
             delivery: DeliveryOptions::default(),
             listen_only_in_overlay: false,
             model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
@@ -94,6 +106,27 @@ impl Default for StudioSettings {
 }
 
 impl StudioSettings {
+    // Hold a shared lock for the entire window lifetime, including the final save.
+    // A headless write must never race Studio's debounced settings snapshot.
+    pub(crate) fn lock_home(home: &AppHome, exclusive: bool) -> Result<fs::File> {
+        home.ensure_dir()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.file_path("studio-settings.lock"))?;
+        if exclusive {
+            file.try_lock().wrap_err(
+                "Studio is in use. Change preferences in the window or close Studio first.",
+            )?;
+        } else {
+            file.try_lock_shared()
+                .wrap_err("Studio preferences are being updated. Try again.")?;
+        }
+        Ok(file)
+    }
+
     /// Read `AppHome/studio-settings.json`, falling back to defaults when absent.
     ///
     /// # Errors
@@ -131,6 +164,7 @@ impl StudioSettings {
 
     /// Apply persisted values to live session settings.
     pub fn apply_to(&self, settings: &mut SessionSettings) {
+        settings.minimize_to_tray = self.minimize_to_tray;
         settings.delivery = self.delivery;
         settings.listen_only_in_overlay = self.listen_only_in_overlay;
         settings.model_idle_unload_minutes = self.model_idle_unload_minutes;
@@ -147,6 +181,7 @@ impl StudioSettings {
     #[must_use]
     pub fn from_session(settings: &SessionSettings) -> Self {
         Self {
+            minimize_to_tray: settings.minimize_to_tray,
             delivery: settings.delivery.normalized(),
             listen_only_in_overlay: settings.listen_only_in_overlay,
             model_idle_unload_minutes: settings.model_idle_unload_minutes,
@@ -175,9 +210,10 @@ impl StudioSettings {
                     ..Self::default()
                 })
             }
-            2 => {
+            2 | 3 => {
                 let parsed: StudioSettingsV2 = facet_json::from_slice(bytes)?;
                 Ok(Self {
+                    minimize_to_tray: DEFAULT_MINIMIZE_TO_TRAY,
                     listen_only_in_overlay: parsed.listen_only_in_overlay,
                     model_idle_unload_minutes: parsed.model_idle_unload_minutes,
                     delivery: parsed.delivery.normalized(),
@@ -189,8 +225,9 @@ impl StudioSettings {
                 })
             }
             CURRENT_SCHEMA_VERSION => {
-                let parsed: StudioSettingsV3 = facet_json::from_slice(bytes)?;
+                let parsed: StudioSettingsV4 = facet_json::from_slice(bytes)?;
                 Ok(Self {
+                    minimize_to_tray: parsed.minimize_to_tray,
                     listen_only_in_overlay: parsed.listen_only_in_overlay,
                     model_idle_unload_minutes: parsed.model_idle_unload_minutes,
                     delivery: parsed.delivery.normalized(),
@@ -208,7 +245,8 @@ impl StudioSettings {
     }
 
     fn encode(&self) -> Result<String> {
-        Ok(facet_json::to_string_pretty(&StudioSettingsV3 {
+        Ok(facet_json::to_string_pretty(&StudioSettingsV4 {
+            minimize_to_tray: self.minimize_to_tray,
             schema_version: CURRENT_SCHEMA_VERSION,
             delivery: self.delivery.normalized(),
             listen_only_in_overlay: self.listen_only_in_overlay,
@@ -234,7 +272,9 @@ mod tests {
         assert_eq!(StudioSettings::load(&app_home)?, StudioSettings::default());
 
         let expected = StudioSettings {
+            minimize_to_tray: false,
             delivery: DeliveryOptions {
+                send_phonemes: true,
                 continuous: true,
                 paste_on_close: false,
                 quiet_secs: 7,
@@ -277,6 +317,13 @@ mod tests {
         assert!(v2.keep_transcripts);
         assert!(v2.private);
         assert_eq!(v2.mic_label, "Speaker A");
+        let v3 = StudioSettings::decode(
+            br#"{"schema_version":3,"delivery":{"continuous":true,"paste_on_close":false,"quiet_secs":7,"maximum_secs":10,"minimum_gap_secs":3},"listen_only_in_overlay":false,"model_idle_unload_minutes":10,"keep_transcripts":true,"transcript_directory":"Default","private":true}"#,
+        )?;
+        assert!(v3.private && v3.delivery.continuous && !v3.delivery.paste_on_close);
+        for migrated in [v1, v2, v3] {
+            assert!(migrated.minimize_to_tray && !migrated.delivery.send_phonemes);
+        }
         Ok(())
     }
 

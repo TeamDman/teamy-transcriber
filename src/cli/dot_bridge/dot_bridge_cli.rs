@@ -1,5 +1,6 @@
 use super::connect::DotBridgeConnectArgs;
 use super::request_share::DotBridgeRequestShareArgs;
+use super::send::DotBridgeSendArgs;
 use super::status::DotBridgeStatusArgs;
 use crate::cli::output::CliOutput;
 use crate::paths::AppHome;
@@ -24,6 +25,8 @@ pub enum DotBridgeCommand {
     Status(DotBridgeStatusArgs),
     /// Ask Studio to show the consent control. Does not arm sharing or send any text.
     RequestShare(DotBridgeRequestShareArgs),
+    /// Send one explicitly approved UTF-8 message from stdin. Never arms capture.
+    Send(DotBridgeSendArgs),
 }
 
 impl DotBridgeArgs {
@@ -38,6 +41,7 @@ impl DotBridgeArgs {
     ) -> eyre::Result<CliOutput> {
         match self.command {
             DotBridgeCommand::Connect(args) => args.invoke(scope).await,
+            DotBridgeCommand::Send(args) => args.invoke(home, scope).await,
             DotBridgeCommand::RequestShare(request) => {
                 Ok(CliOutput::facet(request.invoke(home, scope).await?, None))
             }

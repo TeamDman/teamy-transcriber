@@ -69,11 +69,31 @@ teamy-transcriber.exe phones
 ❯ teamy-transcriber.exe gui --help
 teamy-transcriber.exe gui
 
-Open the native Teamy-Transcriber desktop window.
+Open Studio or run an isolated headless check.
 
 USAGE:
-    teamy-transcriber.exe gui [--no-capture]
+    teamy-transcriber.exe gui [--headless] [--no-capture] [--legacy-vulkan]
 ~~~
+
+### Background GUI checks
+
+From an existing terminal, run `teamy-transcriber --output-format json gui --headless`
+or use `cargo test --locked --test gui_headless` in the checkout. On Windows,
+background launchers should use `CREATE_NO_WINDOW` to suppress a separate console.
+
+The check renders the real Live view and unverified sharing checkbox into
+a virtual egui viewport with bundled fonts. It feeds a synthetic completed
+recording, attempts the disabled sharing control, toggles Show IPA, resizes
+and clicks New document. It reports the observed display and document state,
+then exits. A failed check exits nonzero. No Studio settings, real recordings,
+native window, GPU context, clipboard, tray, hotkeys or Dot connection are used.
+This checks layout and actions without producing a pixel screenshot.
+
+Ordinary `gui` and `gui --no-capture` open a native window. Hiding a native
+window for a frame can still interrupt the foreground app. The legacy Vulkan
+backend cannot be combined with `--headless`. Reserve the ignored native
+[Windows runtime test](native/README.md) and `window_icon` GDI test for
+an interactive desktop. The PE subsystem test only reads the executable.
 
 
 ### Transcribe files
@@ -170,6 +190,18 @@ function td {
   The status probe reads the shared per-user routing selection. It never
   starts a daemon. The provider cannot connect, arm sharing or upload text.
 
+## Studio preferences
+
+**Minimize to tray** is on by default on Windows, including when upgrading.
+Click the tray icon or its Show command to restore Studio. Turn the option
+off to keep minimized Studio on the taskbar. Close and Exit still quit.
+Minimizing or restoring leaves recording and sharing alone.
+
+Run `teamy-transcriber studio-preferences` to inspect the two saved switches.
+With Studio closed, update either or both, for example
+`teamy-transcriber studio-preferences --minimize-to-tray off --send-phonemes on`.
+Each takes `on`, `off` or `default`. No permission to share is saved.
+
 ## Connect to Dot on Windows
 
 Install Teamy Codex with its `dot-jobs` feature beside Teamy Transcriber.
@@ -180,31 +212,81 @@ reuse the relay. **Disconnect** drops consent and the local connection.
 The relay stays available until `teamy-codex dot-jobs stop`. Use
 `teamy-codex dot-jobs config clear` to remove the routing selection.
 
-**Paired locally** confirms a verified local Vox connection. **Dot delivery
-ready** means a private signed subscription is active and its destination
-has been verified. **Connect to Dot** and `teamy-transcriber dot-bridge connect`
+**Paired** confirms a local Vox connection. **Dot ready** means the
+private signed subscription is active and its destination has been verified. **Connect to Dot** and `teamy-transcriber dot-bridge connect`
 never submit text, start recording or grant permission to send. Use
 `teamy-transcriber gui --no-capture` to block capture for one launch.
 Normal startup honors your recording settings.
 
+### Verify your private Dot chat
+
+1. Click **Connect to Dot**. If you see **Waiting for Dot listener**, leave
+   Studio connected and ask Dot to resume the existing private voice listener.
+2. For a new or changed destination, click **Send test wake**. **Wake accepted**
+   means the service accepted a generated test. It does not verify the recipient.
+3. In the intended private Dot chat, copy just the lowercase code after
+   **Marker** in the newest check. Paste or type it into **Receipt marker**
+   and click **Verify receipt**. Use the code from the chat, never the wake ID.
+   The code expires after five minutes. A new test replaces the previous marker.
+   If verification fails or the marker is missing, send another test.
+4. **Receipt verified** enables the sharing control and leaves it unchecked.
+   On reconnect, **Saved destination verified** means the active callback
+   still matches the saved recipient. A changed callback needs a fresh check.
+
+Studio uses the same paired approval call as `teamy-codex dot-jobs approve-push`.
+Receipt approval works entirely in Studio. If the tunnel lease expires,
+disconnect and reconnect. In ID-only mode, compare the test ID with the
+private chat receipt. That mode cannot enable voice sharing.
+
+### Finish a thought and send once from Studio
+
+1. Wait for **Dot ready** and leave **Send messages to Dot** unchecked.
+2. Type or paste the text you want into the main window. Alternatively,
+   click **Use latest words** to preview the last finalized entry from
+   Live. It must be new microphone speech since this preview became
+   available. This action replaces the draft and never scans history.
+3. Review the preview, check **Share this message**, then click **Send to Dot**.
+   Editing or replacing the draft clears the check. One click submits one
+   message of up to 2,048 UTF-8 bytes. No popup, timer or automatic retry
+   is involved. Check the chat if a send is unconfirmed.
+
+The draft is in memory only. Sending, clearing, disconnecting, switching to
+automatic sharing or entering Private mode drops it. For a headless one-off
+message, close Studio and pipe bounded UTF-8 text to
+`teamy-transcriber dot-bridge send --share-this-message`. That command checks
+Private mode and the running verified relay and returns only delivery status.
+It cannot access Live, arm sharing or start capture. CTMP has no send operation.
+
+### Include phonemes with words
+
+**Dictation settings → Send phonemes with words** is off by default. Change
+it with automatic sharing off. For IPA, choose **Words + Phonemes** and
+use **Use latest words** or the automatic mode below. Each finalized
+microphone window supplies both the words and its own pronunciation.
+The shared text contains the words followed by a new line starting with
+`IPA: `. Studio never pairs separate arrivals. Editing a preview removes
+the automatic annotation. Typed or pasted text gets no automatic IPA.
+Missing IPA or a pair over 2,048 UTF-8 bytes falls back to words alone.
+A fitting pair stays together in one event. No IPA is sent on its own.
+
 ### Dictation and sharing
 
 1. Click **Connect to Dot** and approve the tunnel in Teamy Broker if prompted.
-   Wait for **Dot delivery ready**.
+   Complete verification if prompted and wait for **Dot ready**.
 2. Choose **Dictation settings**. **Paste on close** starts enabled and works
    independently of Dot. Choose **Send on popup close** (default) or **Send
    continuously**. You can also change these options in the popup.
 3. Check **Send messages to Dot** separately. Wait for arming to finish before
    speaking. Only new, complete microphone windows are eligible. Playback,
-   phonemes, audio and earlier words are excluded.
+   audio and earlier words are excluded. Phonemes require the setting above.
 4. Use your dictation hotkey once to open the popup and again to finish.
    Finishing sends remaining words after transcription completes. The ×
    button cancels unsent popup text. A message in flight may still arrive.
 
 For speech outside the popup, choose continuous delivery before enabling sharing in Studio. Enabling from the popup or in on-close mode limits the session to popup dictation, and changing timing cannot expand an active session. Switching back to popup-only discards unsent words; turn sharing off and back on in Studio to start a new session.
 
-By default, continuous delivery waits for a five-second pause or a twenty-second maximum window, with at least three seconds between sends. Adjust all three under **Dictation settings**. Long text splits into batches of up to 2,048 UTF-8 bytes. One opt-in keeps delivering messages while healthy; only the local unsent queue is bounded (32 batches), reclaiming capacity as messages are delivered.
+By default, continuous delivery waits for a five-second pause or a twenty-second maximum window, with at least three seconds between sends. Adjust all three under **Dictation settings**. Long text splits into batches of up to 2,048 UTF-8 bytes. A healthy session can pass message ten without renewing consent. The local queue holds at most 32 unsent batches and releases capacity as they drain. A retry uses the same ID, sequence and text. A new sharing session starts at sequence 1.
 
 Each batch goes inline to the verified private Dot listener, where Dot can quote the words and reply in the private chat under hosted retention rules. Turning sharing off discards unsent words and cannot recall accepted messages. Private mode, disconnect, a lost connection, and closing Studio end sharing. Preferences are saved separately.
 
-**Send test wake** sends generated routing data with no microphone text. In ID-only mode, compare the ID with the receipt in the private chat; in voice mode, verify the separate test marker in the receipt once to authorize sharing. If the tunnel lease expires, disconnect and reconnect. If Studio is waiting for a subscription after a daemon restart, resume the voice listener while the tunnel is online. See **Private voice push** in Teamy Codex's `docs/dot-jobs.md` for setup and recipient verification.
+See **Private voice push** in Teamy Codex's `docs/dot-jobs.md` for setup and CLI alternatives.

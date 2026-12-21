@@ -2,13 +2,14 @@ use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::output::CliOutput;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
+use crate::ui_egui::headless;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
 use figue as args;
 use teamy_cancellation::CancellationScope;
 
-/// Open the native Teamy-Transcriber studio window.
+/// Open Studio or run a bounded check in a virtual viewport.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct GuiArgs {
     /// Open the legacy Ash/Vulkan front end instead of the egui studio.
@@ -20,6 +21,11 @@ pub struct GuiArgs {
     #[facet(args::named, default)]
     #[arbitrary(default)]
     pub no_capture: bool,
+
+    /// Check Live in a virtual viewport with synthetic input, report results and exit.
+    #[facet(args::named, default)]
+    #[arbitrary(default)]
+    pub headless: bool,
 }
 
 impl GuiArgs {
@@ -38,6 +44,10 @@ impl GuiArgs {
         cache_home: &CacheHome,
         cancellation: &CancellationScope,
     ) -> Result<CliOutput> {
+        if self.headless {
+            eyre::ensure!(!self.legacy_vulkan, "--headless requires the egui Studio");
+            return Ok(CliOutput::facet(headless::run()?, None));
+        }
         eyre::ensure!(
             !(self.no_capture && self.legacy_vulkan),
             "--no-capture requires Studio"

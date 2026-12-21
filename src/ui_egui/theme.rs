@@ -60,6 +60,11 @@ impl StudioTheme {
     /// Install the studio visuals and typography.
     pub fn apply(context: &Context) {
         fonts::configure_studio_fonts(context);
+        Self::apply_visuals(context);
+    }
+
+    /// Also used by the virtual viewport with egui's bundled fonts.
+    pub(super) fn apply_visuals(context: &Context) {
         let mut visuals = Visuals::dark();
         visuals.override_text_color = Some(Self::TEXT);
         visuals.panel_fill = Self::PANEL;

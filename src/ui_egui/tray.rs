@@ -40,6 +40,11 @@ impl StudioTray {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn available(&self) -> bool {
+        self.inner.as_ref().is_some_and(platform::Win32Tray::alive)
+    }
+
     /// Drain pending tray commands without blocking.
     #[must_use]
     pub fn poll(&self) -> Vec<TrayCommand> {
@@ -190,6 +195,12 @@ mod platform {
                     None
                 }
             }
+        }
+
+        pub(super) fn alive(&self) -> bool {
+            self.thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
         }
 
         pub(super) fn shutdown(&mut self) {

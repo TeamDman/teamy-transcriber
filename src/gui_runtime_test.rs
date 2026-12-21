@@ -296,7 +296,7 @@ impl ApplicationHandler for Harness {
 }
 
 #[test]
-#[ignore = "requires Windows desktop/Vulkan/CUDA, TEST_MODEL, TEST_WAV and GUI_TEST_HOME"]
+#[ignore = "creates a native HWND and uses Vulkan/CUDA, TEST_MODEL, TEST_WAV and GUI_TEST_HOME"]
 #[expect(
     clippy::too_many_lines,
     reason = "one explicit GUI lifecycle retains ownership through final shutdown assertions"

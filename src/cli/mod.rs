@@ -18,6 +18,7 @@ pub mod playback;
 pub mod positive_milliseconds;
 pub mod recording;
 pub mod recording_chunk_milliseconds;
+pub mod studio_preferences;
 pub mod transcribe;
 pub mod transcript;
 pub mod verify;
@@ -93,7 +94,12 @@ impl Cli {
             )
             .map(|()| CliOutput::none(None));
         };
-        let runtime = RuntimeBuilder::new_multi_thread()
+        let mut builder = if matches!(&command, Command::Gui(gui) if gui.headless) {
+            RuntimeBuilder::new_current_thread()
+        } else {
+            RuntimeBuilder::new_multi_thread()
+        };
+        let runtime = builder
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
@@ -116,7 +122,7 @@ pub enum Command {
     DotBridge(dot_bridge::DotBridgeArgs),
     /// Home-related commands.
     Home(HomeArgs),
-    /// Open the native Teamy-Transcriber desktop window.
+    /// Open Studio or run an isolated headless check.
     Gui(GuiArgs),
     /// Local model inspection commands.
     Model(ModelArgs),
@@ -126,6 +132,8 @@ pub enum Command {
     Playback(PlaybackArgs),
     /// Recording and clip commands.
     Recording(RecordingArgs),
+    /// Inspect saved Studio preferences or change them while Studio is closed.
+    StudioPreferences(studio_preferences::StudioPreferencesArgs),
     /// Transcribe one or more media files, printing text or writing sidecar files.
     Transcribe(transcribe::TranscribeArgs),
     /// Transcribe a call live or merge timestamped transcript files.
@@ -170,6 +178,7 @@ impl Command {
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Recording(args) => args.invoke(app_home, cache_home).await,
+            Command::StudioPreferences(args) => args.invoke(app_home),
             Command::Transcribe(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Transcript(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Verify(args) => args.invoke(app_home, cache_home).await,

@@ -16,7 +16,7 @@ const CLOCK_DISCONTINUITY_MICROS: i128 = 5_000_000;
 /// `WindowRecorder` subtracts 320 ms of pre-roll from `started_at`; allow speech that
 /// ends after popup open and started within the pre-roll margin.
 const POPUP_PREROLL_MARGIN_MICROS: i128 = 350_000;
-const MAX_BYTES: usize = 2048;
+const MAX_BYTES: usize = teamy_dot_bridge_protocol::MAX_EXCERPT_BYTES;
 /// Bounded in-flight / unsent queue depth. Reclaimed immediately as batches are taken.
 pub const MAX_UNSENT_BATCHES: usize = 32;
 
@@ -177,13 +177,13 @@ impl TranscriptBatcher {
     /// Only complete capture windows strictly after this session armed are eligible.
     /// Local capture uses wall-clock stamps; compare against monotonic time to fail
     /// closed after a substantial clock jump during the shared session.
-    pub(crate) fn captured_microphone_words(
+    pub(crate) fn captured_microphone_window(
         &mut self,
         now: Instant,
         wall_now_micros: i64,
         capture_start_micros: Option<i64>,
         duration_ms: u64,
-        words: &str,
+        (words, ipa): (&str, &str),
     ) -> bool {
         let Some((armed_at, armed_wall)) = self.arm_clock else {
             return false;
@@ -217,10 +217,31 @@ impl TranscriptBatcher {
         {
             return false;
         }
-        self.microphone_words(now, words)
+        let text = self.options.unwrap_or_default().annotated(words, ipa);
+        // An annotated window always fits one event. Seal the previous batch
+        // first if joining it would otherwise leave an orphan IPA fragment.
+        if matches!(text, std::borrow::Cow::Owned(_))
+            && !self.pending.is_empty()
+            && self.pending.len() + 1 + text.len() > MAX_BYTES
+        {
+            self.flush();
+        }
+        self.microphone_words(now, &text)
     }
 
-    /// Feed finalized microphone words, not display strings, IPA, or playback.
+    #[cfg(test)]
+    pub(crate) fn captured_microphone_words(
+        &mut self,
+        now: Instant,
+        wall: i64,
+        start: Option<i64>,
+        duration_ms: u64,
+        words: &str,
+    ) -> bool {
+        self.captured_microphone_window(now, wall, start, duration_ms, (words, ""))
+    }
+
+    /// Feed finalized microphone content, never display strings or playback.
     /// Returns `false` when stopped, when sequence numbers are exhausted, or when
     /// the bounded unsent queue cannot fit the utterance atomically.
     fn microphone_words(&mut self, now: Instant, words: &str) -> bool {
@@ -578,6 +599,7 @@ mod tests {
             maximum_secs: 10,
             minimum_gap_secs: 1,
             paste_on_close: false,
+            send_phonemes: false,
         });
         assert!(batcher.arm(now, 0));
 
@@ -602,6 +624,71 @@ mod tests {
             assert!(batcher.is_armed());
             assert!(!batcher.needs_rearm());
             assert!(!batcher.queue_full());
+        }
+    }
+
+    #[test]
+    fn ipa_is_opt_in_atomic_and_dropped_on_cancel_even_across_rearm() {
+        let now = Instant::now();
+        let mut batcher = TranscriptBatcher::default();
+        for enabled in [false, true] {
+            batcher.configure(DeliveryOptions {
+                continuous: true,
+                send_phonemes: enabled,
+                ..Default::default()
+            });
+            assert!(batcher.arm(now, 0));
+            let capture = |b: &mut TranscriptBatcher, words: &str, ipa: &str| {
+                b.captured_microphone_window(
+                    now + Duration::from_secs(6),
+                    6_000_000,
+                    Some(5_000_000),
+                    100,
+                    (words, ipa),
+                )
+            };
+            let full = "x".repeat(MAX_BYTES - 3);
+            assert!(capture(&mut batcher, &full, ""));
+            assert!(capture(&mut batcher, "sun", "sʌn"));
+            if enabled {
+                let first = batcher.next_batch().unwrap();
+                assert_eq!(first.sequence, 1);
+                assert_eq!(first.text, full);
+                batcher.flush();
+                assert_eq!(batcher.next_batch().unwrap().text, "sun\nIPA: sʌn");
+            } else {
+                batcher.flush();
+                let joined: String = std::iter::from_fn(|| batcher.next_batch())
+                    .map(|b| b.text)
+                    .collect();
+                assert_eq!(joined, format!("{full}\nsun"));
+            }
+            assert!(capture(&mut batcher, "", "never alone"));
+            assert!(capture(
+                &mut batcher,
+                "only words",
+                &"ʃ".repeat(MAX_BYTES / 2)
+            ));
+            batcher.flush();
+            assert_eq!(batcher.next_batch().unwrap().text, "only words");
+            assert!(batcher.next_batch().is_none());
+            assert!(capture(&mut batcher, "discard", "dɪs"));
+            batcher.cancel();
+            assert!(!capture(&mut batcher, "late", "leɪt"));
+            assert!(batcher.arm(now + Duration::from_secs(6), 6_000_000));
+            assert!(!capture(&mut batcher, "late", "leɪt"));
+            assert!(batcher.captured_microphone_window(
+                now + Duration::from_secs(12),
+                12_000_000,
+                Some(11_000_000),
+                100,
+                ("new", "nuː")
+            ));
+            batcher.flush();
+            let first = batcher.next_batch().unwrap();
+            assert_eq!(first.sequence, 1);
+            assert_eq!(first.text, if enabled { "new\nIPA: nuː" } else { "new" });
+            batcher.cancel();
         }
     }
 

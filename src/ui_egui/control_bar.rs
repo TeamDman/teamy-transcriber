@@ -137,6 +137,9 @@ fn show_session_controls(
             })
             .response
             .on_hover_text("Unload models after this much idle time while the microphone is stopped");
+        #[cfg(windows)]
+        ui.checkbox(&mut settings.minimize_to_tray, "Minimize to tray")
+            .on_hover_text("Restore from the tray icon. Turn off to minimize to the taskbar. Close still exits.");
     });
 }
 

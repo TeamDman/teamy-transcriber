@@ -4,6 +4,7 @@ use std::path::Path;
 use teamy_transcriber::ui_egui::window_icon;
 
 #[test]
+#[ignore = "native Windows icon extraction uses GDI and the desktop device context"]
 fn loads_embedded_executable_icon_from_built_binary() {
     let exe_path = Path::new(env!("CARGO_BIN_EXE_teamy-transcriber"));
     let icon = window_icon::load_from_executable(exe_path)

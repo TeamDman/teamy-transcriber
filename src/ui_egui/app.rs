@@ -92,6 +92,7 @@ pub(crate) fn run_with_capture(
         viewport,
         ..eframe::NativeOptions::default()
     };
+    let _settings_lock = StudioSettings::lock_home(app_home, false)?;
     let app_home = app_home.clone();
     let cache_home = cache_home.clone();
     let cancellation = cancellation.clone();
@@ -124,7 +125,6 @@ struct StudioApp {
     hotkeys: HotkeyManager,
     tray: StudioTray,
     hidden_to_tray: bool,
-    restore_grace_until: Option<Instant>,
     player: AudioPlayer,
     settings: SessionSettings,
     devices: DeviceInventory,
@@ -183,6 +183,8 @@ impl StudioApp {
             cc.egui_ctx.clone(),
         );
         let tray = StudioTray::start(cc.egui_ctx.clone(), dpi_guard.hwnd_bits());
+        #[cfg(windows)]
+        dpi_guard.set_minimize_to_tray(settings.minimize_to_tray && tray.available());
         let dot_request_pending = Arc::new(AtomicBool::new(false));
         let dot_request_stop = Arc::new(AtomicBool::new(false));
         spawn_dot_request_watcher(
@@ -205,7 +207,6 @@ impl StudioApp {
             hotkeys,
             tray,
             hidden_to_tray: false,
-            restore_grace_until: None,
             player: AudioPlayer::new(),
             settings,
             devices,
@@ -349,7 +350,6 @@ impl StudioApp {
             match command {
                 TrayCommand::ShowWindow => {
                     self.hidden_to_tray = false;
-                    self.restore_grace_until = Some(Instant::now() + Duration::from_millis(300));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -360,13 +360,9 @@ impl StudioApp {
                 }
             }
         }
-        let in_restore_grace = self
-            .restore_grace_until
-            .is_some_and(|until| Instant::now() < until);
-        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
-        if minimized && !self.hidden_to_tray && !in_restore_grace {
-            self.hidden_to_tray = true;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        #[cfg(windows)]
+        {
+            self.hidden_to_tray = self.dpi_guard.hidden_to_tray();
         }
     }
     fn model_idle_timeout(&self) -> Option<Duration> {
@@ -535,6 +531,9 @@ impl eframe::App for StudioApp {
         // regular frame measures the wrapped controls before the page takes space.
         studio_header(ui, |ui| {
             control_bar::show(ui, &mut self.settings, &mut self.devices, &mut self.session);
+            #[cfg(windows)]
+            self.dpi_guard
+                .set_minimize_to_tray(self.settings.minimize_to_tray && self.tray.available());
             if !self.settings.private
                 && !self.dot_delivery.is_armed()
                 && self
@@ -554,6 +553,7 @@ impl eframe::App for StudioApp {
                 dot_snapshot,
                 self.settings.private,
                 &mut self.settings.delivery,
+                |since| self.session.lock().latest_dot_words(since),
             );
             let mut data = self.session.lock();
             data.dot_batches.configure(self.settings.delivery);

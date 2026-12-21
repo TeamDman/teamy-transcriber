@@ -7,6 +7,7 @@ pub mod audio_player;
 pub mod control_bar;
 mod dot_delivery;
 pub mod fonts;
+pub(crate) mod headless;
 pub mod hotkeys;
 pub mod icons;
 pub mod nav;

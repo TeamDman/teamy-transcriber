@@ -647,6 +647,19 @@ impl StudioData {
         self.viewing_document_id == self.active_document_id
     }
 
+    /// Read only the current finalized entry on explicit request. Never search
+    /// older documents, playback or pre-connection history for a fallback.
+    pub(super) fn latest_dot_words(&self, since: DateTime<Utc>) -> Option<(String, String)> {
+        if self.private || !self.is_viewing_active_document() {
+            return None;
+        }
+        let last = self.active_document().utterances.last()?;
+        (last.source == StudioSource::Microphone
+            && last.at >= since
+            && !last.words.trim().is_empty())
+        .then(|| (last.words.clone(), last.phonemes.clone()))
+    }
+
     /// Whether any captured audio window is still queued or actively transcribing.
     #[must_use]
     pub fn has_pending_transcription(&self) -> bool {
@@ -856,7 +869,7 @@ impl StudioData {
         clippy::too_many_lines,
         reason = "the telemetry projection keeps every live event variant visible in one match"
     )]
-    fn apply(&mut self, event: LiveTelemetryEvent) {
+    pub(super) fn apply(&mut self, event: LiveTelemetryEvent) {
         match event {
             LiveTelemetryEvent::DeviceConnected {
                 source,
@@ -1001,12 +1014,12 @@ impl StudioData {
                 });
                 let source = StudioSource::from_live(source);
                 if !self.private && source == StudioSource::Microphone {
-                    self.dot_batches.captured_microphone_words(
+                    self.dot_batches.captured_microphone_window(
                         Instant::now(),
                         Utc::now().timestamp_micros(),
                         Some(started_at.timestamp_micros()),
                         duration_ms,
-                        &snippet,
+                        (&snippet, &phoneme_snippet),
                     );
                 }
                 if !snippet.is_empty() || !phoneme_snippet.is_empty() {
@@ -1336,6 +1349,7 @@ pub struct SessionSettings {
     pub keep_transcripts: bool,
     pub transcript_directory: TranscriptDirectory,
     pub chunk_ms: MicrophoneChunkMilliseconds,
+    pub minimize_to_tray: bool,
     pub listen_only_in_overlay: bool,
     pub model_idle_unload_minutes: u32,
 }
@@ -1378,6 +1392,7 @@ impl Default for SessionSettings {
             keep_transcripts: false,
             transcript_directory: TranscriptDirectory::default(),
             chunk_ms: MicrophoneChunkMilliseconds::default(),
+            minimize_to_tray: super::studio_settings::DEFAULT_MINIMIZE_TO_TRAY,
             listen_only_in_overlay: false,
             model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
         }
@@ -1970,6 +1985,55 @@ mod tests {
         );
         assert!(studio.dot_batches.next_batch().is_none());
     }
+
+    #[test]
+    fn dot_out_of_order_microphone_windows_keep_their_own_ipa() {
+        let mut studio = StudioData::default();
+        let wall = Utc::now();
+        let now = Instant::now();
+        let since = wall - TimeDelta::seconds(7);
+        studio.dot_batches.configure(DeliveryOptions {
+            continuous: true,
+            send_phonemes: true,
+            ..Default::default()
+        });
+        assert!(studio.dot_batches.arm(
+            now.checked_sub(Duration::from_secs(7)).unwrap(),
+            since.timestamp_micros()
+        ));
+        for (source, age, words, ipa) in [
+            (LiveAudioSource::Microphone, 1, "two", "tuː"),
+            (LiveAudioSource::Microphone, 2, "one", "wʌn"),
+            (LiveAudioSource::Microphone, 2, "", "orphan"),
+            (LiveAudioSource::Playback, 1, "system", "excluded"),
+        ] {
+            studio.apply(LiveTelemetryEvent::WindowTranscribed {
+                recording_id: RecordingId::new(),
+                source,
+                started_at: wall - TimeDelta::seconds(age),
+                duration_ms: 200,
+                phones_ms: Some(10),
+                whisper_ms: Some(10),
+                words: vec![(TimeDelta::zero(), words.to_owned())],
+                phonemes: vec![(TimeDelta::zero(), ipa.to_owned())],
+                wav_path: PathBuf::from("fixture.wav"),
+                retained: false,
+                queued_windows: 0,
+                unprocessed_secs: 0.0,
+            });
+            assert!(studio.latest_dot_words(wall).is_none());
+            let expected = (!words.is_empty() && words != "system")
+                .then(|| (words.to_owned(), ipa.to_owned()));
+            assert_eq!(studio.latest_dot_words(since), expected);
+        }
+        studio.dot_batches.flush();
+        assert_eq!(
+            studio.dot_batches.next_batch().unwrap().text,
+            "two\nIPA: tuː\none\nIPA: wʌn"
+        );
+        assert!(studio.dot_batches.next_batch().is_none());
+    }
+
     #[test]
     fn window_events_update_status_queue_and_timeline() {
         let mut studio = StudioData::default();

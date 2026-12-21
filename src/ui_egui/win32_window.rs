@@ -77,23 +77,66 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::GetMenu;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowLongW;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     use windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
+    use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
     use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
     use windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE;
     use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
     use windows::Win32::UI::WindowsAndMessaging::WM_GETMINMAXINFO;
     use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+    use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
     use windows::Win32::UI::WindowsAndMessaging::WNDPROC;
+
+    // A completed minimize covers the caption button, keyboard and taskbar.
+    // Restoration, Close and Exit follow their usual Win32 paths.
+    fn hide_on_minimize(enabled: bool, msg: u32, reason: WPARAM) -> bool {
+        enabled && msg == WM_SIZE && reason.0 == SIZE_MINIMIZED as usize
+    }
+
+    #[test]
+    fn only_native_minimize_with_tray_enabled_hides() {
+        use windows::Win32::UI::WindowsAndMessaging::SC_CLOSE;
+        use windows::Win32::UI::WindowsAndMessaging::SC_RESTORE;
+        use windows::Win32::UI::WindowsAndMessaging::SIZE_MAXIMIZED;
+        use windows::Win32::UI::WindowsAndMessaging::SIZE_RESTORED;
+        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
+        use windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND;
+        assert!(hide_on_minimize(
+            true,
+            WM_SIZE,
+            WPARAM(SIZE_MINIMIZED as usize)
+        ));
+        assert!(!hide_on_minimize(
+            false,
+            WM_SIZE,
+            WPARAM(SIZE_MINIMIZED as usize)
+        ));
+        for (msg, code) in [
+            (WM_SIZE, SIZE_RESTORED),
+            (WM_SIZE, SIZE_MAXIMIZED),
+            (WM_CLOSE, 0),
+            (WM_DESTROY, 0),
+            (WM_SYSCOMMAND, SC_CLOSE),
+            (WM_SYSCOMMAND, SC_RESTORE),
+        ] {
+            assert!(!hide_on_minimize(true, msg, WPARAM(code as usize)));
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct SubclassState {
         orig_proc: WNDPROC,
         min_logical: [f32; 2],
         zoom_factor: f32,
+        minimize_to_tray: bool,
         in_dpi_change: bool,
         pending_dpi: Option<u32>,
     }
@@ -140,6 +183,7 @@ mod platform {
                             orig_proc,
                             min_logical,
                             zoom_factor,
+                            minimize_to_tray: false,
                             in_dpi_change: false,
                             pending_dpi: None,
                         },
@@ -153,6 +197,27 @@ mod platform {
 
         pub(crate) const fn hwnd_bits(&self) -> Option<isize> {
             self.hwnd_key
+        }
+
+        pub(crate) fn set_minimize_to_tray(&self, enabled: bool) {
+            if let Some(key) = self.hwnd_key {
+                SUBCLASSES.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().get_mut(&key) {
+                        state.minimize_to_tray = enabled;
+                    }
+                });
+            }
+        }
+
+        pub(crate) fn hidden_to_tray(&self) -> bool {
+            self.hwnd_key.is_some_and(|key| {
+                let hwnd = HWND(key as *mut c_void);
+                // SAFETY: Querying iconic state for our root window on its owning thread.
+                let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+                // SAFETY: Querying visibility for our root window on its owning thread.
+                let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+                iconic && !visible
+            })
         }
 
         pub(crate) fn update_zoom_factor(&self, zoom_factor: f32) {
@@ -218,6 +283,20 @@ mod platform {
                     let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig_addr) };
                 }
                 call_prev(state.orig_proc, hwnd, msg, wparam, lparam)
+            }
+            _ if hide_on_minimize(state.minimize_to_tray, msg, wparam) => {
+                // Winit must observe the normal transition first. A minimized
+                // viewport can stop painting before the next egui frame.
+                let result = call_prev(state.orig_proc, hwnd, msg, wparam, lparam);
+                // SAFETY: Querying iconic state for our root window on its owning thread.
+                let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+                // SAFETY: Querying visibility for our root window on its owning thread.
+                let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+                if iconic && visible {
+                    // SAFETY: Hiding our minimized root HWND to the system tray.
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                result
             }
             WM_GETMINMAXINFO => {
                 let result = call_prev(state.orig_proc, hwnd, msg, wparam, lparam);

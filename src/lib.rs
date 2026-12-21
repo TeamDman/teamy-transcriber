@@ -8,6 +8,7 @@ pub mod console_log_buffer;
 mod ctmp_provider;
 pub mod domain;
 mod dot_bridge;
+mod dot_message;
 mod dot_share_request;
 mod elapsed_duration;
 pub mod gui;
@@ -204,6 +205,7 @@ mod tests {
             Some(Command::Gui(GuiArgs {
                 legacy_vulkan: false,
                 no_capture: true,
+                headless: false,
             }))
         ));
     }
@@ -215,7 +217,8 @@ mod tests {
             cli.command,
             Some(Command::Gui(GuiArgs {
                 legacy_vulkan: false,
-                no_capture: false
+                no_capture: false,
+                headless: false
             }))
         );
         let cli: Cli = figue::from_slice(&["gui", "--legacy-vulkan"])
@@ -226,7 +229,8 @@ mod tests {
             cli.command,
             Some(Command::Gui(GuiArgs {
                 legacy_vulkan: true,
-                no_capture: false
+                no_capture: false,
+                headless: false
             }))
         );
     }
