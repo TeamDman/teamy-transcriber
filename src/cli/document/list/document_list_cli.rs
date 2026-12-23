@@ -82,7 +82,11 @@ impl DocumentListArgs {
 pub(crate) fn is_transcript_document(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("md"))
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("txt")
+                || ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("ndjson")
+        })
 }
 
 pub(crate) fn list_documents(
@@ -121,4 +125,39 @@ pub(crate) fn list_documents(
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use uuid::Uuid;
+
+    #[test]
+    fn list_documents_includes_ndjson_plain_txt_and_markdown_files() -> Result<()> {
+        let dir = env::temp_dir().join(format!("transcriber-doc-list-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        for name in [
+            "20261223T071000Z.plain.txt",
+            "20261223T071000Z.detailed.ndjson",
+            "notes.md",
+            "ignore.wav",
+        ] {
+            fs::write(dir.join(name), "sample\n")?;
+        }
+        let home = AppHome(dir.clone());
+        let listed = list_documents(&home, Some(&dir.display().to_string()))?;
+        let mut names: Vec<_> = listed.into_iter().map(|doc| doc.name).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "20261223T071000Z.detailed.ndjson",
+                "20261223T071000Z.plain.txt",
+                "notes.md",
+            ]
+        );
+        let _cleanup = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

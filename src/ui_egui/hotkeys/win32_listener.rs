@@ -12,10 +12,12 @@ use super::copy_active_transcript_and_start_new_doc;
 use super::format_copy_paste_feedback;
 use super::open_dictation_overlay;
 use crate::live_microphone::SpeechFlushSignal;
+use crate::live_microphone::TranscriptRotateSignal;
 use crate::ui_egui::overlay::OverlayNotifier;
 use crate::ui_egui::session::StudioData;
 use arboard::Clipboard;
 use chrono::Local;
+use chrono::Utc;
 use eframe::egui::Context;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -84,6 +86,7 @@ impl Win32HotkeyListener {
         shared: Arc<Mutex<SharedHotkeyState>>,
         studio: Arc<Mutex<StudioData>>,
         flush_signal: Arc<SpeechFlushSignal>,
+        rotate_signal: Arc<TranscriptRotateSignal>,
         copy_options: Arc<TranscriptCopyOptions>,
         overlay_notifier: OverlayNotifier,
         ctx: Context,
@@ -97,6 +100,7 @@ impl Win32HotkeyListener {
                     &shared,
                     &studio,
                     &flush_signal,
+                    &rotate_signal,
                     &copy_options,
                     &overlay_notifier,
                     &ctx,
@@ -128,11 +132,16 @@ impl Win32HotkeyListener {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hotkey message loop forwards shared session, flush, rotation, overlay, and UI handles"
+)]
 fn run_message_loop(
     ready_tx: &mpsc::Sender<u32>,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
+    rotate_signal: &Arc<TranscriptRotateSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
     overlay_notifier: &OverlayNotifier,
     ctx: &Context,
@@ -168,6 +177,7 @@ fn run_message_loop(
                         shared,
                         studio,
                         flush_signal,
+                        rotate_signal,
                         copy_options,
                         overlay_notifier,
                         ctx,
@@ -260,11 +270,16 @@ fn chord_modifiers(chord: HotkeyChord) -> HOT_KEY_MODIFIERS {
     flags
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hotkey trigger dispatches actions using shared studio, flush, rotation, and overlay handles"
+)]
 fn handle_hotkey_trigger(
     binding: &HotkeyBinding,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
+    rotate_signal: &Arc<TranscriptRotateSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
     overlay_notifier: &OverlayNotifier,
     ctx: &Context,
@@ -283,6 +298,7 @@ fn handle_hotkey_trigger(
                 shared,
                 studio,
                 flush_signal,
+                rotate_signal,
                 copy_options,
                 overlay_notifier,
                 ctx,
@@ -291,11 +307,16 @@ fn handle_hotkey_trigger(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overlay toggle coordinates shared hotkey, studio, flush, rotation, clipboard, and UI handles"
+)]
 fn toggle_dictation_overlay(
     chord: HotkeyChord,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
+    rotate_signal: &Arc<TranscriptRotateSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
     overlay_notifier: &OverlayNotifier,
     ctx: &Context,
@@ -307,7 +328,7 @@ fn toggle_dictation_overlay(
     match phase {
         OverlayPhase::Hidden => {
             info!(hotkey = %chord.display_label(), "Opening dictation overlay");
-            open_dictation_overlay(shared, studio, chord.display_label());
+            open_dictation_overlay(shared, studio, rotate_signal, chord.display_label());
             overlay_notifier.notify();
             ctx.request_repaint();
         }
@@ -325,6 +346,7 @@ fn toggle_dictation_overlay(
             let shared = Arc::clone(shared);
             let studio = Arc::clone(studio);
             let flush_signal = Arc::clone(flush_signal);
+            let rotate_signal = Arc::clone(rotate_signal);
             let copy_options = Arc::clone(copy_options);
             let overlay_notifier = overlay_notifier.clone();
             let ctx = ctx.clone();
@@ -337,6 +359,7 @@ fn toggle_dictation_overlay(
                         &shared,
                         &studio,
                         &flush_signal,
+                        &rotate_signal,
                         &copy_options,
                         &overlay_notifier,
                         &ctx,
@@ -351,7 +374,7 @@ fn toggle_dictation_overlay(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "overlay drain worker coordinates shared hotkey, studio, flush, clipboard, and UI handles"
+    reason = "overlay drain worker coordinates shared hotkey, studio, flush, rotation, clipboard, and UI handles"
 )]
 fn finish_overlay_and_paste(
     generation: u64,
@@ -359,6 +382,7 @@ fn finish_overlay_and_paste(
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
     flush_signal: &Arc<SpeechFlushSignal>,
+    rotate_signal: &Arc<TranscriptRotateSignal>,
     copy_options: &Arc<TranscriptCopyOptions>,
     overlay_notifier: &OverlayNotifier,
     ctx: &Context,
@@ -430,6 +454,9 @@ fn finish_overlay_and_paste(
         state.overlay.phase = OverlayPhase::Hidden;
         state.last_feedback = Some(feedback);
     }
+    // Keep the finished push-to-talk overlay transcript isolated from any later
+    // continuous Studio speech until the next session or overlay begins.
+    rotate_signal.request_rotate(Utc::now());
     overlay_notifier.notify();
     ctx.request_repaint();
 }

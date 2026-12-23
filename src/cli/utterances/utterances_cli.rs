@@ -1,6 +1,7 @@
 use crate::cli::document::list::list_documents;
 use crate::cli::document::resolve_transcript_directory;
 use crate::cli::output::CliOutput;
+use crate::live_microphone::StudioTranscriptEvent;
 use crate::paths::AppHome;
 use arbitrary::Arbitrary;
 use chrono::DateTime;
@@ -18,7 +19,9 @@ use eyre::bail;
 use eyre::ensure;
 use facet::Facet;
 use figue as args;
+use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -130,10 +133,11 @@ impl UtterancesArgs {
             };
             vec![path]
         } else {
-            list_documents(app_home, self.dir.as_deref())?
+            let listed: Vec<PathBuf> = list_documents(app_home, self.dir.as_deref())?
                 .into_iter()
                 .map(|summary| PathBuf::from(summary.path))
-                .collect()
+                .collect();
+            deduplicate_paired_transcripts(listed)
         };
 
         let mut records = Vec::new();
@@ -141,7 +145,7 @@ impl UtterancesArgs {
             let content = fs::read_to_string(&path)
                 .wrap_err_with(|| format!("reading transcript document {}", path.display()))?;
             let path_text = path.display().to_string();
-            parse_document_utterances(&content, Some(&path_text), &mut records)?;
+            parse_document_utterances(&path, &content, Some(&path_text), &mut records)?;
         }
 
         let mut filtered: Vec<_> = records
@@ -216,20 +220,153 @@ impl ParsedUtterance {
     }
 }
 
+fn strip_ascii_suffix_ignore_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix_len = value.len().checked_sub(suffix.len())?;
+    if !value.is_char_boundary(prefix_len) {
+        return None;
+    }
+    let (prefix, tail) = value.split_at(prefix_len);
+    tail.eq_ignore_ascii_case(suffix).then_some(prefix)
+}
+
+fn paired_key(path: &Path, suffix: &str) -> Option<(PathBuf, String)> {
+    let name = path.file_name()?.to_str()?;
+    let stem = strip_ascii_suffix_ignore_case(name, suffix)?;
+    let parent = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+    Some((parent, stem.to_ascii_lowercase()))
+}
+
+fn deduplicate_paired_transcripts(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let detailed_pairs: HashSet<(PathBuf, String)> = files
+        .iter()
+        .filter_map(|path| paired_key(path, ".detailed.ndjson"))
+        .collect();
+    if detailed_pairs.is_empty() {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|path| {
+            paired_key(path, ".plain.txt").is_none_or(|key| !detailed_pairs.contains(&key))
+        })
+        .collect()
+}
+
+fn is_ndjson_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ndjson"))
+}
+
+fn is_plain_transcript_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| strip_ascii_suffix_ignore_case(name, ".plain.txt").is_some())
+}
+
 fn parse_document_utterances(
+    path: &Path,
     content: &str,
     document_path: Option<&str>,
     out: &mut Vec<ParsedUtterance>,
 ) -> Result<()> {
-    let is_studio_journal = content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .is_some_and(|first| first.starts_with("4| "));
-    if is_studio_journal {
-        parse_studio_journal(content, document_path, out)
-    } else {
-        parse_markdown_document(content, document_path, out)
+    let first_non_empty = content.lines().map(str::trim).find(|line| !line.is_empty());
+    if is_ndjson_path(path) || first_non_empty.is_some_and(|line| line.starts_with('{')) {
+        return parse_detailed_ndjson(content, document_path, out);
+    }
+    if first_non_empty.is_some_and(|first| first.starts_with("4| ")) {
+        return parse_studio_journal(content, document_path, out);
+    }
+    if is_plain_transcript_path(path) {
+        parse_plain_transcript(content, document_path, out);
+        return Ok(());
+    }
+    parse_markdown_document(content, document_path, out)
+}
+
+fn parse_detailed_ndjson(
+    content: &str,
+    document_path: Option<&str>,
+    out: &mut Vec<ParsedUtterance>,
+) -> Result<()> {
+    for (line_index, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let event: StudioTranscriptEvent = facet_json::from_str(line).wrap_err_with(|| {
+            format!(
+                "invalid detailed transcript JSON on line {}",
+                line_index + 1
+            )
+        })?;
+        if let StudioTranscriptEvent::Utterance {
+            captured_at,
+            speaker,
+            words,
+            ..
+        } = event
+        {
+            let exact = DateTime::parse_from_rfc3339(captured_at.trim())
+                .wrap_err_with(|| {
+                    format!(
+                        "invalid utterance captured_at timestamp {captured_at:?} on line {}",
+                        line_index + 1
+                    )
+                })?
+                .with_timezone(&Utc);
+            let speaker_prefix = speaker
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty());
+            for word in words {
+                let trimmed = word.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let text = speaker_prefix
+                    .map_or_else(|| trimmed.to_owned(), |label| format!("{label}: {trimmed}"));
+                let seq = u64::try_from(out.len()).unwrap_or(u64::MAX);
+                out.push(ParsedUtterance {
+                    sequence_index: seq,
+                    exact: Some(exact),
+                    not_before: None,
+                    not_after: None,
+                    text,
+                    document_path: document_path.map(str::to_owned),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_plain_transcript(
+    content: &str,
+    document_path: Option<&str>,
+    out: &mut Vec<ParsedUtterance>,
+) {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip indented `/phonemes/` lines in standalone `.plain.txt` files.
+        if (raw_line.starts_with("  /") || raw_line.starts_with("          /"))
+            && trimmed.ends_with('/')
+            && trimmed.len() >= 2
+        {
+            continue;
+        }
+        let seq = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        out.push(ParsedUtterance {
+            sequence_index: seq,
+            exact: None,
+            not_before: None,
+            not_after: None,
+            text: trimmed.to_owned(),
+            document_path: document_path.map(str::to_owned),
+        });
     }
 }
 
@@ -433,6 +570,123 @@ mod tests {
             vec!["a", "b", "live", "c"]
         );
         assert_eq!(uncertain[0].time_display, "~14:00–15:00 (chime-bounded)");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn detailed_ndjson_parses_exact_millis_and_deduplicates_sibling_plain_txt() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("transcriber-ndjson-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+
+        let stem = "20261223T071000Z";
+        let detailed_path = dir.join(format!("{stem}.detailed.ndjson"));
+        let plain_path = dir.join(format!("{stem}.plain.txt"));
+        let events = [
+            StudioTranscriptEvent::SessionStart {
+                timestamp: "2026-12-23T07:10:00.000Z".into(),
+                mic_label: "Mic".into(),
+                playback_label: "System".into(),
+            },
+            StudioTranscriptEvent::Utterance {
+                captured_at: "2026-12-23T07:10:01.250Z".into(),
+                duration_ms: 840,
+                speaker: None,
+                is_playback: false,
+                words: vec!["thinking about the".into()],
+                phonemes: vec!["θɪ̃ŋkɪ̃ŋəbaʊtðiz".into()],
+            },
+            StudioTranscriptEvent::Gap {
+                timestamp: "2026-12-23T07:10:02.090Z".into(),
+                duration_ms: 1_200,
+            },
+            StudioTranscriptEvent::Utterance {
+                captured_at: "2026-12-23T07:10:03.290Z".into(),
+                duration_ms: 910,
+                speaker: Some("System".into()),
+                is_playback: true,
+                words: vec!["hello from computer audio".into()],
+                phonemes: vec!["həloʊ".into()],
+            },
+        ];
+        let ndjson = events
+            .iter()
+            .map(facet_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join("\n")
+            + "\n";
+        fs::write(&detailed_path, ndjson)?;
+        // Sibling plain file with the same utterances must be skipped during directory scan.
+        fs::write(
+            &plain_path,
+            "thinking about the\n  /θɪ̃ŋkɪ̃ŋəbaʊtðiz/\n        hello from computer audio\n          /həloʊ/\n",
+        )?;
+
+        // Also include a legacy 4|/2| journal to confirm mixed folders work seamlessly.
+        let legacy_path = dir.join("legacy.txt");
+        fs::write(
+            &legacy_path,
+            "4| 2026-12-23T07:09:00.000Z elapsed=0s\n2| earlier legacy line\n3| +0.500s\n",
+        )?;
+
+        let home = AppHome(dir.clone());
+        let now = DateTime::parse_from_rfc3339("2026-12-23T07:12:00Z")?.with_timezone(&Utc);
+        let all = UtterancesArgs {
+            after: None,
+            since: Some("5m".into()),
+            include_uncertain: true,
+            document: None,
+            dir: Some(dir.display().to_string()),
+        }
+        .query(&home, now)?;
+
+        assert_eq!(
+            all.iter()
+                .map(|entry| (entry.exact_time.as_deref(), entry.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("2026-12-23T07:09:00.000Z"), "earlier legacy line"),
+                (Some("2026-12-23T07:10:01.250Z"), "thinking about the"),
+                (
+                    Some("2026-12-23T07:10:03.290Z"),
+                    "System: hello from computer audio",
+                ),
+            ]
+        );
+
+        // Cutoff right between the two NDJSON utterances filters with millisecond precision.
+        let recent = UtterancesArgs {
+            after: Some("2026-12-23T07:10:02.000Z".into()),
+            since: None,
+            include_uncertain: false,
+            document: None,
+            dir: Some(dir.display().to_string()),
+        }
+        .query(&home, now)?;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].text, "System: hello from computer audio");
+        assert_eq!(
+            recent[0].exact_time.as_deref(),
+            Some("2026-12-23T07:10:03.290Z")
+        );
+
+        // Explicit --document on .plain.txt still works cleanly (skipping /phonemes/ lines).
+        let explicit_plain = UtterancesArgs {
+            after: None,
+            since: None,
+            include_uncertain: true,
+            document: Some(plain_path.display().to_string()),
+            dir: None,
+        }
+        .query(&home, now)?;
+        assert_eq!(
+            explicit_plain
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thinking about the", "hello from computer audio"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

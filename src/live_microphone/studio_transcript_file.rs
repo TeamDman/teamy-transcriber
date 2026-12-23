@@ -1,5 +1,15 @@
-//! Plain-text journal for opt-in Studio microphone sessions.
+//! Dual-verbosity auto-saved transcripts for opt-in Studio microphone sessions.
+//!
+//! Writes two sibling files atomically per session:
+//! - `{datetime}.plain.txt`: clean human-readable words and phonemes using
+//!   indentation alone to distinguish microphone (0/2 spaces) from playback
+//!   (8/10 spaces), with no numeric prefixes, speaker labels, or timing lines.
+//! - `{datetime}.detailed.ndjson`: newline-delimited JSON [`StudioTranscriptEvent`]
+//!   records with exact millisecond timestamps, durations, silence gaps, hourly
+//!   anchors, speaker labels, words, and phonemes.
 
+use super::studio_transcript_event::StudioTranscriptEvent;
+use super::studio_transcript_paths::StudioTranscriptPaths;
 use crate::transcript::TranscriptSpeaker;
 use chrono::DateTime;
 use chrono::SecondsFormat;
@@ -11,7 +21,6 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
-use std::path::PathBuf;
 
 /// Ignore sub-50ms clock/packet-boundary jitter between contiguous windows,
 /// matching the capture gap threshold in `live_microphone::WindowRecorder`.
@@ -19,32 +28,54 @@ const SILENCE_GAP_MIN_MS: i64 = 50;
 
 pub(super) struct StudioTranscriptFile {
     labels: [String; 2],
-    path: PathBuf,
-    file: File,
+    paths: StudioTranscriptPaths,
+    plain_file: File,
+    detailed_file: File,
     last_anchor: DateTime<Utc>,
     last_window_end: DateTime<Utc>,
 }
 
 impl StudioTranscriptFile {
-    pub(super) fn create(
-        path: &Path,
+    pub(super) fn create_in_dir(
+        dir: &Path,
         started_at: DateTime<Utc>,
         labels: [String; 2],
     ) -> Result<Self> {
-        let file = File::create_new(path)
-            .wrap_err_with(|| format!("could not create new transcript {}", path.display()))?;
+        let (paths, plain_file, detailed_file) =
+            StudioTranscriptPaths::create_pair_in_dir(dir, started_at)?;
+        Self::from_files(paths, plain_file, detailed_file, started_at, labels)
+    }
+
+    fn from_files(
+        paths: StudioTranscriptPaths,
+        plain_file: File,
+        detailed_file: File,
+        started_at: DateTime<Utc>,
+        labels: [String; 2],
+    ) -> Result<Self> {
         let mut journal = Self {
             labels,
-            path: path.to_path_buf(),
-            file,
+            paths,
+            plain_file,
+            detailed_file,
             last_anchor: started_at,
             last_window_end: started_at,
         };
-        journal.write(&format!(
-            "4| {} elapsed=0s\n",
-            started_at.to_rfc3339_opts(SecondsFormat::Millis, true)
-        ))?;
+        let mut line = String::new();
+        append_event(
+            &mut line,
+            &StudioTranscriptEvent::SessionStart {
+                timestamp: format_rfc3339_millis(started_at),
+                mic_label: journal.labels[0].clone(),
+                playback_label: journal.labels[1].clone(),
+            },
+        )?;
+        journal.write_detailed(&line)?;
         Ok(journal)
+    }
+
+    pub(super) const fn paths(&self) -> &StudioTranscriptPaths {
+        &self.paths
     }
 
     pub(super) fn write_chunk(
@@ -55,33 +86,60 @@ impl StudioTranscriptFile {
         phonemes: impl IntoIterator<Item = impl AsRef<str>>,
         words: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<()> {
-        let speaker = speaker
-            .map(|s| self.labels[usize::from(matches!(s, TranscriptSpeaker::Playback))].as_str());
-        let mut chunk = String::new();
+        let is_playback = matches!(speaker, Some(TranscriptSpeaker::Playback));
+        let speaker_label = speaker
+            .map(|s| self.labels[usize::from(matches!(s, TranscriptSpeaker::Playback))].clone());
+        let normalized_words = collect_normalized_lines(words);
+        let normalized_phonemes = collect_normalized_lines(phonemes);
+
+        let mut detailed = String::new();
         let gap_ms = (captured_at - self.last_window_end).num_milliseconds();
         if gap_ms >= SILENCE_GAP_MIN_MS
             && let Ok(gap_ms) = u64::try_from(gap_ms)
         {
-            write_duration_line(&mut chunk, None, gap_ms)?;
+            append_event(
+                &mut detailed,
+                &StudioTranscriptEvent::Gap {
+                    timestamp: format_rfc3339_millis(self.last_window_end),
+                    duration_ms: gap_ms,
+                },
+            )?;
         }
         let elapsed = (captured_at - self.last_anchor).num_seconds();
         let anchor_due = elapsed >= 3_600;
-        if anchor_due {
-            let (hours, minutes, seconds) = (elapsed / 3_600, elapsed / 60 % 60, elapsed % 60);
-            writeln!(
-                chunk,
-                "4| {} elapsed={hours}h {minutes:02}m {seconds:02}s",
-                captured_at.to_rfc3339_opts(SecondsFormat::Millis, true)
+        if anchor_due && let Ok(elapsed_secs) = u64::try_from(elapsed) {
+            append_event(
+                &mut detailed,
+                &StudioTranscriptEvent::Anchor {
+                    timestamp: format_rfc3339_millis(captured_at),
+                    elapsed_secs,
+                },
             )?;
         }
-        for text in phonemes {
-            write_lines(&mut chunk, 1, speaker, text.as_ref())?;
+        append_event(
+            &mut detailed,
+            &StudioTranscriptEvent::Utterance {
+                captured_at: format_rfc3339_millis(captured_at),
+                duration_ms,
+                speaker: speaker_label,
+                is_playback,
+                words: normalized_words.clone(),
+                phonemes: normalized_phonemes.clone(),
+            },
+        )?;
+        self.write_detailed(&detailed)?;
+
+        let mut plain = String::new();
+        write_plain_utterance(
+            &mut plain,
+            is_playback,
+            &normalized_words,
+            &normalized_phonemes,
+        )?;
+        if !plain.is_empty() {
+            self.write_plain(&plain)?;
         }
-        for text in words {
-            write_lines(&mut chunk, 2, speaker, text.as_ref())?;
-        }
-        write_duration_line(&mut chunk, speaker, duration_ms)?;
-        self.write(&chunk)?;
+
         if anchor_due {
             self.last_anchor = captured_at;
         }
@@ -95,41 +153,86 @@ impl StudioTranscriptFile {
         Ok(())
     }
 
-    fn write(&mut self, text: &str) -> Result<()> {
-        self.file
+    fn write_plain(&mut self, text: &str) -> Result<()> {
+        self.plain_file
             .write_all(text.as_bytes())
-            .and_then(|()| self.file.flush())
-            .wrap_err_with(|| format!("could not write transcript {}", self.path.display()))
+            .and_then(|()| self.plain_file.flush())
+            .wrap_err_with(|| {
+                format!(
+                    "could not write plain transcript {}",
+                    self.paths.plain.display()
+                )
+            })
+    }
+
+    fn write_detailed(&mut self, text: &str) -> Result<()> {
+        self.detailed_file
+            .write_all(text.as_bytes())
+            .and_then(|()| self.detailed_file.flush())
+            .wrap_err_with(|| {
+                format!(
+                    "could not write detailed transcript {}",
+                    self.paths.detailed.display()
+                )
+            })
     }
 }
 
-fn write_duration_line(chunk: &mut String, speaker: Option<&str>, duration_ms: u64) -> Result<()> {
-    write!(chunk, "3| ")?;
-    if let Some(speaker) = speaker {
-        write!(chunk, "{speaker}: ")?;
+/// Append one utterance's words and optional phonemes in `.plain.txt` indentation format.
+///
+/// - Microphone utterances: words at column 0, phonemes indented 2 spaces in `/.../`.
+/// - Playback utterances: words indented 8 spaces, phonemes indented 10 spaces in `/.../`.
+///
+/// # Errors
+///
+/// Returns a formatting error only if writing into `out` fails.
+pub(crate) fn write_plain_utterance(
+    out: &mut String,
+    is_playback: bool,
+    words: &[String],
+    phonemes: &[String],
+) -> Result<()> {
+    let (word_indent, phoneme_indent) = if is_playback {
+        ("        ", "          ")
+    } else {
+        ("", "  ")
+    };
+    for line in words {
+        writeln!(out, "{word_indent}{line}")?;
     }
-    writeln!(
-        chunk,
-        "+{}.{:03}s",
-        duration_ms / 1_000,
-        duration_ms % 1_000
-    )?;
+    for line in phonemes {
+        writeln!(out, "{phoneme_indent}/{line}/")?;
+    }
     Ok(())
 }
 
-fn write_lines(chunk: &mut String, prefix: u8, speaker: Option<&str>, text: &str) -> Result<()> {
-    if text.trim().is_empty() {
-        return Ok(());
-    }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    for line in normalized.lines() {
-        write!(chunk, "{prefix}| ")?;
-        if let Some(speaker) = speaker {
-            write!(chunk, "{speaker}: ")?;
+fn format_rfc3339_millis(timestamp: DateTime<Utc>) -> String {
+    timestamp.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn append_event(out: &mut String, event: &StudioTranscriptEvent) -> Result<()> {
+    let encoded = facet_json::to_string(event)?;
+    out.push_str(&encoded);
+    out.push('\n');
+    Ok(())
+}
+
+fn collect_normalized_lines(items: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in items {
+        let text = item.as_ref();
+        if text.trim().is_empty() {
+            continue;
         }
-        writeln!(chunk, "{line}")?;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        for line in normalized.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+        }
     }
-    Ok(())
+    lines
 }
 
 #[cfg(test)]
@@ -139,141 +242,177 @@ mod tests {
     use std::fs;
     use uuid::Uuid;
 
+    fn read_events(path: &Path) -> Result<Vec<StudioTranscriptEvent>> {
+        let content = fs::read_to_string(path)?;
+        content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| Ok(facet_json::from_str::<StudioTranscriptEvent>(line)?))
+            .collect()
+    }
+
     #[test]
-    fn studio_markers_follow_audio_windows_and_never_replace_existing_journals() -> Result<()> {
-        let path = env::temp_dir().join(format!("studio-journal-{}.txt", Uuid::new_v4()));
+    fn plain_and_detailed_files_follow_exact_formats_and_collision_suffixes() -> Result<()> {
+        let dir = env::temp_dir().join(format!("studio-dual-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
         let start: DateTime<Utc> = "2026-12-05T05:06:07Z".parse()?;
-        let mut journal =
-            StudioTranscriptFile::create(&path, start, ["Mic".into(), "Guest".into()])?;
-        let _duplicate = StudioTranscriptFile::create(&path, start, ["Mic".into(), "Guest".into()])
-            .err()
-            .expect("duplicate journal creation should fail");
-        journal.write_chunk(
+
+        let mut first =
+            StudioTranscriptFile::create_in_dir(&dir, start, ["Mic".into(), "Guest".into()])?;
+        assert_eq!(
+            first.paths().plain.file_name().and_then(|n| n.to_str()),
+            Some("20261205T050607Z.plain.txt")
+        );
+        assert_eq!(
+            first.paths().detailed.file_name().and_then(|n| n.to_str()),
+            Some("20261205T050607Z.detailed.ndjson")
+        );
+
+        // Creating another session at the exact same second suffixes -2 without overwriting.
+        let second =
+            StudioTranscriptFile::create_in_dir(&dir, start, ["Mic".into(), "Guest".into()])?;
+        assert_eq!(
+            second.paths().plain.file_name().and_then(|n| n.to_str()),
+            Some("20261205T050607Z-2.plain.txt")
+        );
+        assert_eq!(
+            second.paths().detailed.file_name().and_then(|n| n.to_str()),
+            Some("20261205T050607Z-2.detailed.ndjson")
+        );
+        drop(second);
+
+        first.write_chunk(
             start + TimeDelta::minutes(59),
             125,
             None,
-            ["fə\r\ndo"],
-            ["one\r4| not an anchor"],
+            ["θɪ̃ŋkɪ̃ŋəbaʊtðiz"],
+            ["thinking about the"],
         )?;
-        journal.write_chunk(
+        first.write_chunk(
             start + TimeDelta::hours(1),
             4_010,
             Some(TranscriptSpeaker::Playback),
-            ["up"],
-            ["two", "three"],
+            ["həloʊ"],
+            ["hello from computer audio", "second line"],
         )?;
-        journal.write_chunk(
+        // Empty chunk produces no lines in .plain.txt but is recorded in .detailed.ndjson.
+        first.write_chunk(
             start + TimeDelta::hours(1) + TimeDelta::seconds(3),
             90,
             None,
             [] as [&str; 0],
             [] as [&str; 0],
         )?;
-        journal.write_chunk(
+        first.write_chunk(
             start + TimeDelta::hours(4) + TimeDelta::seconds(1),
             1_200,
-            None,
-            ["last"],
-            ["end"],
+            Some(TranscriptSpeaker::Mic),
+            ["fə\r\ndo"],
+            ["one\rtwo"],
         )?;
-        drop(journal);
-        let contents = fs::read_to_string(&path);
-        fs::remove_file(path)?;
-        assert_eq!(
-            contents?,
-            concat!(
-                "4| 2026-12-05T05:06:07.000Z elapsed=0s\n",
-                "3| +3540.000s\n",
-                "1| fə\n1| do\n2| one\n2| 4| not an anchor\n3| +0.125s\n",
-                "3| +59.875s\n",
-                "4| 2026-12-05T06:06:07.000Z elapsed=1h 00m 00s\n",
-                "1| Guest: up\n2| Guest: two\n2| Guest: three\n3| Guest: +4.010s\n",
-                "3| +0.090s\n",
-                "3| +10796.990s\n",
-                "4| 2026-12-05T09:06:08.000Z elapsed=3h 00m 01s\n",
-                "1| last\n2| end\n3| +1.200s\n",
-            ),
-        );
-        Ok(())
-    }
 
-    #[test]
-    fn silence_gap_emits_unprefixed_delta_and_chunks_keep_speaker_prefixes() -> Result<()> {
-        let path = env::temp_dir().join(format!("studio-journal-gap-{}.txt", Uuid::new_v4()));
-        let start: DateTime<Utc> = "2026-12-21T22:40:00.000Z".parse()?;
-        let mut journal =
-            StudioTranscriptFile::create(&path, start, ["Mic".into(), "System".into()])?;
-        // Reproduces the real multi-source call where System leaves for >1 minute and returns.
-        journal.write_chunk(
-            start,
-            1_344,
-            Some(TranscriptSpeaker::Playback),
-            ["elipækɪ̃neɪmɪ̃nut"],
-            ["We'll be back in a minute."],
-        )?;
-        journal.write_chunk(
-            start + TimeDelta::milliseconds(1_344),
-            960,
-            Some(TranscriptSpeaker::Mic),
-            ["nʲe"],
-            ["Yep."],
-        )?;
-        journal.write_chunk(
-            start + TimeDelta::milliseconds(2_304),
-            1_056,
-            Some(TranscriptSpeaker::Mic),
-            [] as [&str; 0],
-            [] as [&str; 0],
-        )?;
-        // 74.210s of silence before System speaks again.
-        let returned_at = start + TimeDelta::milliseconds(3_360 + 74_210);
-        journal.write_chunk(
-            returned_at,
-            1_152,
-            Some(TranscriptSpeaker::Playback),
-            ["æ̃mbæk"],
-            ["I am back."],
-        )?;
-        journal.write_chunk(
-            returned_at + TimeDelta::milliseconds(1_152),
-            2_144,
-            Some(TranscriptSpeaker::Mic),
-            ["ɹaɪtaɪθɪ̃ŋkwiɹpʰɹɪtikɪd"],
-            ["Right. I think we're pretty good."],
-        )?;
-        drop(journal);
-        let contents = fs::read_to_string(&path);
-        fs::remove_file(path)?;
+        let plain_path = first.paths().plain.clone();
+        let detailed_path = first.paths().detailed.clone();
+        drop(first);
+
+        let plain = fs::read_to_string(&plain_path)?;
         assert_eq!(
-            contents?,
+            plain,
             concat!(
-                "4| 2026-12-21T22:40:00.000Z elapsed=0s\n",
-                "1| System: elipækɪ̃neɪmɪ̃nut\n",
-                "2| System: We'll be back in a minute.\n",
-                "3| System: +1.344s\n",
-                "1| Mic: nʲe\n",
-                "2| Mic: Yep.\n",
-                "3| Mic: +0.960s\n",
-                "3| Mic: +1.056s\n",
-                "3| +74.210s\n",
-                "1| System: æ̃mbæk\n",
-                "2| System: I am back.\n",
-                "3| System: +1.152s\n",
-                "1| Mic: ɹaɪtaɪθɪ̃ŋkwiɹpʰɹɪtikɪd\n",
-                "2| Mic: Right. I think we're pretty good.\n",
-                "3| Mic: +2.144s\n",
+                "thinking about the\n",
+                "  /θɪ̃ŋkɪ̃ŋəbaʊtðiz/\n",
+                "        hello from computer audio\n",
+                "        second line\n",
+                "          /həloʊ/\n",
+                "one\n",
+                "two\n",
+                "  /fə/\n",
+                "  /do/\n",
             ),
         );
+        for forbidden in ["1|", "2|", "3|", "4|", "Mic:", "Guest:", "elapsed=", "+"] {
+            assert!(
+                !plain.contains(forbidden),
+                "plain transcript must not contain {forbidden:?}: {plain}"
+            );
+        }
+
+        let events = read_events(&detailed_path)?;
+        assert_eq!(
+            events,
+            vec![
+                StudioTranscriptEvent::SessionStart {
+                    timestamp: "2026-12-05T05:06:07.000Z".into(),
+                    mic_label: "Mic".into(),
+                    playback_label: "Guest".into(),
+                },
+                StudioTranscriptEvent::Gap {
+                    timestamp: "2026-12-05T05:06:07.000Z".into(),
+                    duration_ms: 3_540_000,
+                },
+                StudioTranscriptEvent::Utterance {
+                    captured_at: "2026-12-05T06:05:07.000Z".into(),
+                    duration_ms: 125,
+                    speaker: None,
+                    is_playback: false,
+                    words: vec!["thinking about the".into()],
+                    phonemes: vec!["θɪ̃ŋkɪ̃ŋəbaʊtðiz".into()],
+                },
+                StudioTranscriptEvent::Gap {
+                    timestamp: "2026-12-05T06:05:07.125Z".into(),
+                    duration_ms: 59_875,
+                },
+                StudioTranscriptEvent::Anchor {
+                    timestamp: "2026-12-05T06:06:07.000Z".into(),
+                    elapsed_secs: 3_600,
+                },
+                StudioTranscriptEvent::Utterance {
+                    captured_at: "2026-12-05T06:06:07.000Z".into(),
+                    duration_ms: 4_010,
+                    speaker: Some("Guest".into()),
+                    is_playback: true,
+                    words: vec!["hello from computer audio".into(), "second line".into()],
+                    phonemes: vec!["həloʊ".into()],
+                },
+                StudioTranscriptEvent::Utterance {
+                    captured_at: "2026-12-05T06:06:10.000Z".into(),
+                    duration_ms: 90,
+                    speaker: None,
+                    is_playback: false,
+                    words: Vec::new(),
+                    phonemes: Vec::new(),
+                },
+                StudioTranscriptEvent::Gap {
+                    timestamp: "2026-12-05T06:06:11.010Z".into(),
+                    duration_ms: 10_796_990,
+                },
+                StudioTranscriptEvent::Anchor {
+                    timestamp: "2026-12-05T09:06:08.000Z".into(),
+                    elapsed_secs: 10_801,
+                },
+                StudioTranscriptEvent::Utterance {
+                    captured_at: "2026-12-05T09:06:08.000Z".into(),
+                    duration_ms: 1_200,
+                    speaker: Some("Mic".into()),
+                    is_playback: false,
+                    words: vec!["one".into(), "two".into()],
+                    phonemes: vec!["fə".into(), "do".into()],
+                },
+            ]
+        );
+
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
     fn overlapping_windows_and_sub_threshold_jitter_do_not_emit_spurious_gaps() -> Result<()> {
-        let path = env::temp_dir().join(format!("studio-journal-overlap-{}.txt", Uuid::new_v4()));
+        let dir = env::temp_dir().join(format!("studio-dual-overlap-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
         let start: DateTime<Utc> = "2026-12-21T22:40:00.000Z".parse()?;
         let mut journal =
-            StudioTranscriptFile::create(&path, start, ["Mic".into(), "System".into()])?;
-        // System speaks from 0.000s to 5.000s.
+            StudioTranscriptFile::create_in_dir(&dir, start, ["Mic".into(), "System".into()])?;
+
         journal.write_chunk(
             start,
             5_000,
@@ -281,8 +420,7 @@ mod tests {
             ["lɔ̃ŋ"],
             ["Long sentence."],
         )?;
-        // Mic spoke concurrently from 2.000s to 2.960s and arrives after System.
-        // Must not emit a negative gap or rewind the high-water mark below 5.000s.
+        // Concurrent mic window arriving after playback must not emit a gap or rewind high-water mark.
         journal.write_chunk(
             start + TimeDelta::milliseconds(2_000),
             960,
@@ -290,7 +428,7 @@ mod tests {
             ["jɛp"],
             ["Yep."],
         )?;
-        // Contiguous System window starting 20ms later (device-clock jitter < 50ms).
+        // 20ms jitter (< 50ms) does not emit a gap.
         journal.write_chunk(
             start + TimeDelta::milliseconds(5_020),
             1_000,
@@ -298,7 +436,7 @@ mod tests {
             ["nɛkst"],
             ["Next."],
         )?;
-        // Real 50ms silence gap after 6.020s -> starts at 6.070s.
+        // Exact 50ms silence gap after 6.020s -> emits Gap(50ms).
         journal.write_chunk(
             start + TimeDelta::milliseconds(6_070),
             500,
@@ -306,28 +444,38 @@ mod tests {
             ["dʌn"],
             ["Done."],
         )?;
+
+        let plain_path = journal.paths().plain.clone();
+        let detailed_path = journal.paths().detailed.clone();
         drop(journal);
-        let contents = fs::read_to_string(&path);
-        fs::remove_file(path)?;
+
         assert_eq!(
-            contents?,
+            fs::read_to_string(&plain_path)?,
             concat!(
-                "4| 2026-12-21T22:40:00.000Z elapsed=0s\n",
-                "1| System: lɔ̃ŋ\n",
-                "2| System: Long sentence.\n",
-                "3| System: +5.000s\n",
-                "1| Mic: jɛp\n",
-                "2| Mic: Yep.\n",
-                "3| Mic: +0.960s\n",
-                "1| System: nɛkst\n",
-                "2| System: Next.\n",
-                "3| System: +1.000s\n",
-                "3| +0.050s\n",
-                "1| Mic: dʌn\n",
-                "2| Mic: Done.\n",
-                "3| Mic: +0.500s\n",
+                "        Long sentence.\n",
+                "          /lɔ̃ŋ/\n",
+                "Yep.\n",
+                "  /jɛp/\n",
+                "        Next.\n",
+                "          /nɛkst/\n",
+                "Done.\n",
+                "  /dʌn/\n",
             ),
         );
+
+        let gaps: Vec<(String, u64)> = read_events(&detailed_path)?
+            .into_iter()
+            .filter_map(|event| match event {
+                StudioTranscriptEvent::Gap {
+                    timestamp,
+                    duration_ms,
+                } => Some((timestamp, duration_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps, vec![("2026-12-21T22:40:06.020Z".into(), 50)]);
+
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

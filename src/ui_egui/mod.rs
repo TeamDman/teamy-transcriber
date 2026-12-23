@@ -4,7 +4,9 @@
 //! application builds its views on this single import path.
 mod app;
 pub mod audio_player;
+pub mod command_palette;
 pub mod control_bar;
+pub mod control_bar_state;
 mod dot_delivery;
 pub mod fonts;
 pub(crate) mod headless;

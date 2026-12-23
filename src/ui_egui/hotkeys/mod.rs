@@ -4,12 +4,14 @@
 mod win32_listener;
 
 use crate::live_microphone::SpeechFlushSignal;
+use crate::live_microphone::TranscriptRotateSignal;
 use crate::paths::AppHome;
 use crate::ui_egui::overlay::DictationOverlay;
 use crate::ui_egui::session::StudioData;
 use crate::ui_egui::views::live::format_transcript;
 use chrono::DateTime;
 use chrono::Local;
+use chrono::Utc;
 use eframe::egui::Context;
 use eframe::egui::Key;
 use eframe::egui::Modifiers;
@@ -696,19 +698,22 @@ pub(crate) struct SharedHotkeyState {
     pub overlay: OverlayState,
 }
 
-/// Prepare a fresh document if needed and mark the native dictation overlay as Listening.
+/// Prepare a fresh document if needed, rotate auto-saved transcripts for the overlay
+/// session, and mark the native dictation overlay as Listening.
 pub(crate) fn open_dictation_overlay(
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
+    rotate_signal: &Arc<TranscriptRotateSignal>,
     hotkey_label: String,
 ) {
+    let opened_at = Utc::now();
+    rotate_signal.request_rotate(opened_at);
     if let Ok(mut data) = studio.lock() {
         if !data.active_document().is_empty() {
             data.new_document();
         }
         data.return_to_live_document();
-        data.dot_batches
-            .open_popup(chrono::Utc::now().timestamp_micros());
+        data.dot_batches.open_popup(opened_at.timestamp_micros());
     }
     if let Ok(mut state) = shared.lock() {
         state.overlay.phase = OverlayPhase::Listening;
@@ -806,6 +811,7 @@ impl HotkeyManager {
         app_home: AppHome,
         studio: Arc<Mutex<StudioData>>,
         flush_signal: Arc<SpeechFlushSignal>,
+        rotate_signal: Arc<TranscriptRotateSignal>,
         ctx: Context,
     ) -> Self {
         let (config, load_error) = match HotkeyConfig::load(&app_home) {
@@ -835,12 +841,13 @@ impl HotkeyManager {
             Arc::clone(&shared),
             studio,
             flush_signal,
+            rotate_signal,
             Arc::clone(&copy_options),
             overlay.notifier(),
             ctx,
         );
         #[cfg(not(windows))]
-        let _ = (studio, flush_signal, ctx);
+        let _ = (studio, flush_signal, rotate_signal, ctx);
 
         let manager = Self {
             app_home,
@@ -1068,7 +1075,7 @@ mod tests {
     use super::*;
     use crate::ui_egui::session::StudioSource;
     use crate::ui_egui::session::TranscriptUtterance;
-    use chrono::Utc;
+    use chrono::TimeDelta;
 
     #[test]
     fn hotkey_config_round_trips_on_disk() -> Result<()> {
@@ -1177,5 +1184,27 @@ mod tests {
         let data = studio.lock().expect("studio lock");
         assert_eq!(data.documents.len(), 2);
         assert!(data.active_document().is_empty());
+    }
+
+    #[test]
+    fn opening_dictation_overlay_requests_transcript_rotation_and_new_session_start() {
+        let shared = Arc::new(Mutex::new(SharedHotkeyState::default()));
+        let studio = Arc::new(Mutex::new(StudioData::default()));
+        let rotate_signal = Arc::new(TranscriptRotateSignal::default());
+
+        open_dictation_overlay(&shared, &studio, &rotate_signal, "F9".to_owned());
+
+        let state = shared.lock().expect("shared hotkey state lock");
+        assert_eq!(state.overlay.phase, OverlayPhase::Listening);
+        assert!(state.overlay.request_start_session);
+        assert_eq!(state.overlay.open_generation, 1);
+        drop(state);
+
+        // Windows finishing at or after overlay open trigger transcript pair rotation.
+        assert!(
+            rotate_signal
+                .take_if_due(Utc::now() + TimeDelta::seconds(1))
+                .is_some()
+        );
     }
 }

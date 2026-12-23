@@ -1,4 +1,5 @@
 use super::LiveTelemetrySink;
+use super::TranscriptRotateSignal;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use std::path::PathBuf;
@@ -75,11 +76,14 @@ pub struct LiveTranscriptionOptions {
     pub(crate) keep_recording: bool,
     pub(crate) inactivity: Option<Duration>,
     pub(crate) transcript_file: Option<PathBuf>,
-    pub(crate) studio_transcript_file: Option<(PathBuf, [String; 2])>,
+    /// Target directory and `[mic_label, playback_label]` for paired Studio transcripts.
+    pub(crate) studio_transcript_dir: Option<(PathBuf, [String; 2])>,
     /// Optional UI sink for device, level, model-stage, and window events.
     pub(crate) telemetry: Option<LiveTelemetrySink>,
     /// Optional signal to force immediate flushing of buffered speech windows.
     pub(crate) flush_signal: Option<Arc<SpeechFlushSignal>>,
+    /// Optional signal requesting mid-session rotation to a fresh Studio transcript pair.
+    pub(crate) rotate_signal: Option<Arc<TranscriptRotateSignal>>,
 }
 
 impl std::fmt::Debug for LiveTranscriptionOptions {
@@ -90,9 +94,10 @@ impl std::fmt::Debug for LiveTranscriptionOptions {
             .field("keep_recording", &self.keep_recording)
             .field("inactivity", &self.inactivity)
             .field("transcript_file", &self.transcript_file)
-            .field("studio_transcript_file", &self.studio_transcript_file)
+            .field("studio_transcript_dir", &self.studio_transcript_dir)
             .field("telemetry", &self.telemetry.is_some())
             .field("flush_signal", &self.flush_signal.is_some())
+            .field("rotate_signal", &self.rotate_signal.is_some())
             .finish()
     }
 }

@@ -6,6 +6,7 @@ use super::slot_ltr;
 use super::slot_rtl;
 use super::waveforms::WaveformCanvasOptions;
 use super::waveforms::paint_waveform_canvas;
+use crate::live_microphone::write_plain_utterance;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::icons::icon_menu_button;
@@ -697,6 +698,40 @@ pub fn format_transcript(
     out
 }
 
+/// Format live utterances using the exact `.plain.txt` indentation layout
+/// (0/2 spaces for microphone, 8/10 spaces for computer audio, no prefixes or timestamps).
+#[must_use]
+pub fn format_plain_transcript(utterances: &[TranscriptUtterance]) -> String {
+    let mut out = String::new();
+    for utterance in utterances {
+        let words: Vec<String> = utterance
+            .words
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let phonemes: Vec<String> = utterance
+            .phonemes
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let _ = write_plain_utterance(
+            &mut out,
+            utterance.source == StudioSource::Playback,
+            &words,
+            &phonemes,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +795,27 @@ mod tests {
         assert_eq!(
             format_transcript(&items, false, false),
             "Mic: Hi there\nSystem: Hello back"
+        );
+    }
+
+    #[test]
+    fn format_plain_transcript_uses_indentation_only_without_speaker_prefixes() {
+        let items = vec![
+            utterance(
+                StudioSource::Microphone,
+                "thinking about the",
+                "θɪ̃ŋkɪ̃ŋəbaʊtðiz",
+            ),
+            utterance(StudioSource::Playback, "hello from computer audio", "həloʊ"),
+        ];
+        assert_eq!(
+            format_plain_transcript(&items),
+            concat!(
+                "thinking about the\n",
+                "  /θɪ̃ŋkɪ̃ŋəbaʊtðiz/\n",
+                "        hello from computer audio\n",
+                "          /həloʊ/\n",
+            )
         );
     }
 

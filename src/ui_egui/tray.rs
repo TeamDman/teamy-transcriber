@@ -45,6 +45,27 @@ impl StudioTray {
         self.inner.as_ref().is_some_and(platform::Win32Tray::alive)
     }
 
+    /// Whether toggling the live Windows log console is available.
+    #[must_use]
+    pub fn supports_log_console(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.available()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Toggle the live Windows log console window asynchronously via the tray thread.
+    pub fn toggle_log_console(&self) {
+        #[cfg(windows)]
+        if let Some(inner) = &self.inner {
+            inner.toggle_log_console();
+        }
+    }
+
     /// Drain pending tray commands without blocking.
     #[must_use]
     pub fn poll(&self) -> Vec<TrayCommand> {
@@ -154,6 +175,7 @@ mod platform {
     const APP_ICON_RESOURCE_ID: usize = 1;
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
+    const WM_TOGGLE_LOGS: u32 = WM_USER + 2;
     const CMD_SHOW_WINDOW: usize = 0x5100;
     const CMD_EXIT: usize = 0x5101;
     const CMD_SHOW_LOGS: usize = 0x5102;
@@ -201,6 +223,12 @@ mod platform {
             self.thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
+        }
+
+        pub(super) fn toggle_log_console(&self) {
+            let hwnd = HWND(self.hwnd_bits as *mut c_void);
+            // SAFETY: `hwnd` is our live hidden tray window created before `start` returned.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_TOGGLE_LOGS, WPARAM(0), LPARAM(0)) };
         }
 
         pub(super) fn shutdown(&mut self) {
@@ -526,6 +554,16 @@ mod platform {
                     }
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            WM_TOGGLE_LOGS => {
+                with_state(hwnd, |state| {
+                    if state.can_hide_logs() {
+                        state.hide_logs();
+                    } else {
+                        state.show_logs();
+                    }
+                });
                 LRESULT(0)
             }
             WM_CLOSE => {

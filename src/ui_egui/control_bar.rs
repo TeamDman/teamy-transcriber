@@ -1,10 +1,17 @@
-//! Always-visible studio control strip with quiet startup and fault cues.
+//! Decluttered live studio control strip with a collapsible Settings drawer.
+//!
+//! Keeps high-frequency live actions on one calm top row and moves rarely-changed
+//! device, storage, mode, and batching settings into a collapsible drawer that
+//! starts collapsed by default. Performs zero synchronous filesystem I/O.
 
 use crate::live_microphone::ModelComponent;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
+use crate::ui_egui::command_palette::CommandPaletteState;
+use crate::ui_egui::control_bar_state::ControlBarState;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_button;
 use crate::ui_egui::icons::icon_label_button;
+use crate::ui_egui::icons::icon_menu_button;
 use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::ModelStatus;
 use crate::ui_egui::session::OverallModelLoadProgress;
@@ -18,11 +25,22 @@ use crate::ui_egui::views::fixed_slot;
 use crate::ui_egui::views::format_count;
 use crate::ui_egui::views::format_percent_u8;
 use crate::ui_egui::views::slot_rtl;
+use eframe::egui::Button;
 use eframe::egui::ComboBox;
+use eframe::egui::CornerRadius;
+use eframe::egui::Frame;
+use eframe::egui::Margin;
 use eframe::egui::ProgressBar;
+use eframe::egui::Rect;
 use eframe::egui::RichText;
+use eframe::egui::Sense;
+use eframe::egui::Stroke;
+use eframe::egui::StrokeKind;
+use eframe::egui::TextEdit;
 use eframe::egui::Ui;
+use eframe::egui::pos2;
 use eframe::egui::vec2;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Fixed transport button width accommodates `"Start"`, `"Stop"`, and `"Draining..."`.
@@ -35,8 +53,12 @@ const STATUS_ROW_HEIGHT: f32 = 20.0;
 #[derive(Clone, Debug)]
 struct ControlTelemetry {
     session: SessionStatus,
+    speech_active: bool,
+    latest_peak_dbfs: Option<f32>,
     loading: Option<OverallModelLoadProgress>,
     queued_windows: usize,
+    active_plain_transcript: Option<PathBuf>,
+    active_detailed_transcript: Option<PathBuf>,
     model_failure: Option<String>,
     startup_notice: Option<String>,
     last_error: Option<String>,
@@ -54,8 +76,12 @@ impl ControlTelemetry {
             });
         Self {
             session: data.session,
+            speech_active: data.speech_active,
+            latest_peak_dbfs: data.levels.back().map(|sample| sample.peak_dbfs),
             loading: data.overall_loading_progress(),
             queued_windows: data.queue.queued_windows,
+            active_plain_transcript: data.active_transcript.clone(),
+            active_detailed_transcript: data.active_detailed_transcript.clone(),
             model_failure,
             startup_notice: data.startup_notice.clone(),
             last_error: data.last_error.clone(),
@@ -64,16 +90,24 @@ impl ControlTelemetry {
     }
 }
 
-/// Render the top control strip.
+/// Render the decluttered primary control strip and optional collapsible Settings drawer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "control bar coordinates session, device, settings drawer, palette, and Dot slot cleanly"
+)]
 pub fn show(
     ui: &mut Ui,
+    state: &mut ControlBarState,
     settings: &mut SessionSettings,
     devices: &mut DeviceInventory,
     session: &mut SessionController,
+    palette: &mut CommandPaletteState,
+    dot_armed: bool,
+    show_dot_settings: impl FnOnce(&mut Ui, &mut SessionSettings, &SessionController),
 ) {
     let telemetry = ControlTelemetry::read(session);
-    show_session_controls(ui, settings, devices, session, &telemetry);
-    show_transcript_controls(ui, settings, session);
+    show_primary_strip(ui, state, settings, session, palette, &telemetry, dot_armed);
+
     if let Some(loading) = &telemetry.loading {
         ui.add_space(4.0);
         show_loading_strip(ui, loading, telemetry.session, telemetry.queued_windows);
@@ -92,303 +126,60 @@ pub fn show(
         ui.add_space(4.0);
         ui.colored_label(StudioTheme::WARNING, notice);
     }
+    if let Some(error) = &state.error {
+        ui.add_space(4.0);
+        ui.colored_label(StudioTheme::DANGER, error);
+    }
+
+    if state.settings_open {
+        ui.add_space(6.0);
+        show_settings_drawer(ui, state, settings, devices, session, show_dot_settings);
+    }
 }
 
-fn show_session_controls(
+fn show_primary_strip(
     ui: &mut Ui,
-    settings: &mut SessionSettings,
-    devices: &mut DeviceInventory,
+    state: &mut ControlBarState,
+    settings: &SessionSettings,
     session: &mut SessionController,
+    palette: &mut CommandPaletteState,
     telemetry: &ControlTelemetry,
+    dot_armed: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        let previous = (settings.computer_audio, settings.playback.clone());
-        show_device_selectors(ui, settings, devices);
-        if previous != (settings.computer_audio, settings.playback.clone()) {
-            session.apply_playback(settings);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        show_transport_controls(ui, settings, session, telemetry);
+        show_transport_button(ui, settings, session, telemetry);
+        show_live_status_cue(ui, settings, session, telemetry, dot_armed, state);
         ui.separator();
-        ComboBox::from_id_salt("studio-mode")
-            .width(150.0)
-            .selected_text(settings.mode.label())
-            .show_ui(ui, |ui| {
-                for mode in StudioMode::ALL {
-                    ui.selectable_value(&mut settings.mode, mode, mode.label());
-                }
-            });
-        ui.add_enabled_ui(!session.is_running(), |ui| {ui.checkbox(&mut settings.keep_recording, "Keep recordings");});
-        ui.checkbox(&mut settings.listen_only_in_overlay, "Overlay only").on_hover_text(
-            "The microphone opens only while the dictation overlay is active. Models stay warm for the idle cooldown.",
-        );
-        ComboBox::from_id_salt("studio-model-cooldown")
-            .width(74.0)
-            .selected_text(cooldown_label(settings.model_idle_unload_minutes))
-            .show_ui(ui, |ui| {
-                for minutes in [0_u32, 5, 15, 30, 60] {
-                    ui.selectable_value(
-                        &mut settings.model_idle_unload_minutes,
-                        minutes,
-                        cooldown_label(minutes),
-                    );
-                }
-            })
-            .response
-            .on_hover_text("Unload models after this much idle time while the microphone is stopped");
-        #[cfg(windows)]
-        ui.checkbox(&mut settings.minimize_to_tray, "Minimize to tray")
-            .on_hover_text("Restore from the tray icon. Turn off to minimize to the taskbar. Close still exits.");
-    });
-}
+        show_active_transcript_actions(ui, state, settings, session, telemetry);
+        ui.separator();
 
-fn show_transcript_controls(
-    ui: &mut Ui,
-    settings: &mut SessionSettings,
-    session: &SessionController,
-) {
-    let running = session.is_running();
-    let id = ui.make_persistent_id("transcript-folder-error");
-    let mut error = ui.data(|data| data.get_temp::<String>(id));
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!running, |ui| {
-            ui.checkbox(&mut settings.private, "Private")
-                .on_hover_text("Separate unencrypted storage. See Recordings → Private.");
-            ui.checkbox(&mut settings.keep_transcripts, "Keep transcripts")
-                .on_hover_text("Save text independently of audio. Unavailable in Monitor mode.");
-            if settings.private {
-                ui.label("private/transcripts");
-                return;
-            }
-            let mut use_default = settings.transcript_directory == TranscriptDirectory::Default;
-            let changed = ui
-                .checkbox(&mut use_default, "Use default folder")
-                .changed();
-            if changed && use_default {
-                settings.transcript_directory = TranscriptDirectory::Default;
-                error = None;
-            }
-            let browse = ui.button("Browse…");
-            let browse = match &settings.transcript_directory {
-                TranscriptDirectory::Default => browse,
-                TranscriptDirectory::Custom(path) => {
-                    browse.on_hover_text(path.display().to_string())
-                }
-            };
-            if (changed && !use_default) || browse.clicked() {
-                let mut dialog = rfd::FileDialog::new();
-                if let TranscriptDirectory::Custom(path) = &settings.transcript_directory {
-                    dialog = dialog.set_directory(path);
-                }
-                if let Some(path) = dialog.pick_folder() {
-                    settings.transcript_directory = TranscriptDirectory::Custom(path);
-                    error = None;
-                }
-            }
-        });
-        if ui.button("Open transcript folder").clicked() {
-            error = session
-                .transcript_directory(settings)
-                .and_then(|path| {
-                    open::that_detached(path)
-                        .map_err(|error| format!("Could not open folder: {error}"))
-                })
-                .err();
-        }
-    });
-    show_active_transcript_actions(ui, session, &mut error);
-    if settings.computer_audio {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                ui.label("Mic");
-                ui.add(
-                    eframe::egui::TextEdit::singleline(&mut settings.mic_label)
-                        .hint_text("Mic")
-                        .desired_width(90.),
-                );
-                ui.label("System");
-                ui.add(
-                    eframe::egui::TextEdit::singleline(&mut settings.system_label)
-                        .hint_text("System")
-                        .desired_width(90.),
-                );
-            });
-        });
-    }
-    if let Some(message) = &error {
-        ui.colored_label(StudioTheme::DANGER, message);
-    }
-    ui.data_mut(|data| {
-        if let Some(error) = error {
-            data.insert_temp(id, error);
+        let settings_button = if state.settings_open {
+            Button::new(RichText::new("Settings").color(StudioTheme::TEXT))
+                .fill(StudioTheme::ACCENT_DIM)
         } else {
-            data.remove::<String>(id);
+            Button::new("Settings")
+        };
+        if ui
+            .add(settings_button)
+            .on_hover_text("Show or hide device, recording, folder, and batching settings")
+            .clicked()
+        {
+            state.toggle_settings();
+        }
+
+        if ui
+            .add(Button::new("Commands (Ctrl+K)"))
+            .on_hover_text("Open command palette (Ctrl+K or Ctrl+Shift+P)")
+            .clicked()
+        {
+            palette.toggle();
         }
     });
 }
 
-fn show_active_transcript_actions(
+fn show_transport_button(
     ui: &mut Ui,
-    session: &SessionController,
-    error: &mut Option<String>,
-) {
-    ui.horizontal_wrapped(|ui| {
-        let active = session.lock().active_transcript.clone();
-        let has_file = active.is_some();
-        let copy = ui.add_enabled(
-            has_file,
-            eframe::egui::Button::new("Copy active transcript path"),
-        );
-        if copy.clicked()
-            && let Some(path) = &active
-        {
-            ui.ctx().copy_text(path.display().to_string());
-            *error = None;
-        }
-        let open = ui.add_enabled(
-            has_file,
-            eframe::egui::Button::new("Open active transcript in VS Code"),
-        );
-        if open.clicked()
-            && let Some(path) = &active
-        {
-            *error = open_in_vs_code(path).err();
-        }
-        if !has_file {
-            ui.label("No active transcript file");
-        }
-    });
-}
-
-fn open_in_vs_code(path: &std::path::Path) -> Result<(), String> {
-    use std::env;
-    use std::path::PathBuf;
-    use std::process::Command;
-    use std::process::Stdio;
-
-    if !path.is_file() {
-        return Err("The active transcript file is no longer available.".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let mut candidates: Vec<PathBuf> = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
-            .into_iter()
-            .filter_map(env::var_os)
-            .flat_map(|root| {
-                let dir = PathBuf::from(root);
-                [
-                    dir.join("Programs/Microsoft VS Code/Code.exe"),
-                    dir.join("Microsoft VS Code/Code.exe"),
-                ]
-            })
-            .filter(|exe| exe.is_file())
-            .collect();
-        // Fall back to PATH-resolved launchers (covers Scoop and custom installs).
-        candidates.push(PathBuf::from("Code.exe"));
-        candidates.push(PathBuf::from("code.cmd"));
-
-        let mut last_error = None;
-        for executable in candidates {
-            let mut command = Command::new(&executable);
-            // Detached GUI launchers must not inherit Studio's stdio handles
-            // (which may be detached after `FreeConsole()`).
-            command
-                .arg("--reuse-window")
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if executable
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
-            {
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
-            match command.spawn() {
-                Ok(_) => return Ok(()),
-                Err(error) => last_error = Some((executable, error)),
-            }
-        }
-        Err(last_error.map_or_else(
-            || {
-                "Could not open VS Code (neither standard install path nor Code.exe/code.cmd on PATH was found).".into()
-            },
-            |(exe, error)| format!("Could not open VS Code ({}): {error}", exe.display()),
-        ))
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("code")
-            .arg("--reuse-window")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("Could not open VS Code: {error}"))
-    }
-}
-
-fn show_device_selectors(
-    ui: &mut Ui,
-    settings: &mut SessionSettings,
-    devices: &mut DeviceInventory,
-) {
-    ui.label(
-        RichText::new("Microphone")
-            .small()
-            .color(StudioTheme::MUTED),
-    );
-    ComboBox::from_id_salt("studio-mic")
-        .width(190.0)
-        .selected_text(devices.microphone_name(settings.microphone.as_deref()))
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut settings.microphone, None, "System default");
-            for device in &devices.microphones {
-                if let Some(id) = &device.id {
-                    ui.selectable_value(&mut settings.microphone, Some(id.clone()), &device.name);
-                }
-            }
-        });
-    if icon_button(
-        ui,
-        Icon::Refresh,
-        24.0,
-        14.0,
-        StudioTheme::MUTED,
-        false,
-        "Refresh audio devices",
-    )
-    .clicked()
-    {
-        *devices = DeviceInventory::refresh();
-    }
-    ui.separator();
-    ui.checkbox(&mut settings.computer_audio, "Computer Audio");
-    if settings.computer_audio {
-        ComboBox::from_id_salt("studio-playback")
-            .width(170.0)
-            .selected_text(devices.playback_name(settings.playback.as_deref()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut settings.playback, None, "System default");
-                for device in &devices.playback {
-                    if let Some(id) = &device.id {
-                        ui.selectable_value(&mut settings.playback, Some(id.clone()), &device.name);
-                    }
-                }
-            });
-    }
-}
-
-fn show_transport_controls(
-    ui: &mut Ui,
-    settings: &mut SessionSettings,
+    settings: &SessionSettings,
     session: &mut SessionController,
     telemetry: &ControlTelemetry,
 ) {
@@ -418,25 +209,429 @@ fn show_transport_controls(
             session.lock().last_error = Some(error);
         }
     }
-    ui.add_enabled_ui(!running, |ui| {
-        ComboBox::from_id_salt("studio-chunk")
-            .width(88.0)
-            .selected_text(format!("{} ms", settings.chunk_ms.get()))
+}
+
+fn show_live_status_cue(
+    ui: &mut Ui,
+    settings: &SessionSettings,
+    session: &mut SessionController,
+    telemetry: &ControlTelemetry,
+    dot_armed: bool,
+    state: &mut ControlBarState,
+) {
+    let (dot_color, status_text) = match telemetry.session {
+        SessionStatus::Live if telemetry.speech_active => (StudioTheme::SPEECH, "Speech"),
+        SessionStatus::Live => (StudioTheme::SUCCESS, "Live"),
+        SessionStatus::Starting => (StudioTheme::ACCENT, "Starting"),
+        SessionStatus::Draining => (StudioTheme::WARNING, "Draining"),
+        SessionStatus::Idle if settings.listen_only_in_overlay => {
+            (StudioTheme::MUTED, "Overlay only")
+        }
+        SessionStatus::Idle => (StudioTheme::MUTED, "Idle"),
+    };
+
+    let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+    ui.painter()
+        .circle_filled(dot_rect.center(), 4.0, dot_color);
+    ui.label(RichText::new(status_text).small().strong().color(dot_color));
+
+    if telemetry.session == SessionStatus::Live {
+        show_mini_level_meter(ui, telemetry.latest_peak_dbfs, telemetry.speech_active);
+    }
+
+    if settings.private {
+        ui.label(
+            RichText::new("Private")
+                .small()
+                .strong()
+                .color(StudioTheme::WARNING),
+        )
+        .on_hover_text("Private mode enabled (isolated local storage)");
+    }
+
+    if dot_armed
+        && ui
+            .small_button(RichText::new("Dot armed").color(StudioTheme::ACCENT))
+            .on_hover_text("Dot sharing is armed. Click to open Settings.")
+            .clicked()
+    {
+        state.settings_open = true;
+    }
+
+    show_model_residency(ui, settings, session);
+}
+
+fn show_mini_level_meter(ui: &mut Ui, peak_dbfs: Option<f32>, speech_active: bool) {
+    let meter_size = vec2(44.0, 10.0);
+    let (rect, response) = ui.allocate_exact_size(meter_size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(3), StudioTheme::BG);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, StudioTheme::BORDER),
+            StrokeKind::Inside,
+        );
+        let dbfs = peak_dbfs.unwrap_or(-96.0);
+        let level = ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
+        if level > 0.01 {
+            let fill_color = if speech_active {
+                StudioTheme::SPEECH
+            } else {
+                StudioTheme::level_color(dbfs)
+            };
+            let inner = rect.shrink(1.5);
+            let fill_rect = Rect::from_min_max(
+                inner.min,
+                pos2(inner.left() + inner.width() * level, inner.bottom()),
+            );
+            painter.rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+        }
+    }
+    if let Some(dbfs) = peak_dbfs {
+        response.on_hover_text(format!("Live peak {dbfs:.1} dBFS"));
+    }
+}
+
+fn show_active_transcript_actions(
+    ui: &mut Ui,
+    state: &mut ControlBarState,
+    settings: &SessionSettings,
+    session: &SessionController,
+    telemetry: &ControlTelemetry,
+) {
+    let plain = telemetry.active_plain_transcript.as_ref();
+    let detailed = telemetry.active_detailed_transcript.as_ref();
+    let has_plain = plain.is_some();
+    let has_detailed = detailed.is_some();
+    let copied = state.recently_copied_plain_path();
+
+    let copy_label = if copied { "Copied" } else { "Copy plain path" };
+    let copy_fg = if copied {
+        StudioTheme::SUCCESS
+    } else {
+        StudioTheme::TEXT
+    };
+    let copy_response = icon_label_button(
+        ui,
+        Icon::Copy,
+        copy_label,
+        copy_fg,
+        Some(StudioTheme::PANEL_ALT),
+        vec2(108.0, 22.0),
+        has_plain,
+    );
+    let copy_response = if let Some(path) = plain {
+        copy_response.on_hover_text(format!("Copy plain transcript path: {}", path.display()))
+    } else {
+        copy_response.on_disabled_hover_text(
+            "No active transcript file (enable Keep transcripts or Keep recordings in Settings)",
+        )
+    };
+    if copy_response.clicked()
+        && let Some(path) = plain
+    {
+        ui.ctx().copy_text(path.display().to_string());
+        state.mark_plain_path_copied();
+    }
+
+    let open_response = ui.add_enabled(has_plain, Button::new("Open in VS Code"));
+    let open_response = if let Some(path) = plain {
+        open_response.on_hover_text(format!("Open plain transcript: {}", path.display()))
+    } else {
+        open_response.on_disabled_hover_text("No active transcript file")
+    };
+    if open_response.clicked()
+        && let Some(path) = plain
+    {
+        state.open_in_vs_code(path.clone(), ui.ctx().clone());
+    }
+
+    icon_menu_button(
+        ui,
+        Icon::MoreHorizontal,
+        22.0,
+        13.0,
+        StudioTheme::MUTED,
+        "More transcript file actions (detailed .ndjson, copy paths, open folder)",
+        |ui| {
+            if ui
+                .add_enabled(
+                    has_detailed,
+                    Button::new("Open detailed transcript in VS Code (.ndjson)"),
+                )
+                .clicked()
+            {
+                if let Some(path) = detailed {
+                    state.open_in_vs_code(path.clone(), ui.ctx().clone());
+                }
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_detailed,
+                    Button::new("Copy detailed transcript path (.ndjson)"),
+                )
+                .clicked()
+            {
+                if let Some(path) = detailed {
+                    ui.ctx().copy_text(path.display().to_string());
+                    state.error = None;
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Open transcript folder").clicked() {
+                let (home, directory) = session.transcript_destination(settings);
+                state.open_transcript_folder(home, directory, ui.ctx().clone());
+                ui.close();
+            }
+        },
+    );
+}
+
+fn show_settings_drawer(
+    ui: &mut Ui,
+    state: &mut ControlBarState,
+    settings: &mut SessionSettings,
+    devices: &mut DeviceInventory,
+    session: &SessionController,
+    show_dot_settings: impl FnOnce(&mut Ui, &mut SessionSettings, &SessionController),
+) {
+    let running = session.is_running();
+    Frame::new()
+        .fill(StudioTheme::PANEL_ALT)
+        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            show_audio_settings_row(ui, settings, devices, session, running);
+            ui.add_space(4.0);
+            show_session_settings_row(ui, settings, running);
+            ui.add_space(4.0);
+            show_storage_settings_row(ui, state, settings, session, running);
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            show_dot_settings(ui, settings, session);
+        });
+}
+
+fn show_audio_settings_row(
+    ui: &mut Ui,
+    settings: &mut SessionSettings,
+    devices: &mut DeviceInventory,
+    session: &SessionController,
+    running: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let previous = (settings.computer_audio, settings.playback.clone());
+        show_device_selectors(ui, settings, devices);
+        if previous != (settings.computer_audio, settings.playback.clone()) {
+            session.apply_playback(settings);
+        }
+        if settings.computer_audio {
+            ui.separator();
+            ui.add_enabled_ui(!running, |ui| {
+                ui.label(RichText::new("Mic label").small().color(StudioTheme::MUTED));
+                ui.add(
+                    TextEdit::singleline(&mut settings.mic_label)
+                        .hint_text("Mic")
+                        .desired_width(84.0),
+                );
+                ui.label(
+                    RichText::new("System label")
+                        .small()
+                        .color(StudioTheme::MUTED),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut settings.system_label)
+                        .hint_text("System")
+                        .desired_width(84.0),
+                );
+            });
+        }
+    });
+}
+
+fn show_session_settings_row(ui: &mut Ui, settings: &mut SessionSettings, running: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Output mode")
+                .small()
+                .color(StudioTheme::MUTED),
+        );
+        ComboBox::from_id_salt("studio-mode")
+            .width(146.0)
+            .selected_text(settings.mode.label())
             .show_ui(ui, |ui| {
-                for chunk in [500_u64, 1_000, 2_000, 5_000, 10_000] {
-                    if let Ok(chunk) = MicrophoneChunkMilliseconds::try_from(chunk) {
-                        ui.selectable_value(
-                            &mut settings.chunk_ms,
-                            chunk,
-                            format!("{} ms", chunk.get()),
-                        );
+                for mode in StudioMode::ALL {
+                    ui.selectable_value(&mut settings.mode, mode, mode.label());
+                }
+            });
+        ui.add_enabled_ui(!running, |ui| {
+            ui.label(RichText::new("Chunk").small().color(StudioTheme::MUTED));
+            ComboBox::from_id_salt("studio-chunk")
+                .width(84.0)
+                .selected_text(format!("{} ms", settings.chunk_ms.get()))
+                .show_ui(ui, |ui| {
+                    for chunk in [500_u64, 1_000, 2_000, 5_000, 10_000] {
+                        if let Ok(chunk) = MicrophoneChunkMilliseconds::try_from(chunk) {
+                            ui.selectable_value(
+                                &mut settings.chunk_ms,
+                                chunk,
+                                format!("{} ms", chunk.get()),
+                            );
+                        }
                     }
+                })
+                .response
+                .on_hover_text("Maximum speech window duration before transcription");
+        });
+        ui.separator();
+        ui.checkbox(&mut settings.listen_only_in_overlay, "Overlay only")
+            .on_hover_text(
+                "The microphone opens only while the dictation overlay is active. Models stay warm for the idle cooldown.",
+            );
+        ui.label(RichText::new("Cooldown").small().color(StudioTheme::MUTED));
+        ComboBox::from_id_salt("studio-model-cooldown")
+            .width(68.0)
+            .selected_text(cooldown_label(settings.model_idle_unload_minutes))
+            .show_ui(ui, |ui| {
+                for minutes in [0_u32, 5, 15, 30, 60] {
+                    ui.selectable_value(
+                        &mut settings.model_idle_unload_minutes,
+                        minutes,
+                        cooldown_label(minutes),
+                    );
                 }
             })
             .response
-            .on_hover_text("Maximum speech window duration before transcription");
+            .on_hover_text(
+                "Unload models after this much idle time while the microphone is stopped",
+            );
+        #[cfg(windows)]
+        ui.checkbox(&mut settings.minimize_to_tray, "Minimize to tray")
+            .on_hover_text(
+                "Restore from the tray icon. Turn off to minimize to the taskbar. Close still exits.",
+            );
     });
-    show_model_residency(ui, settings, session);
+}
+
+fn show_storage_settings_row(
+    ui: &mut Ui,
+    state: &mut ControlBarState,
+    settings: &mut SessionSettings,
+    session: &SessionController,
+    running: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!running, |ui| {
+            ui.checkbox(&mut settings.keep_recording, "Keep recordings")
+                .on_hover_text(
+                    "Retain captured WAV audio windows (also saves paired plain and detailed transcripts unless in Monitor mode).",
+                );
+            ui.checkbox(&mut settings.keep_transcripts, "Keep transcripts")
+                .on_hover_text(
+                    "Save paired .plain.txt and .detailed.ndjson transcripts independently of audio. Unavailable in Monitor mode.",
+                );
+            ui.checkbox(&mut settings.private, "Private")
+                .on_hover_text("Separate unencrypted storage. See Recordings -> Private.");
+            ui.separator();
+            ui.label(
+                RichText::new("Transcript folder")
+                    .small()
+                    .color(StudioTheme::MUTED),
+            );
+            if settings.private {
+                ui.label("private/transcripts");
+            } else {
+                let mut use_default =
+                    settings.transcript_directory == TranscriptDirectory::Default;
+                let changed = ui.checkbox(&mut use_default, "Default").changed();
+                if changed && use_default {
+                    settings.transcript_directory = TranscriptDirectory::Default;
+                    state.error = None;
+                }
+                let browse_label = if state.is_picking_folder() {
+                    "Choosing..."
+                } else {
+                    "Pick folder..."
+                };
+                let browse =
+                    ui.add_enabled(!state.is_picking_folder(), Button::new(browse_label));
+                let browse = match &settings.transcript_directory {
+                    TranscriptDirectory::Default => browse,
+                    TranscriptDirectory::Custom(path) => {
+                        browse.on_hover_text(path.display().to_string())
+                    }
+                };
+                if (changed && !use_default) || browse.clicked() {
+                    state.pick_transcript_folder(
+                        &settings.transcript_directory,
+                        ui.ctx().clone(),
+                    );
+                }
+            }
+        });
+        if ui.button("Open folder").clicked() {
+            let (home, directory) = session.transcript_destination(settings);
+            state.open_transcript_folder(home, directory, ui.ctx().clone());
+        }
+    });
+}
+
+fn show_device_selectors(
+    ui: &mut Ui,
+    settings: &mut SessionSettings,
+    devices: &mut DeviceInventory,
+) {
+    ui.label(
+        RichText::new("Microphone")
+            .small()
+            .color(StudioTheme::MUTED),
+    );
+    ComboBox::from_id_salt("studio-mic")
+        .width(184.0)
+        .selected_text(devices.microphone_name(settings.microphone.as_deref()))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut settings.microphone, None, "System default");
+            for device in &devices.microphones {
+                if let Some(id) = &device.id {
+                    ui.selectable_value(&mut settings.microphone, Some(id.clone()), &device.name);
+                }
+            }
+        });
+    if icon_button(
+        ui,
+        Icon::Refresh,
+        24.0,
+        14.0,
+        StudioTheme::MUTED,
+        false,
+        "Refresh audio devices",
+    )
+    .clicked()
+    {
+        *devices = DeviceInventory::refresh();
+    }
+    ui.separator();
+    ui.checkbox(&mut settings.computer_audio, "Computer Audio");
+    if settings.computer_audio {
+        ComboBox::from_id_salt("studio-playback")
+            .width(166.0)
+            .selected_text(devices.playback_name(settings.playback.as_deref()))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut settings.playback, None, "System default");
+                for device in &devices.playback {
+                    if let Some(id) = &device.id {
+                        ui.selectable_value(&mut settings.playback, Some(id.clone()), &device.name);
+                    }
+                }
+            });
+    }
 }
 
 fn cooldown_label(minutes: u32) -> String {

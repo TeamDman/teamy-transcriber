@@ -205,7 +205,8 @@ pub enum LiveTelemetryEvent {
         unprocessed_secs: f32,
     },
     StudioTranscriptOpened {
-        path: PathBuf,
+        plain_path: PathBuf,
+        detailed_path: PathBuf,
     },
     StudioPlaybackUnavailable {
         message: String,

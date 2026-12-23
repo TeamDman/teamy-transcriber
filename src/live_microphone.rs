@@ -51,10 +51,13 @@ mod capture_input;
 mod endpoint;
 mod playback_control;
 mod saved_window;
+mod studio_transcript_event;
 mod studio_transcript_file;
+mod studio_transcript_paths;
 pub mod telemetry;
 mod transcript_file;
 mod transcript_output;
+mod transcript_rotate_signal;
 mod transcript_stream;
 mod transcript_text;
 mod transcription_options;
@@ -63,7 +66,10 @@ pub(crate) use capture_input::CaptureInput;
 pub(crate) use playback_control::PlaybackControl;
 pub(crate) use playback_control::PlaybackSelection;
 use saved_window::SavedWindow;
+pub use studio_transcript_event::StudioTranscriptEvent;
 use studio_transcript_file::StudioTranscriptFile;
+pub(crate) use studio_transcript_file::write_plain_utterance;
+pub use studio_transcript_paths::StudioTranscriptPaths;
 pub use telemetry::LiveTelemetryEvent;
 pub use telemetry::LiveTelemetrySink;
 pub use telemetry::ModelComponent;
@@ -72,6 +78,7 @@ pub use telemetry::ModelLoadStage;
 pub use telemetry::SharedVadLevel;
 use transcript_file::TranscriptFile;
 use transcript_output::TranscriptOutput;
+pub use transcript_rotate_signal::TranscriptRotateSignal;
 use transcript_stream::TranscriptStream;
 use transcript_text::TranscriptText;
 pub(crate) use transcription_options::LiveTranscriptionOptions;
@@ -428,9 +435,9 @@ pub fn run_live_session_with_cache(
         .map(TranscriptFile::create)
         .transpose()?;
     let mut studio_transcript_file = options
-        .studio_transcript_file
+        .studio_transcript_dir
         .as_ref()
-        .map(|(path, labels)| StudioTranscriptFile::create(path, Utc::now(), labels.clone()))
+        .map(|(dir, labels)| StudioTranscriptFile::create_in_dir(dir, Utc::now(), labels.clone()))
         .transpose()?;
     let (phoneme_stream, word_stream) =
         if recognition.includes_words() && recognition.includes_phonemes() {
@@ -469,12 +476,13 @@ pub fn run_live_session_with_cache(
             );
         }
     }
-    if studio_transcript_file.is_some()
-        && let Some((path, _)) = &options.studio_transcript_file
-    {
+    if let Some(file) = &studio_transcript_file {
         telemetry::emit(
             telemetry,
-            LiveTelemetryEvent::StudioTranscriptOpened { path: path.clone() },
+            LiveTelemetryEvent::StudioTranscriptOpened {
+                plain_path: file.paths().plain.clone(),
+                detailed_path: file.paths().detailed.clone(),
+            },
         );
     }
     let capture_count = captures.len();
@@ -649,17 +657,49 @@ pub fn run_live_session_with_cache(
                     Ok(())
                 })();
                 drop(emit);
-                let journal = studio_transcript_file
-                    .as_mut()
-                    .map(|file| file.write_chunk(
-                        started_at,
-                        duration_ms,
-                        speaker,
-                        phonemes.iter().map(|(_, text)| text),
-                        words.iter().map(|(_, text)| text),
-                    ))
-                    .transpose();
-                let run = run.and(journal.map(|_| ()));
+                let window_end = i64::try_from(duration_ms)
+                    .ok()
+                    .and_then(|ms| started_at.checked_add_signed(TimeDelta::milliseconds(ms)))
+                    .unwrap_or(started_at);
+                let rotation = if let (Some((dir, labels)), Some(rotate_signal)) = (
+                    options.studio_transcript_dir.as_ref(),
+                    options.rotate_signal.as_ref(),
+                ) && rotate_signal.take_if_due(window_end).is_some()
+                {
+                    match StudioTranscriptFile::create_in_dir(dir, started_at, labels.clone()) {
+                        Ok(rotated) => {
+                            let paths = rotated.paths().clone();
+                            studio_transcript_file = Some(rotated);
+                            telemetry::emit(
+                                telemetry,
+                                LiveTelemetryEvent::StudioTranscriptOpened {
+                                    plain_path: paths.plain,
+                                    detailed_path: paths.detailed,
+                                },
+                            );
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(())
+                };
+                let journal = rotation.and_then(|()| {
+                    studio_transcript_file
+                        .as_mut()
+                        .map(|file| {
+                            file.write_chunk(
+                                started_at,
+                                duration_ms,
+                                speaker,
+                                phonemes.iter().map(|(_, text)| text),
+                                words.iter().map(|(_, text)| text),
+                            )
+                        })
+                        .transpose()
+                        .map(|_| ())
+                });
+                let run = run.and(journal);
                 match &run {
                     Ok(()) => {
                         let words_count = words.len();
@@ -1691,9 +1731,10 @@ mod tests {
             keep_recording,
             inactivity: None,
             transcript_file: None,
-            studio_transcript_file: None,
+            studio_transcript_dir: None,
             telemetry: None,
             flush_signal: None,
+            rotate_signal: None,
         }
     }
 

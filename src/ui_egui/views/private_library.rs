@@ -69,7 +69,7 @@ fn plan_cleanup(home: &AppHome) -> Result<PathBuf, String> {
 fn pick_and_load_private_journal(dir: PathBuf) -> Result<Option<(String, String)>, String> {
     let Some(path) = rfd::FileDialog::new()
         .set_directory(dir)
-        .add_filter("Transcript", &["txt"])
+        .add_filter("Transcript", &["txt", "ndjson", "md"])
         .pick_file()
     else {
         return Ok(None);

@@ -5,7 +5,12 @@ use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::ui_egui::audio_player::AudioPlayer;
+use crate::ui_egui::command_palette;
+use crate::ui_egui::command_palette::CommandPaletteState;
+use crate::ui_egui::command_palette::StudioCommand;
+use crate::ui_egui::command_palette::StudioCommandContext;
 use crate::ui_egui::control_bar;
+use crate::ui_egui::control_bar_state::ControlBarState;
 use crate::ui_egui::dot_delivery::DotBatcherSnapshot;
 use crate::ui_egui::dot_delivery::DotDelivery;
 use crate::ui_egui::hotkeys::HotkeyManager;
@@ -115,6 +120,8 @@ pub(crate) fn run_with_capture(
 
 struct StudioApp {
     active_page: PageKind,
+    control_bar: ControlBarState,
+    command_palette: CommandPaletteState,
     dot_delivery: DotDelivery,
     dot_request_pending: Arc<AtomicBool>,
     dot_request_stop: Arc<AtomicBool>,
@@ -180,6 +187,7 @@ impl StudioApp {
             app_home.clone(),
             Arc::clone(session.studio()),
             Arc::clone(session.flush_signal()),
+            Arc::clone(session.rotate_signal()),
             cc.egui_ctx.clone(),
         );
         let tray = StudioTray::start(cc.egui_ctx.clone(), dpi_guard.hwnd_bits());
@@ -197,6 +205,8 @@ impl StudioApp {
         let last_listen_only_in_overlay = settings.listen_only_in_overlay;
         Self {
             active_page: PageKind::default(),
+            control_bar: ControlBarState::default(),
+            command_palette: CommandPaletteState::default(),
             dot_delivery: DotDelivery::default(),
             dot_request_pending,
             dot_request_stop,
@@ -255,6 +265,15 @@ impl StudioApp {
             shift: true,
             ..Modifiers::NONE
         };
+        if ctx.input_mut(|input| {
+            input.consume_key(ctrl, Key::K) || input.consume_key(ctrl_shift, Key::P)
+        }) {
+            self.command_palette.toggle();
+            return;
+        }
+        if self.command_palette.is_open() {
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::Tab)) {
             self.active_page = self.active_page.prev();
         } else if ctx.input_mut(|input| input.consume_key(ctrl, Key::Tab)) {
@@ -273,6 +292,104 @@ impl StudioApp {
                 && let Some(page) = PageKind::from_shortcut_index(index)
             {
                 self.active_page = page;
+            }
+        }
+    }
+
+    fn command_context(&self) -> StudioCommandContext {
+        let data = self.session.lock();
+        StudioCommandContext {
+            is_running: self.session.is_running(),
+            is_draining: data.session == SessionStatus::Draining,
+            has_active_plain_transcript: data.active_transcript.is_some(),
+            has_active_detailed_transcript: data.active_detailed_transcript.is_some(),
+            has_active_utterances: !data.active_document().is_empty(),
+            settings_open: self.control_bar.settings_open,
+            keep_recording: self.settings.keep_recording,
+            keep_transcripts: self.settings.keep_transcripts,
+            log_console_available: self.tray.supports_log_console(),
+        }
+    }
+
+    fn execute_command(&mut self, command: StudioCommand, ctx: &Context) {
+        match command {
+            StudioCommand::ToggleRecording => {
+                if self.session.is_running() {
+                    self.session.stop();
+                } else if let Err(error) = self.session.start(&self.settings) {
+                    self.session.lock().last_error = Some(error);
+                }
+            }
+            StudioCommand::StartRecording => {
+                if !self.session.is_running()
+                    && let Err(error) = self.session.start(&self.settings)
+                {
+                    self.session.lock().last_error = Some(error);
+                }
+            }
+            StudioCommand::StopRecording => {
+                if self.session.is_running() {
+                    self.session.stop();
+                }
+            }
+            StudioCommand::CopyActiveTranscriptPlain => {
+                let text = {
+                    let data = self.session.lock();
+                    live::format_plain_transcript(&data.active_document().utterances)
+                };
+                if !text.is_empty() {
+                    ctx.copy_text(text);
+                }
+            }
+            StudioCommand::CopyActivePlainTranscriptPath => {
+                let path = self.session.lock().active_transcript.clone();
+                if let Some(path) = path {
+                    ctx.copy_text(path.display().to_string());
+                    self.control_bar.mark_plain_path_copied();
+                }
+            }
+            StudioCommand::CopyActiveDetailedTranscriptPath => {
+                let path = self.session.lock().active_detailed_transcript.clone();
+                if let Some(path) = path {
+                    ctx.copy_text(path.display().to_string());
+                    self.control_bar.error = None;
+                }
+            }
+            StudioCommand::OpenActivePlainTranscriptInVsCode => {
+                let path = self.session.lock().active_transcript.clone();
+                if let Some(path) = path {
+                    self.control_bar.open_in_vs_code(path, ctx.clone());
+                }
+            }
+            StudioCommand::OpenActiveDetailedTranscriptInVsCode => {
+                let path = self.session.lock().active_detailed_transcript.clone();
+                if let Some(path) = path {
+                    self.control_bar.open_in_vs_code(path, ctx.clone());
+                }
+            }
+            StudioCommand::OpenTranscriptFolder => {
+                let (home, directory) = self.session.transcript_destination(&self.settings);
+                self.control_bar
+                    .open_transcript_folder(home, directory, ctx.clone());
+            }
+            StudioCommand::ToggleSettingsDrawer => {
+                self.control_bar.toggle_settings();
+            }
+            StudioCommand::ToggleKeepRecordings => {
+                if !self.session.is_running() {
+                    self.settings.keep_recording = !self.settings.keep_recording;
+                }
+            }
+            StudioCommand::ToggleKeepTranscripts => {
+                if !self.session.is_running() {
+                    self.settings.keep_transcripts = !self.settings.keep_transcripts;
+                }
+            }
+            StudioCommand::ToggleLogConsole => {
+                self.tray.toggle_log_console();
+            }
+            StudioCommand::StartNewDocument => {
+                self.session.lock().new_document();
             }
         }
     }
@@ -522,6 +639,7 @@ impl eframe::App for StudioApp {
             self.views.hotkeys.cancel_capture();
             self.hotkeys.set_paused(false);
         }
+        self.control_bar.poll(&mut self.settings, &ctx);
         let mut data = self.session.lock();
         data.ingest_logs(&self.log_buffer, &mut self.log_cursor);
         drop(data);
@@ -530,7 +648,29 @@ impl eframe::App for StudioApp {
         // The top Panel clips to its previously stored size during resize. A
         // regular frame measures the wrapped controls before the page takes space.
         studio_header(ui, |ui| {
-            control_bar::show(ui, &mut self.settings, &mut self.devices, &mut self.session);
+            let dot_armed = self.dot_delivery.is_armed();
+            let dot_delivery = &mut self.dot_delivery;
+            let mut dot_action = None;
+            control_bar::show(
+                ui,
+                &mut self.control_bar,
+                &mut self.settings,
+                &mut self.devices,
+                &mut self.session,
+                &mut self.command_palette,
+                dot_armed,
+                |ui, settings, session| {
+                    let dot_snapshot =
+                        DotBatcherSnapshot::from_batcher(&session.lock().dot_batches);
+                    dot_action = dot_delivery.show(
+                        ui,
+                        dot_snapshot,
+                        settings.private,
+                        &mut settings.delivery,
+                        |since| session.lock().latest_dot_words(since),
+                    );
+                },
+            );
             #[cfg(windows)]
             self.dpi_guard
                 .set_minimize_to_tray(self.settings.minimize_to_tray && self.tray.available());
@@ -541,20 +681,16 @@ impl eframe::App for StudioApp {
                     .is_some_and(|until| until > Instant::now())
             {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("A local tool requested Send to Dot. Arm below to allow it.");
+                    ui.label("A local tool requested Send to Dot. Open Settings to arm sharing.");
+                    if !self.control_bar.settings_open && ui.small_button("Open Settings").clicked()
+                    {
+                        self.control_bar.settings_open = true;
+                    }
                     if ui.small_button("Dismiss").clicked() {
                         self.dot_prompt_until = None;
                     }
                 });
             }
-            let dot_snapshot = DotBatcherSnapshot::from_batcher(&self.session.lock().dot_batches);
-            let dot_action = self.dot_delivery.show(
-                ui,
-                dot_snapshot,
-                self.settings.private,
-                &mut self.settings.delivery,
-                |since| self.session.lock().latest_dot_words(since),
-            );
             let mut data = self.session.lock();
             data.dot_batches.configure(self.settings.delivery);
             if let Some(action) = dot_action {
@@ -576,6 +712,13 @@ impl eframe::App for StudioApp {
             });
 
         nav_rail::show_drawer(ui, rail_rect, &mut self.active_page, &mut self.rail_state);
+
+        let command_context = self.command_context();
+        if let Some(command) =
+            command_palette::show(&ctx, &mut self.command_palette, &command_context)
+        {
+            self.execute_command(command, &ctx);
+        }
 
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         let main_visible = !minimized && !self.hidden_to_tray;
@@ -654,5 +797,7 @@ mod tests {
         assert_eq!(rail.current_width(), NavRailState::COLLAPSED_WIDTH);
         let views = StudioViews::default();
         assert!(views.live.transcript.show_phonemes);
+        assert!(!ControlBarState::default().settings_open);
+        assert!(!CommandPaletteState::default().is_open());
     }
 }
