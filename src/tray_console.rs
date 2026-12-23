@@ -59,6 +59,21 @@ pub(crate) fn is_inheriting_console() -> bool {
     console_process_count() > 1
 }
 
+/// Detach an Explorer-created standalone console window while unbinding standard
+/// handles first so child process spawns do not inherit stale console handles
+/// (which causes Win32 `CreateProcessW` to fail with `ERROR_NOT_SUPPORTED` / os error 50).
+pub fn detach_standalone_console() {
+    let mut processes = [0_u32; 2];
+    // SAFETY: The slice is writable for two process IDs. If more processes
+    // share the console, Windows returns the required length instead.
+    let count = unsafe { GetConsoleProcessList(&mut processes) };
+    if count == 1 && processes[0] == std::process::id() {
+        unbind_std_handles();
+        // SAFETY: This only detaches the current process from a console created solely for it.
+        let _ = unsafe { FreeConsole() };
+    }
+}
+
 /// Allocate a dedicated log console, rebind std streams, and replay buffered diagnostic logs.
 pub(crate) fn show_owned_console(
     log_buffer: &ConsoleLogBuffer,

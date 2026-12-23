@@ -265,13 +265,18 @@ fn open_in_vs_code(path: &std::path::Path) -> Result<(), String> {
     use std::env;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::process::Stdio;
 
     if !path.is_file() {
         return Err("The active transcript file is no longer available.".into());
     }
     #[cfg(windows)]
     {
-        let candidates = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut candidates: Vec<PathBuf> = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
             .into_iter()
             .filter_map(env::var_os)
             .flat_map(|root| {
@@ -281,33 +286,49 @@ fn open_in_vs_code(path: &std::path::Path) -> Result<(), String> {
                     dir.join("Microsoft VS Code/Code.exe"),
                 ]
             })
-            .find(|exe| exe.is_file());
-        if let Some(executable) = candidates {
-            return Command::new(executable)
+            .filter(|exe| exe.is_file())
+            .collect();
+        // Fall back to PATH-resolved launchers (covers Scoop and custom installs).
+        candidates.push(PathBuf::from("Code.exe"));
+        candidates.push(PathBuf::from("code.cmd"));
+
+        let mut last_error = None;
+        for executable in candidates {
+            let mut command = Command::new(&executable);
+            // Detached GUI launchers must not inherit Studio's stdio handles
+            // (which may be detached after `FreeConsole()`).
+            command
                 .arg("--reuse-window")
                 .arg(path)
-                .spawn()
-                .map(|_| ())
-                .map_err(|error| format!("Could not open VS Code: {error}"));
-        }
-        // Fall back to `code.cmd` or `Code.exe` resolved from PATH (covers Scoop/custom installs).
-        for fallback in ["code.cmd", "Code.exe"] {
-            if Command::new(fallback)
-                .arg("--reuse-window")
-                .arg(path)
-                .spawn()
-                .is_ok()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if executable
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
             {
-                return Ok(());
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            match command.spawn() {
+                Ok(_) => return Ok(()),
+                Err(error) => last_error = Some((executable, error)),
             }
         }
-        Err("Could not open VS Code (neither standard install path nor code.cmd/Code.exe on PATH was found).".into())
+        Err(last_error.map_or_else(
+            || {
+                "Could not open VS Code (neither standard install path nor Code.exe/code.cmd on PATH was found).".into()
+            },
+            |(exe, error)| format!("Could not open VS Code ({}): {error}", exe.display()),
+        ))
     }
     #[cfg(not(windows))]
     {
         Command::new("code")
             .arg("--reuse-window")
             .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("Could not open VS Code: {error}"))

@@ -27,6 +27,8 @@ pub mod transcript_batcher;
 pub mod transcription;
 #[cfg(windows)]
 pub(crate) mod tray_console;
+#[cfg(windows)]
+pub use tray_console::detach_standalone_console;
 pub mod ui_egui;
 pub mod verify;
 #[cfg(windows)]
