@@ -18,7 +18,7 @@ pub struct TranscriptLiveArgs {
     /// Playback endpoint ID from playback list; defaults to the Windows default playback device.
     #[facet(args::named)]
     pub playback_device_id: Option<String>,
-    #[facet(flatten)]
+    #[facet(flatten, default)]
     live: LiveTranscribeArgs,
 }
 

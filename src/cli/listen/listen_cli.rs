@@ -24,7 +24,7 @@ pub struct ListenArgs {
     /// Microphone endpoint ID from microphone list; defaults to the Windows default microphone.
     #[facet(args::named)]
     pub device_id: Option<String>,
-    #[facet(flatten)]
+    #[facet(flatten, default)]
     live: LiveTranscribeArgs,
 }
 

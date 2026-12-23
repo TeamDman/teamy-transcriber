@@ -379,4 +379,179 @@ mod tests {
         assert_eq!(status.effects, [Effect::Read]);
         Ok(())
     }
+
+    #[test]
+    fn listen_args_repro_empty_ctmp_payload_validates_and_decodes() -> Result<()> {
+        let manifest = registration()?;
+        let descriptor = &manifest.mods[0];
+        let request = CtmpCallRequest {
+            command_path: vec!["teamy-transcriber".into(), "listen".into()],
+            arguments_json: "{}".into(),
+            pipeline_input_json: None,
+            streaming: true,
+        };
+        request.validate(descriptor)?;
+        let decoded: ListenArgs = facet_json::from_str(&request.arguments_json)?;
+        assert_eq!(decoded.device_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn listen_args_repro_outer_field_only_validates_and_decodes() -> Result<()> {
+        let manifest = registration()?;
+        let descriptor = &manifest.mods[0];
+        let request = CtmpCallRequest {
+            command_path: vec!["teamy-transcriber".into(), "listen".into()],
+            arguments_json: r#"{"device_id":"mic-1"}"#.into(),
+            pipeline_input_json: None,
+            streaming: true,
+        };
+        request.validate(descriptor)?;
+        let decoded: ListenArgs = facet_json::from_str(&request.arguments_json)?;
+        assert_eq!(decoded.device_id.as_deref(), Some("mic-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn listen_args_contrast_flattened_field_validates_and_decodes() -> Result<()> {
+        let manifest = registration()?;
+        let descriptor = &manifest.mods[0];
+        let request = CtmpCallRequest {
+            command_path: vec!["teamy-transcriber".into(), "listen".into()],
+            arguments_json: r#"{"mode":"phonemes","duration_ms":5000,"keep_recording":true}"#
+                .into(),
+            pipeline_input_json: None,
+            streaming: true,
+        };
+        request.validate(descriptor)?;
+        let decoded: ListenArgs = facet_json::from_str(&request.arguments_json)?;
+        assert_eq!(decoded.device_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_transcribe_args_repro_empty_ctmp_payload_validates_and_decodes() -> Result<()> {
+        let manifest = registration()?;
+        let descriptor = &manifest.mods[0];
+        let request = CtmpCallRequest {
+            command_path: vec![
+                "teamy-transcriber".into(),
+                "microphone".into(),
+                "transcribe".into(),
+            ],
+            arguments_json: "{}".into(),
+            pipeline_input_json: None,
+            streaming: true,
+        };
+        request.validate(descriptor)?;
+        let decoded: MicrophoneTranscribeArgs = facet_json::from_str(&request.arguments_json)?;
+        assert_eq!(decoded.device_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn all_transcribe_args_and_ctmp_commands_match_manifest_and_decode_minimal_payloads()
+    -> Result<()> {
+        use crate::cli::playback::transcribe::PlaybackTranscribeArgs;
+        use crate::cli::transcript::live::TranscriptLiveArgs;
+
+        fn check_empty<T: Facet<'static>>(
+            descriptor: &ModDescriptor,
+            path: &[&str],
+            streaming: bool,
+        ) -> Result<()> {
+            let request = CtmpCallRequest {
+                command_path: path.iter().map(|s| (*s).to_owned()).collect(),
+                arguments_json: "{}".into(),
+                pipeline_input_json: None,
+                streaming,
+            };
+            request.validate(descriptor)?;
+            let _decoded: T = facet_json::from_str(&request.arguments_json)?;
+            Ok(())
+        }
+
+        let manifest = registration()?;
+        let descriptor = &manifest.mods[0];
+        let root = &descriptor.commands[0];
+
+        // Every reflected CLI argument name must exist in the command's exported input record so
+        // ForeignInvocation::invoke can serialize every bound CLI argument without mismatch.
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Some(contract) = &node.contract
+                && !matches!(contract.output, Output::Unavailable)
+            {
+                let Some(Thing::Record(fields)) = descriptor.things.get(&contract.input) else {
+                    panic!(
+                        "expected Thing::Record input for CTMP command {}",
+                        node.name
+                    );
+                };
+                for arg in &node.arguments {
+                    assert!(
+                        fields.contains_key(&arg.name),
+                        "CTMP command {} argument {:?} missing from exported Thing::Record fields {:?}",
+                        node.name,
+                        arg.name,
+                        fields.keys().collect::<Vec<_>>()
+                    );
+                }
+            }
+            stack.extend(&node.children);
+        }
+
+        // Every zero-required-arg CTMP command must both validate and decode `{}`.
+        check_empty::<ListenArgs>(descriptor, &["teamy-transcriber", "listen"], true)?;
+        check_empty::<MicrophoneTranscribeArgs>(
+            descriptor,
+            &["teamy-transcriber", "microphone", "transcribe"],
+            true,
+        )?;
+        check_empty::<RecordingShowArgs>(
+            descriptor,
+            &["teamy-transcriber", "recording", "show"],
+            false,
+        )?;
+        check_empty::<RecordingStartArgs>(
+            descriptor,
+            &["teamy-transcriber", "recording", "start"],
+            false,
+        )?;
+        check_empty::<RecordingStopArgs>(
+            descriptor,
+            &["teamy-transcriber", "recording", "stop"],
+            false,
+        )?;
+        check_empty::<RecordingToggleArgs>(
+            descriptor,
+            &["teamy-transcriber", "recording", "toggle"],
+            false,
+        )?;
+        check_empty::<DocumentListArgs>(
+            descriptor,
+            &["teamy-transcriber", "document", "list"],
+            false,
+        )?;
+        check_empty::<DocumentShowArgs>(
+            descriptor,
+            &["teamy-transcriber", "document", "show"],
+            false,
+        )?;
+        check_empty::<UtterancesArgs>(descriptor, &["teamy-transcriber", "utterances"], false)?;
+        check_empty::<WindowListArgs>(descriptor, &["teamy-transcriber", "window", "list"], false)?;
+        check_empty::<DotBridgeStatusArgs>(
+            descriptor,
+            &["teamy-transcriber", "dot-bridge", "status"],
+            false,
+        )?;
+        check_empty::<ModelShowArgs>(descriptor, &["teamy-transcriber", "model", "show"], false)?;
+
+        let playback: PlaybackTranscribeArgs = facet_json::from_str("{}")?;
+        assert_eq!(playback.device_id, None);
+        let live: TranscriptLiveArgs = facet_json::from_str("{}")?;
+        assert_eq!(live.mic_device_id, None);
+        assert_eq!(live.playback_device_id, None);
+        Ok(())
+    }
 }

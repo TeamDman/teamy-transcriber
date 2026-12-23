@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 
-#[derive(Facet, Arbitrary, Debug, PartialEq)]
+#[derive(Facet, Arbitrary, Debug, Default, PartialEq)]
 pub(crate) struct LiveTranscribeArgs {
     /// Stop capture after this many milliseconds; omitted records until Ctrl+C.
     #[facet(args::named)]
