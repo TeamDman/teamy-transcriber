@@ -385,3 +385,76 @@ fn reconnect_drops_stale_receipts_and_uses_current_listener_state() {
     panel.tick(&mut batcher, true);
     assert!(!panel.ready() && !panel.is_armed());
 }
+
+#[test]
+fn send_phonemes_checkbox_toggles_off_on_and_on_off_while_dot_sharing_is_armed() {
+    use super::super::tests::arm_mock_session_for_ui_test;
+    use std::time::Instant;
+
+    let ctx = Context::default();
+    let mut panel = DotDelivery::default();
+    let mut batcher = TranscriptBatcher::default();
+    let mut options = DeliveryOptions {
+        continuous: true,
+        send_phonemes: false,
+        ..Default::default()
+    };
+    let _harness = arm_mock_session_for_ui_test(&mut panel, &mut batcher, Instant::now(), 0);
+    assert!(panel.is_armed());
+
+    let run = |ctx: &Context,
+               panel: &mut DotDelivery,
+               options: &mut DeliveryOptions,
+               events: Vec<Event>| {
+        let mut labels = Vec::new();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1040.0, 420.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let _ = panel.show(ui, DotBatcherSnapshot::default(), false, options, |_| None);
+        });
+        output.textures_delta.clear();
+        for clipped in output.shapes {
+            if let Shape::Text(t) = clipped.shape {
+                labels.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5));
+            }
+        }
+        Frame {
+            labels,
+            action: None,
+        }
+    };
+    let click_label =
+        |ctx: &Context, panel: &mut DotDelivery, options: &mut DeliveryOptions, label: &str| {
+            let pos = run(ctx, panel, options, vec![]).center(label);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(
+                ctx,
+                panel,
+                options,
+                vec![Event::PointerMoved(pos), button(true)],
+            );
+            run(ctx, panel, options, vec![button(false)])
+        };
+
+    // Open Dictation settings menu while armed and toggle off -> on.
+    click_label(&ctx, &mut panel, &mut options, "Dictation settings");
+    click_label(&ctx, &mut panel, &mut options, "Send phonemes with words");
+    assert!(options.send_phonemes);
+    assert!(panel.is_armed());
+
+    // Re-open Dictation settings menu if it closed on click, then toggle on -> off while still armed.
+    if !run(&ctx, &mut panel, &mut options, vec![]).contains("Send phonemes with words") {
+        click_label(&ctx, &mut panel, &mut options, "Dictation settings");
+    }
+    click_label(&ctx, &mut panel, &mut options, "Send phonemes with words");
+    assert!(!options.send_phonemes);
+    assert!(panel.is_armed());
+}

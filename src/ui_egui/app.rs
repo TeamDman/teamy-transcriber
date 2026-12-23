@@ -510,7 +510,8 @@ impl StudioApp {
             self.dot_delivery.arming(),
         );
         let mut data = self.session.lock();
-        data.dot_batches.configure(self.settings.delivery);
+        self.dot_delivery
+            .configure_batcher(&mut data.dot_batches, self.settings.delivery);
         if let Some(enable) = request.filter(|_| !self.settings.private) {
             self.dot_delivery
                 .popup_request(&mut data.dot_batches, enable);
@@ -692,7 +693,8 @@ impl eframe::App for StudioApp {
                 });
             }
             let mut data = self.session.lock();
-            data.dot_batches.configure(self.settings.delivery);
+            self.dot_delivery
+                .configure_batcher(&mut data.dot_batches, self.settings.delivery);
             if let Some(action) = dot_action {
                 self.dot_delivery
                     .apply_action(&mut data.dot_batches, action);

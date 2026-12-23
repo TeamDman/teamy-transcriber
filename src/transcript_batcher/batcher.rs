@@ -1,5 +1,6 @@
 use super::DeliveryOptions;
 use super::DisarmReason;
+use super::IpaSharingTransition;
 use super::TranscriptBatch;
 use std::collections::VecDeque;
 use std::fmt;
@@ -39,10 +40,15 @@ pub struct TranscriptBatcher {
 }
 
 impl TranscriptBatcher {
-    pub(crate) fn configure(&mut self, options: DeliveryOptions) {
+    pub(crate) fn configure(&mut self, options: DeliveryOptions) -> Option<IpaSharingTransition> {
+        let normalized = options.normalized();
+        let previous_send_phonemes = self.options.map(|prev| prev.send_phonemes).or_else(|| {
+            self.armed
+                .then_some(DeliveryOptions::default().send_phonemes)
+        });
         // Once the user narrows an armed session, timing changes must not
         // silently restore access to microphone words outside a popup.
-        if self.arm_clock.is_some() && !options.continuous && !self.popup_only {
+        if self.arm_clock.is_some() && !normalized.continuous && !self.popup_only {
             self.restrict_to_popup();
             self.pending.clear();
             self.first = None;
@@ -50,7 +56,17 @@ impl TranscriptBatcher {
             self.ready.clear();
             self.queue_full = false;
         }
-        self.options = Some(options.normalized());
+        self.options = Some(normalized);
+        previous_send_phonemes.and_then(|previous| {
+            (previous != normalized.send_phonemes).then_some(IpaSharingTransition {
+                enabled: normalized.send_phonemes,
+                armed: self.armed,
+                popup_only: self.popup_only,
+                queued_batches: self.ready.len(),
+                pending_bytes: self.pending.len(),
+                issued_sequence: self.issued,
+            })
+        })
     }
 
     pub(crate) fn restrict_to_popup(&mut self) {
@@ -690,6 +706,154 @@ mod tests {
             assert_eq!(first.text, if enabled { "new\nIPA: nuː" } else { "new" });
             batcher.cancel();
         }
+    }
+
+    #[test]
+    fn toggling_ipa_while_armed_applies_immediately_and_preserves_queued_payloads_verbatim() {
+        let now = Instant::now();
+        let mut batcher = TranscriptBatcher::default();
+        let mut options = DeliveryOptions {
+            continuous: true,
+            send_phonemes: false,
+            quiet_secs: 2,
+            maximum_secs: 10,
+            minimum_gap_secs: 1,
+            paste_on_close: false,
+        };
+        // Initial baseline configuration while disarmed must not emit a spurious transition.
+        assert_eq!(batcher.configure(options), None);
+        assert!(batcher.arm(now, 0));
+
+        // Capture utterance 1 with IPA off and leave it sealed in the ready queue.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(5),
+            5_000_000,
+            Some(4_500_000),
+            200,
+            ("queued plain", "pleɪn"),
+        ));
+        batcher.flush();
+        // Capture utterance 2 with IPA off and leave it unflushed in pending.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(6),
+            6_000_000,
+            Some(5_500_000),
+            200,
+            ("pending plain", "pɛndɪŋ"),
+        ));
+
+        // Toggle off -> on while armed.
+        options.send_phonemes = true;
+        let off_to_on = batcher
+            .configure(options)
+            .expect("off->on transition should be reported");
+        assert_eq!(off_to_on.label(), "off->on");
+        assert!(!off_to_on.previous());
+        assert!(off_to_on.enabled);
+        assert!(off_to_on.armed);
+        assert!(!off_to_on.popup_only);
+        assert_eq!(off_to_on.queued_batches, 1);
+        assert_eq!(off_to_on.pending_bytes, "pending plain".len());
+        assert_eq!(off_to_on.issued_sequence, 1);
+        // Repeating configure with the same options emits no duplicate transition.
+        assert_eq!(batcher.configure(options), None);
+
+        // Subsequent utterance 3 immediately includes IPA while utterance 2 stays plain.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(7),
+            7_000_000,
+            Some(6_500_000),
+            200,
+            ("live ipa", "aɪpiːeɪ"),
+        ));
+        batcher.flush();
+
+        // Capture utterance 4 with IPA on and seal it in the ready queue before toggling off.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(8),
+            8_000_000,
+            Some(7_500_000),
+            200,
+            ("queued ipa", "kjuːd"),
+        ));
+        batcher.flush();
+
+        // Toggle on -> off while armed.
+        options.send_phonemes = false;
+        let on_to_off = batcher
+            .configure(options)
+            .expect("on->off transition should be reported");
+        assert_eq!(on_to_off.label(), "on->off");
+        assert!(on_to_off.previous());
+        assert!(!on_to_off.enabled);
+        assert!(on_to_off.armed);
+        assert_eq!(on_to_off.queued_batches, 3);
+        assert_eq!(on_to_off.pending_bytes, 0);
+        assert_eq!(on_to_off.issued_sequence, 3);
+
+        // Subsequent utterance 5 immediately omits IPA.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(9),
+            9_000_000,
+            Some(8_500_000),
+            200,
+            ("back to plain", "bæk"),
+        ));
+        batcher.flush();
+
+        // Drain every queued batch and verify verbatim preservation across both transitions.
+        let drained: Vec<_> = std::iter::from_fn(|| batcher.next_batch())
+            .map(|batch| (batch.sequence, batch.text))
+            .collect();
+        assert_eq!(
+            drained,
+            vec![
+                (1, "queued plain".to_owned()),
+                (2, "pending plain\nlive ipa\nIPA: aɪpiːeɪ".to_owned()),
+                (3, "queued ipa\nIPA: kjuːd".to_owned()),
+                (4, "back to plain".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn toggling_ipa_while_armed_in_popup_mode_preserves_popup_window_and_applies_live() {
+        let now = Instant::now();
+        let mut batcher = TranscriptBatcher::default();
+        let mut options = DeliveryOptions {
+            continuous: false,
+            send_phonemes: false,
+            ..DeliveryOptions::default()
+        };
+        assert_eq!(batcher.configure(options), None);
+        assert!(batcher.arm(now, 0));
+        assert!(batcher.popup_only());
+        batcher.open_popup(4_000_000);
+
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(5),
+            5_000_000,
+            Some(4_500_000),
+            200,
+            ("first phrase", "fɜːst"),
+        ));
+
+        options.send_phonemes = true;
+        let transition = batcher
+            .configure(options)
+            .expect("off->on in popup mode should emit transition");
+        assert!(transition.enabled && transition.armed && transition.popup_only);
+
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(6),
+            6_000_000,
+            Some(5_500_000),
+            200,
+            ("second phrase", "sɛkənd"),
+        ));
+        assert!(!batcher.finish_popup(true));
+        let delivered = batcher.due(now + Duration::from_secs(6)).unwrap();
+        assert_eq!(delivered.text, "first phrase\nsecond phrase\nIPA: sɛkənd");
     }
 
     #[test]

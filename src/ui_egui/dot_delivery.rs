@@ -9,6 +9,7 @@ use crate::dot_bridge::{self};
 use crate::transcript_batcher::ARM_GUARD;
 use crate::transcript_batcher::DeliveryOptions;
 use crate::transcript_batcher::DisarmReason;
+use crate::transcript_batcher::IpaSharingTransition;
 use crate::transcript_batcher::TranscriptBatcher;
 use chrono::Utc;
 use eframe::egui::Checkbox;
@@ -487,6 +488,46 @@ impl DotDelivery {
         }
     }
 
+    pub(super) fn configure_batcher(
+        &self,
+        batcher: &mut TranscriptBatcher,
+        options: DeliveryOptions,
+    ) -> Option<IpaSharingTransition> {
+        let transition = batcher.configure(options);
+        if let Some(transition) = transition {
+            self.log_ipa_sharing_transition(transition);
+        }
+        transition
+    }
+
+    fn log_ipa_sharing_transition(&self, transition: IpaSharingTransition) {
+        let session_id = self
+            .session
+            .as_ref()
+            .map_or("none", |session| session.id.as_str());
+        let in_flight_batch_id = self
+            .pending_submit
+            .as_ref()
+            .map_or("none", |batch| batch.batch_id.as_str());
+        let in_flight_sequence = self.pending_submit.as_ref().map(|batch| batch.sequence);
+        tracing::info!(
+            transition = transition.label(),
+            previous_send_phonemes = transition.previous(),
+            send_phonemes = transition.enabled,
+            armed = transition.armed,
+            popup_only = transition.popup_only,
+            queued_batches = transition.queued_batches,
+            pending_bytes = transition.pending_bytes,
+            issued_sequence = transition.issued_sequence,
+            session_id,
+            delivery_phase = ?self.delivery_phase,
+            in_flight_batch_id,
+            in_flight_sequence = ?in_flight_sequence,
+            "Dot IPA sharing changed ({}); subsequent utterances updated and queued payloads preserved verbatim",
+            transition.label(),
+        );
+    }
+
     pub(super) fn tick(&mut self, batcher: &mut TranscriptBatcher, is_private: bool) {
         if is_private {
             self.disconnect(batcher);
@@ -537,17 +578,28 @@ impl DotDelivery {
             && self.delivery_phase == DeliveryPhase::Idle
             && let Some(batch) = batcher.due(Instant::now())
         {
+            let includes_ipa = batch.text.contains("\nIPA: ");
+            let text_bytes = batch.text.len();
             let request = SubmitExcerpt {
                 batch_id: Uuid::new_v4().to_string(),
                 session_id: session.id.clone(),
                 sequence: batch.sequence,
                 text: batch.text,
             };
-            self.delivery_phase = if session
+            let sent = session
                 .tx
                 .try_send(Request::Submit(request.clone()))
-                .is_ok()
-            {
+                .is_ok();
+            tracing::debug!(
+                session_id = %request.session_id,
+                batch_id = %request.batch_id,
+                sequence = request.sequence,
+                text_bytes,
+                includes_ipa,
+                sent,
+                "Dispatched Dot transcript batch"
+            );
+            self.delivery_phase = if sent {
                 DeliveryPhase::Sending
             } else {
                 DeliveryPhase::Failed
@@ -676,9 +728,8 @@ impl DotDelivery {
             action = self.controls(ui, snapshot, is_private);
             ui.menu_button("Dictation settings", |ui| {
                 ui.checkbox(&mut options.paste_on_close, "Paste on close");
-                ui.add_enabled(!self.is_armed(), Checkbox::new(&mut options.send_phonemes, "Send phonemes with words"))
-                    .on_hover_text("Include IPA from the same microphone window when it fits. Choose Words + Phonemes for recognition.")
-                    .on_disabled_hover_text("Turn off automatic sharing before changing what it sends.");
+                ui.checkbox(&mut options.send_phonemes, "Send phonemes with words")
+                    .on_hover_text("Include IPA from the same microphone window when it fits. Changes apply immediately to subsequent utterances without altering already-queued messages. Choose Words + Phonemes for recognition.");
                 ui.separator();
                 ui.strong("When Send messages to Dot is on");
                 ui.radio_value(&mut options.continuous, false, "Send on popup close");
@@ -995,9 +1046,18 @@ pub(super) mod tests {
         )
     }
 
-    struct MockSessionHarness {
+    pub(super) struct MockSessionHarness {
         requests: tokio_mpsc::Receiver<Request>,
         replies: mpsc::Sender<Reply>,
+    }
+
+    pub(super) fn arm_mock_session_for_ui_test(
+        delivery: &mut DotDelivery,
+        batcher: &mut TranscriptBatcher,
+        armed_at: Instant,
+        wall_micros: i64,
+    ) -> MockSessionHarness {
+        arm_mock_session(delivery, batcher, armed_at, wall_micros)
     }
 
     fn arm_mock_session(
@@ -1376,6 +1436,304 @@ pub(super) mod tests {
         assert_eq!(
             delivery.disarm_notice,
             Some(DisarmReason::ClockDiscontinuity)
+        );
+    }
+
+    fn log_field<'a>(record: &'a teamy_tracing::capture::LogRecord, key: &str) -> Option<&'a str> {
+        use teamy_tracing::capture::LogValue;
+        record
+            .fields
+            .iter()
+            .find(|(name, _)| name.as_str() == key)
+            .and_then(|(_, value)| match value {
+                LogValue::Text(text) => Some(text.as_str()),
+                LogValue::Report(_) => None,
+            })
+    }
+
+    fn capture_and_flush(
+        batcher: &mut TranscriptBatcher,
+        armed_at: Instant,
+        armed_wall: i64,
+        words: &str,
+        ipa: &str,
+    ) {
+        let now = Instant::now();
+        let wall = armed_wall
+            + i64::try_from(now.saturating_duration_since(armed_at).as_micros()).unwrap();
+        assert!(batcher.captured_microphone_window(
+            now,
+            wall,
+            Some(wall - 200_000),
+            150,
+            (words, ipa),
+        ));
+        batcher.flush();
+    }
+
+    #[test]
+    fn live_ipa_off_to_on_preserves_in_flight_and_queued_payloads_and_logs_transition() {
+        use teamy_tracing::capture::CaptureLayer;
+        use teamy_tracing::capture::LogBuffer;
+        use teamy_tracing::capture::LogLevel;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::prelude::*;
+
+        let log_buffer = LogBuffer::new();
+        let subscriber =
+            Registry::default().with(CaptureLayer::new(&log_buffer, Arc::new(|| true), |_| {}));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut delivery = DotDelivery::default();
+            let mut batcher = TranscriptBatcher::default();
+            let mut options = DeliveryOptions {
+                continuous: true,
+                send_phonemes: false,
+                minimum_gap_secs: 1,
+                ..Default::default()
+            };
+            assert_eq!(delivery.configure_batcher(&mut batcher, options), None);
+
+            let armed_at = Instant::now()
+                .checked_sub(Duration::from_secs(600))
+                .unwrap();
+            let armed_wall = 1_000_000_i64;
+            let mut harness = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
+            let session_id = delivery.session.as_ref().unwrap().id.clone();
+
+            // Batch 1 (plain) fails in-flight and waits for retry; batch 2 (plain) waits in ready.
+            capture_and_flush(
+                &mut batcher,
+                armed_at,
+                armed_wall,
+                "in flight plain",
+                "pleɪn",
+            );
+            delivery.tick(&mut batcher, false);
+            let Request::Submit(attempt_one) = harness.requests.try_recv().unwrap() else {
+                panic!("expected Submit request for batch 1");
+            };
+            assert_eq!(attempt_one.text, "in flight plain");
+            harness.replies.send(Reply::Submit(None)).unwrap();
+            delivery.tick(&mut batcher, false);
+            assert_eq!(delivery.delivery_phase, DeliveryPhase::Failed);
+
+            capture_and_flush(
+                &mut batcher,
+                armed_at,
+                armed_wall,
+                "already queued plain",
+                "kjuːd",
+            );
+
+            // Toggle IPA off -> on live while armed; no capture stop or reconnect.
+            options.send_phonemes = true;
+            let transition = delivery
+                .configure_batcher(&mut batcher, options)
+                .expect("off->on transition should be logged");
+            assert_eq!(transition.label(), "off->on");
+            assert!(delivery.is_armed());
+            assert_eq!(delivery.session.as_ref().unwrap().id, session_id);
+
+            // Subsequent utterance immediately carries IPA; in-flight retry and queued batch stay plain.
+            capture_and_flush(
+                &mut batcher,
+                armed_at,
+                armed_wall,
+                "live with ipa",
+                "aɪpiːeɪ",
+            );
+
+            delivery.retry_pending();
+            let Request::Submit(retry_one) = harness.requests.try_recv().unwrap() else {
+                panic!("expected retry Submit for batch 1");
+            };
+            assert_eq!(retry_one.batch_id, attempt_one.batch_id);
+            assert_eq!(retry_one.text, "in flight plain");
+
+            let batch_two = batcher.next_batch().unwrap();
+            assert_eq!(
+                (batch_two.sequence, batch_two.text.as_str()),
+                (2, "already queued plain")
+            );
+            let batch_three = batcher.next_batch().unwrap();
+            assert_eq!(
+                (batch_three.sequence, batch_three.text.as_str()),
+                (3, "live with ipa\nIPA: aɪpiːeɪ")
+            );
+        });
+
+        let mut cursor = 0;
+        let records = log_buffer.records_since(&mut cursor);
+        let logs: Vec<_> = records
+            .iter()
+            .filter(|r| r.level == LogLevel::Info && r.message.contains("Dot IPA sharing changed"))
+            .collect();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(log_field(logs[0], "transition"), Some("off->on"));
+        assert_eq!(log_field(logs[0], "previous_send_phonemes"), Some("false"));
+        assert_eq!(log_field(logs[0], "send_phonemes"), Some("true"));
+        assert_eq!(log_field(logs[0], "armed"), Some("true"));
+        assert_eq!(log_field(logs[0], "queued_batches"), Some("1"));
+        assert_ne!(log_field(logs[0], "in_flight_batch_id"), Some("none"));
+    }
+
+    #[test]
+    fn live_ipa_on_to_off_preserves_queued_ipa_and_logs_transition() {
+        use teamy_tracing::capture::CaptureLayer;
+        use teamy_tracing::capture::LogBuffer;
+        use teamy_tracing::capture::LogLevel;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::prelude::*;
+
+        let log_buffer = LogBuffer::new();
+        let subscriber =
+            Registry::default().with(CaptureLayer::new(&log_buffer, Arc::new(|| true), |_| {}));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut delivery = DotDelivery::default();
+            let mut batcher = TranscriptBatcher::default();
+            let mut options = DeliveryOptions {
+                continuous: true,
+                send_phonemes: true,
+                minimum_gap_secs: 1,
+                ..Default::default()
+            };
+            assert_eq!(delivery.configure_batcher(&mut batcher, options), None);
+
+            let armed_at = Instant::now()
+                .checked_sub(Duration::from_secs(600))
+                .unwrap();
+            let armed_wall = 1_000_000_i64;
+            let _harness = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
+            let session_id = delivery.session.as_ref().unwrap().id.clone();
+
+            capture_and_flush(
+                &mut batcher,
+                armed_at,
+                armed_wall,
+                "already queued ipa",
+                "stɪl",
+            );
+
+            // Toggle IPA on -> off while still armed.
+            options.send_phonemes = false;
+            let transition = delivery
+                .configure_batcher(&mut batcher, options)
+                .expect("on->off transition should be logged");
+            assert_eq!(transition.label(), "on->off");
+            assert!(delivery.is_armed());
+            assert_eq!(delivery.session.as_ref().unwrap().id, session_id);
+
+            capture_and_flush(
+                &mut batcher,
+                armed_at,
+                armed_wall,
+                "live plain again",
+                "əɡɛn",
+            );
+
+            let batch_one = batcher.next_batch().unwrap();
+            assert_eq!(
+                (batch_one.sequence, batch_one.text.as_str()),
+                (1, "already queued ipa\nIPA: stɪl")
+            );
+            let batch_two = batcher.next_batch().unwrap();
+            assert_eq!(
+                (batch_two.sequence, batch_two.text.as_str()),
+                (2, "live plain again")
+            );
+        });
+
+        let mut cursor = 0;
+        let records = log_buffer.records_since(&mut cursor);
+        let logs: Vec<_> = records
+            .iter()
+            .filter(|r| r.level == LogLevel::Info && r.message.contains("Dot IPA sharing changed"))
+            .collect();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(log_field(logs[0], "transition"), Some("on->off"));
+        assert_eq!(log_field(logs[0], "previous_send_phonemes"), Some("true"));
+        assert_eq!(log_field(logs[0], "send_phonemes"), Some("false"));
+        assert_eq!(log_field(logs[0], "armed"), Some("true"));
+        assert_eq!(log_field(logs[0], "queued_batches"), Some("1"));
+    }
+
+    #[test]
+    fn ipa_sharing_setting_persists_across_disconnect_and_reconnect() {
+        let mut delivery = DotDelivery::default();
+        let mut batcher = TranscriptBatcher::default();
+        let mut options = DeliveryOptions {
+            continuous: true,
+            send_phonemes: false,
+            minimum_gap_secs: 1,
+            ..Default::default()
+        };
+        assert_eq!(delivery.configure_batcher(&mut batcher, options), None);
+
+        let armed_at = Instant::now()
+            .checked_sub(Duration::from_secs(600))
+            .unwrap();
+        let armed_wall = 1_000_000_i64;
+        let _initial = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
+
+        // Enable IPA live while armed, then simulate a relay drop + fresh reconnect.
+        options.send_phonemes = true;
+        assert!(delivery.configure_batcher(&mut batcher, options).is_some());
+
+        let (tx_drop, monitor_drop) = test_monitor();
+        delivery.monitor = Some(monitor_drop);
+        tx_drop
+            .send(Err(ConnectError::Relay(RelayState::Unreachable)))
+            .unwrap();
+        delivery.tick(&mut batcher, false);
+        assert!(!delivery.is_armed() && delivery.connected.is_none());
+
+        let (tx_reconnected, monitor_reconnected) = test_monitor();
+        delivery.monitor = Some(monitor_reconnected);
+        tx_reconnected
+            .send(Ok(MonitorUpdate {
+                config: fixture(RelayState::DeliveryReady),
+                verification: None,
+            }))
+            .unwrap();
+        assert_eq!(delivery.configure_batcher(&mut batcher, options), None);
+        delivery.tick(&mut batcher, false);
+        assert!(delivery.ready());
+
+        // Re-arm and confirm toggled-on IPA applies immediately after reconnect.
+        let _rearmed = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
+        capture_and_flush(
+            &mut batcher,
+            armed_at,
+            armed_wall,
+            "after reconnect",
+            "ɹiːkənɛkt",
+        );
+        let post_reconnect = batcher.next_batch().unwrap();
+        assert_eq!(
+            (post_reconnect.sequence, post_reconnect.text.as_str()),
+            (1, "after reconnect\nIPA: ɹiːkənɛkt")
+        );
+
+        // Manual disconnect + reconnect also retains an on -> off toggle.
+        options.send_phonemes = false;
+        assert!(delivery.configure_batcher(&mut batcher, options).is_some());
+        delivery.disconnect(&mut batcher);
+        assert!(!delivery.is_armed());
+        assert_eq!(delivery.configure_batcher(&mut batcher, options), None);
+        let _rearmed_plain = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
+        capture_and_flush(
+            &mut batcher,
+            armed_at,
+            armed_wall,
+            "plain after manual reconnect",
+            "pleɪn",
+        );
+        let post_manual = batcher.next_batch().unwrap();
+        assert_eq!(
+            (post_manual.sequence, post_manual.text.as_str()),
+            (1, "plain after manual reconnect")
         );
     }
 }
