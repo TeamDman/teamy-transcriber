@@ -448,6 +448,80 @@ pub(crate) fn detach_standalone_studio_console() {
     }
 }
 
+/// Recover a fully offscreen normal Studio window onto the nearest monitor work area.
+/// Do not move a window that still intersects a display, or a minimized window.
+#[cfg(windows)]
+pub(crate) fn recover_offscreen_window(hwnd_bits: isize) -> eyre::Result<bool> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
+    use windows::Win32::Graphics::Gdi::MONITORINFO;
+    use windows::Win32::Graphics::Gdi::MonitorFromRect;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
+
+    let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
+    // SAFETY: The caller supplies an enumerated Studio HWND or the app's own root HWND.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return Ok(false);
+    }
+    let mut rect = RECT::default();
+    // SAFETY: The rectangle is initialized and writable for the Win32 call.
+    unsafe { GetWindowRect(hwnd, &raw mut rect) }?;
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return Ok(false);
+    }
+    // SAFETY: Both monitor queries borrow a valid screen-coordinate rectangle.
+    if !unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONULL) }
+        .0
+        .is_null()
+    {
+        return Ok(false);
+    }
+    // SAFETY: `rect` is a valid screen-coordinate rectangle populated by `GetWindowRect`.
+    let monitor = unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return Err(eyre::eyre!(
+            "No display available for offscreen Studio recovery"
+        ));
+    }
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>())?,
+        ..Default::default()
+    };
+    // SAFETY: MONITORINFO has the required size and is writable.
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return Err(windows::core::Error::from_thread().into());
+    }
+    let work = info.rcWork;
+    let width = (rect.right - rect.left).min(work.right - work.left);
+    let height = (rect.bottom - rect.top).min(work.bottom - work.top);
+    if width <= 0 || height <= 0 {
+        return Err(eyre::eyre!("Monitor work area has no usable dimensions"));
+    }
+    let x = work.left + (work.right - work.left - width) / 2;
+    let y = work.top + (work.bottom - work.top - height) / 2;
+    // SAFETY: Move only the identified Studio window; preserve z-order and focus.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }?;
+    tracing::info!(x, y, width, height, "Recovered offscreen Studio window");
+    Ok(true)
+}
+
 /// Install the platform multi-monitor DPI guard on the root window when supported.
 #[must_use]
 pub(crate) fn install_dpi_guard(

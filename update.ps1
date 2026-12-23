@@ -7,6 +7,7 @@ directory unless -Root is supplied. Stages CUDA runtime DLLs beside the
 executable and verifies it can start without CUDA directories on PATH.
 Requires Rust, the Windows C++ build tools and a CUDA toolkit. Model weights
 and existing application settings are preserved; no weights are downloaded.
+With -Stop, an open Studio window is reopened after successful installation.
 .EXAMPLE
 ./update.ps1
 .EXAMPLE

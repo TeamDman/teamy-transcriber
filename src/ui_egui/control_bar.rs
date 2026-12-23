@@ -233,7 +233,7 @@ fn show_live_status_cue(
     let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
     ui.painter()
         .circle_filled(dot_rect.center(), 4.0, dot_color);
-    ui.label(RichText::new(status_text).small().strong().color(dot_color));
+    show_status_label(ui, status_text, dot_color);
 
     if telemetry.session == SessionStatus::Live {
         show_mini_level_meter(ui, telemetry.latest_peak_dbfs, telemetry.speech_active);
@@ -259,6 +259,40 @@ fn show_live_status_cue(
     }
 
     show_model_residency(ui, settings, session);
+}
+
+/// Reserve room for every status at the current font scale, keeping adjacent controls still.
+fn show_status_label(ui: &mut Ui, text: &str, color: eframe::egui::Color32) {
+    use crate::ui_egui::views::slot_ltr;
+    use eframe::egui::FontSelection;
+    use eframe::egui::TextWrapMode;
+    use eframe::egui::WidgetText;
+
+    let width = [
+        "Live",
+        "Speech",
+        "Starting",
+        "Draining",
+        "Overlay only",
+        "Idle",
+    ]
+    .into_iter()
+    .map(|label| {
+        WidgetText::from(RichText::new(label).small().strong())
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Extend),
+                f32::INFINITY,
+                FontSelection::Default,
+            )
+            .size()
+            .x
+    })
+    .fold(0.0_f32, f32::max)
+    .ceil();
+    fixed_slot(ui, width, 18.0, slot_ltr(), |ui| {
+        ui.label(RichText::new(text).small().strong().color(color));
+    });
 }
 
 fn show_mini_level_meter(ui: &mut Ui, peak_dbfs: Option<f32>, speech_active: bool) {
@@ -727,4 +761,29 @@ fn show_loading_strip(
 #[must_use]
 pub fn whisper_component() -> ModelComponent {
     ModelComponent::Whisper
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_status_does_not_shift_next_control() {
+        let ctx = eframe::egui::Context::default();
+        StudioTheme::apply(&ctx);
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let positions = ["Live", "Speech"].map(|label| {
+                ui.horizontal_wrapped(|ui| {
+                    let start = ui.cursor().min;
+                    show_status_label(ui, label, StudioTheme::SUCCESS);
+                    let next = ui.label("Next control").rect.min;
+                    next - start
+                })
+                .inner
+            });
+            assert!((positions[0].x - positions[1].x).abs() < 0.1);
+            assert!((positions[0].y - positions[1].y).abs() < 0.1);
+        });
+        output.textures_delta.clear();
+    }
 }

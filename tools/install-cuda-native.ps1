@@ -42,11 +42,29 @@ try {
         if (-not (Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $file.FullName -Destination $target }
     }
     $executable = Join-Path $destination 'teamy-transcriber.exe'
+    $reopenStudio = $false
     if ($Stop) {
+        # The semantic CLI identifies the Studio root even when Get-Process reports a console or tray handle.
+        $studioWindows = @()
+        if (Test-Path -LiteralPath $executable -PathType Leaf) {
+            try {
+                $windowJson = & $executable window list --output-format json
+                if ($LASTEXITCODE -ne 0) { throw "window list exit code $LASTEXITCODE" }
+                $studioWindows = @($windowJson | ConvertFrom-Json)
+            } catch {
+                Write-Warning "Could not enumerate existing Studio windows: $_"
+            }
+        }
         $running = @(Get-Process -Name 'teamy-transcriber' -ErrorAction SilentlyContinue | Where-Object {
             -not $_.Path -or [string]::Equals($_.Path, $executable, [StringComparison]::OrdinalIgnoreCase)
         })
         foreach ($process in $running) {
+            # Reopen only the installed Studio window, not an interrupted CLI job.
+            if ([string]::Equals($process.Path, $executable, [StringComparison]::OrdinalIgnoreCase) -and
+                ((@($studioWindows | Where-Object { $_.pid -eq $process.Id })).Count -gt 0 -or
+                    ($process.MainWindowHandle -ne 0 -and $process.MainWindowTitle -eq 'Teamy Transcriber'))) {
+                $reopenStudio = $true
+            }
             Write-Output "Stopping running teamy-transcriber (PID $($process.Id))..."
             if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(5000)) {
                 Stop-Process -Id $process.Id -Force
@@ -87,6 +105,37 @@ try {
     $ie4uinit = Join-Path $env:SystemRoot 'System32\ie4uinit.exe'
     if (Test-Path -LiteralPath $ie4uinit -PathType Leaf) {
         & $ie4uinit -show
+    }
+    if ($reopenStudio) {
+        Write-Output 'Reopening Teamy Transcriber Studio...'
+        $studio = Start-Process -FilePath $executable -ArgumentList 'gui' -WindowStyle Normal -PassThru
+        # Wait only for the native window, not model loading or capture readiness.
+        # This is a diagnostic deadline, not a lifetime limit for the launched app.
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
+        $window = $null
+        do {
+            if ($studio.HasExited) { break }
+            $windowJson = & $executable window list --output-format json
+            if ($LASTEXITCODE -ne 0) { break }
+            $window = @($windowJson | ConvertFrom-Json | Where-Object { $_.pid -eq $studio.Id }) | Select-Object -First 1
+            if (-not $window) { Start-Sleep -Milliseconds 250 }
+        } until ($window -or [DateTimeOffset]::UtcNow -ge $deadline)
+        if ($window -and (-not $window.visible -or $window.minimized -or $window.on_screen -eq $false)) {
+            # Request recovery once, only for the newly launched Studio.
+            & $executable window show --hwnd $window.hwnd --output-format json
+            Start-Sleep -Milliseconds 250
+            $windowJson = & $executable window list --output-format json
+            if ($LASTEXITCODE -eq 0) {
+                $window = @($windowJson | ConvertFrom-Json | Where-Object { $_.pid -eq $studio.Id }) | Select-Object -First 1
+            } else {
+                $window = $null
+            }
+        }
+        if ($window -and $window.visible -and -not $window.minimized -and $window.on_screen -eq $true) {
+            Write-Output "Reopened Studio on screen (PID $($studio.Id), HWND $($window.hwnd))."
+        } else {
+            Write-Warning "Installed successfully, but Studio's usable on-screen placement could not be confirmed (PID $($studio.Id))."
+        }
     }
     Write-Output "Installed native CUDA transcription: $executable"
     $resolved = Get-Command teamy-transcriber -CommandType Application -ErrorAction SilentlyContinue

@@ -51,6 +51,21 @@ pub struct WindowSummary {
     pub title: String,
     pub visible: bool,
     pub minimized: bool,
+    pub maximized: bool,
+    /// Window rectangle in Win32 screen coordinates (may represent an iconic window).
+    pub bounds: Option<WindowBounds>,
+    /// Whether the actual non-minimized rectangle intersects an attached display.
+    pub on_screen: Option<bool>,
+    /// Normal placement rectangle in Win32 workspace coordinates.
+    pub restored_bounds: Option<WindowBounds>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Facet)]
+pub struct WindowBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
 /// Result of a window control action (`show`, `focus`, or `hide`).
@@ -60,18 +75,29 @@ pub struct WindowActionReport {
     pub matched: bool,
     pub hwnd: Option<isize>,
     pub title: Option<String>,
+    /// State observed before the requested action.
+    pub before: Option<WindowSummary>,
+    /// Immediate observation after the requested action, not a render receipt.
+    pub after: Option<WindowSummary>,
 }
 
 #[cfg(windows)]
 pub(crate) fn list_studio_windows() -> Vec<WindowSummary> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
+    use windows::Win32::Graphics::Gdi::MonitorFromRect;
     use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    use windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
     use windows::core::BOOL;
 
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -105,12 +131,50 @@ pub(crate) fn list_studio_windows() -> Vec<WindowSummary> {
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         // SAFETY: Querying minimized state of `hwnd`.
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        // SAFETY: All queries use the enumerated HWND and initialized output buffers.
+        let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        let to_bounds = |rect: RECT| WindowBounds {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        let mut rect = RECT::default();
+        // SAFETY: `hwnd` is enumerated and `rect` is an initialized writable output buffer.
+        let bounds = match unsafe { GetWindowRect(hwnd, &raw mut rect) } {
+            Ok(()) => Some(to_bounds(rect)),
+            Err(error) => {
+                tracing::warn!(%error, "Unable to read Studio window rectangle");
+                None
+            }
+        };
+        let on_screen = bounds.as_ref().map(|_| {
+            // SAFETY: `rect` holds valid screen coordinates populated by `GetWindowRect`.
+            let monitor = unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONULL) };
+            !minimized && !monitor.0.is_null()
+        });
+        let mut placement = WINDOWPLACEMENT {
+            length: u32::try_from(std::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
+            ..Default::default()
+        };
+        // SAFETY: `hwnd` is enumerated and `placement` has `length` initialized to its struct size.
+        let restored_bounds = match unsafe { GetWindowPlacement(hwnd, &raw mut placement) } {
+            Ok(()) => Some(to_bounds(placement.rcNormalPosition)),
+            Err(error) => {
+                tracing::warn!(%error, "Unable to read Studio normal window placement");
+                None
+            }
+        };
         list.push(WindowSummary {
             hwnd: hwnd.0 as isize,
             pid,
             title,
             visible,
             minimized,
+            maximized,
+            bounds,
+            on_screen,
+            restored_bounds,
         });
         BOOL(1)
     }
@@ -142,10 +206,13 @@ pub(crate) fn control_studio_window(
             matched: false,
             hwnd: hwnd_filter,
             title: None,
+            before: None,
+            after: None,
         };
     };
     #[cfg(windows)]
     {
+        use crate::ui_egui::win32_window::recover_offscreen_window;
         use std::ffi::c_void;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -190,11 +257,20 @@ pub(crate) fn control_studio_window(
             }
             _ => {}
         }
+        if matches!(action, "show" | "focus")
+            && let Err(error) = recover_offscreen_window(window.hwnd)
+        {
+            tracing::warn!(%error, "Could not recover Studio window placement");
+        }
     }
     WindowActionReport {
         action: action.to_owned(),
         matched: true,
         hwnd: Some(window.hwnd),
-        title: Some(window.title),
+        title: Some(window.title.clone()),
+        after: list_studio_windows()
+            .into_iter()
+            .find(|candidate| candidate.hwnd == window.hwnd && candidate.pid == window.pid),
+        before: Some(window),
     }
 }

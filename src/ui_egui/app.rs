@@ -162,6 +162,12 @@ impl StudioApp {
         StudioTheme::apply(&cc.egui_ctx);
         let zoom_factor = cc.egui_ctx.zoom_factor();
         let dpi_guard = win32_window::install_dpi_guard(cc, MIN_WINDOW_INNER_SIZE, zoom_factor);
+        #[cfg(windows)]
+        if let Some(hwnd) = dpi_guard.hwnd_bits()
+            && let Err(error) = win32_window::recover_offscreen_window(hwnd)
+        {
+            tracing::warn!(%error, "Could not restore initial Studio placement");
+        }
         let devices = if capture_enabled {
             DeviceInventory::refresh()
         } else {
