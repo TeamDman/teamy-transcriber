@@ -1,6 +1,8 @@
+use super::CaptureOutcome;
 use super::DeliveryOptions;
 use super::DisarmReason;
 use super::IpaSharingTransition;
+use super::ReplayUtterance;
 use super::TranscriptBatch;
 use std::collections::VecDeque;
 use std::fmt;
@@ -31,6 +33,7 @@ pub struct TranscriptBatcher {
     armed: bool,
     arm_clock: Option<(Instant, i64)>,
     pending: String,
+    pending_utterances: Vec<u64>,
     first: Option<Instant>,
     last: Option<Instant>,
     ready: VecDeque<TranscriptBatch>,
@@ -39,25 +42,47 @@ pub struct TranscriptBatcher {
     queue_full: bool,
 }
 
+fn push_utterance_seq(list: &mut Vec<u64>, seq: Option<u64>) {
+    if let Some(seq) = seq
+        && !list.contains(&seq)
+    {
+        list.push(seq);
+    }
+}
+
 impl TranscriptBatcher {
+    #[cfg(test)]
     pub(crate) fn configure(&mut self, options: DeliveryOptions) -> Option<IpaSharingTransition> {
+        let (transition, _discarded) = self.configure_tracked(options);
+        transition
+    }
+
+    /// Update delivery options, returning any IPA transition and any utterance
+    /// sequences discarded when narrowing an armed session back to popup-only.
+    pub(crate) fn configure_tracked(
+        &mut self,
+        options: DeliveryOptions,
+    ) -> (Option<IpaSharingTransition>, Vec<u64>) {
         let normalized = options.normalized();
         let previous_send_phonemes = self.options.map(|prev| prev.send_phonemes).or_else(|| {
             self.armed
                 .then_some(DeliveryOptions::default().send_phonemes)
         });
+        let mut discarded = Vec::new();
         // Once the user narrows an armed session, timing changes must not
         // silently restore access to microphone words outside a popup.
         if self.arm_clock.is_some() && !normalized.continuous && !self.popup_only {
             self.restrict_to_popup();
+            discarded = self.queued_utterance_seqs();
             self.pending.clear();
+            self.pending_utterances.clear();
             self.first = None;
             self.last = None;
             self.ready.clear();
             self.queue_full = false;
         }
         self.options = Some(normalized);
-        previous_send_phonemes.and_then(|previous| {
+        let transition = previous_send_phonemes.and_then(|previous| {
             (previous != normalized.send_phonemes).then_some(IpaSharingTransition {
                 enabled: normalized.send_phonemes,
                 armed: self.armed,
@@ -66,7 +91,8 @@ impl TranscriptBatcher {
                 pending_bytes: self.pending.len(),
                 issued_sequence: self.issued,
             })
-        })
+        });
+        (transition, discarded)
     }
 
     pub(crate) fn restrict_to_popup(&mut self) {
@@ -117,26 +143,69 @@ impl TranscriptBatcher {
         self.popup = Some((wall, self.issued));
     }
 
+    /// Whether any pending or queued batch still references `utterance_seq`.
+    #[must_use]
+    pub(crate) fn contains_utterance(&self, utterance_seq: u64) -> bool {
+        self.pending_utterances.contains(&utterance_seq)
+            || self
+                .ready
+                .iter()
+                .any(|batch| batch.utterance_seqs.contains(&utterance_seq))
+    }
+
+    /// Collect every utterance sequence currently buffered in pending or ready batches.
+    #[must_use]
+    pub(crate) fn queued_utterance_seqs(&self) -> Vec<u64> {
+        let mut seqs = Vec::new();
+        for batch in &self.ready {
+            for &seq in &batch.utterance_seqs {
+                push_utterance_seq(&mut seqs, Some(seq));
+            }
+        }
+        for &seq in &self.pending_utterances {
+            push_utterance_seq(&mut seqs, Some(seq));
+        }
+        seqs
+    }
+
     /// Finish the current popup window. Returns `true` if `commit` was `false` and
     /// unsent Dot text for this popup was actually discarded.
     pub(crate) fn finish_popup(&mut self, commit: bool) -> bool {
+        self.finish_popup_tracked(commit).0
+    }
+
+    /// Finish the current popup window, returning whether text was discarded and
+    /// the utterance sequences discarded by cancelling.
+    pub(crate) fn finish_popup_tracked(&mut self, commit: bool) -> (bool, Vec<u64>) {
         let Some((_, floor)) = self.popup.take() else {
-            return false;
+            return (false, Vec::new());
         };
         if commit {
             self.flush();
-            false
+            (false, Vec::new())
         } else {
             let had_pending = !self.pending.is_empty();
             let before = self.ready.len();
+            let mut discarded = Vec::new();
+            for batch in &self.ready {
+                if batch.sequence > floor {
+                    for &seq in &batch.utterance_seqs {
+                        push_utterance_seq(&mut discarded, Some(seq));
+                    }
+                }
+            }
+            for &seq in &self.pending_utterances {
+                push_utterance_seq(&mut discarded, Some(seq));
+            }
             self.pending.clear();
+            self.pending_utterances.clear();
             self.first = None;
             self.last = None;
             self.ready.retain(|batch| batch.sequence <= floor);
             if self.ready.len() < MAX_UNSENT_BATCHES {
                 self.queue_full = false;
             }
-            had_pending || self.ready.len() < before
+            (had_pending || self.ready.len() < before, discarded)
         }
     }
 
@@ -181,31 +250,124 @@ impl TranscriptBatcher {
         true
     }
 
+    /// Arm live microphone capture while keeping any in-progress replay batches
+    /// and monotonic sequence numbering intact.
+    #[must_use]
+    pub(crate) fn arm_preserving_replay(&mut self, now: Instant, wall_micros: i64) -> bool {
+        if self.armed {
+            return false;
+        }
+        self.armed = true;
+        self.popup_only = !self.continuous();
+        self.arm_clock = Some((now, wall_micros));
+        self.disarm_reason = None;
+        if let Some((stamp, _)) = self.popup {
+            self.popup = Some((stamp, self.issued));
+        }
+        true
+    }
+
     /// Stop immediately, including any batches the receiver has not taken.
     pub fn cancel(&mut self) {
+        let _discarded = self.cancel_returning_utterances();
+    }
+
+    /// Stop immediately and return all utterance sequences that were buffered
+    /// in pending or ready batches.
+    pub(crate) fn cancel_returning_utterances(&mut self) -> Vec<u64> {
+        let queued = self.queued_utterance_seqs();
         *self = Self {
             options: self.options,
             popup: self.popup.map(|(stamp, _)| (stamp, 0)),
             ..Self::default()
         };
+        queued
+    }
+
+    /// Enqueue one explicitly user-approved historical unsent utterance for replay.
+    ///
+    /// Returns `false` if the bounded unsent queue has no room right now (leaving
+    /// batcher state unchanged so the caller can retry once capacity drains) or if
+    /// sequence numbers are exhausted.
+    pub(crate) fn enqueue_replay_utterance(&mut self, utterance: &ReplayUtterance) -> bool {
+        let options = self.options.unwrap_or_default();
+        let text = options.annotated(&utterance.words, &utterance.phonemes);
+        let text = text.trim();
+        if text.is_empty() {
+            return true;
+        }
+        let pending_flush_slots = usize::from(!self.pending.is_empty());
+        let replay_batches = Self::count_batches_for("", text);
+        let total_needed = pending_flush_slots.saturating_add(replay_batches);
+        let available_slots = MAX_UNSENT_BATCHES.saturating_sub(self.ready.len());
+        if total_needed > available_slots {
+            self.queue_full = true;
+            return false;
+        }
+        let remaining_sequences = u32::MAX - self.issued;
+        if u32::try_from(total_needed).is_err_and(|_| true)
+            || u32::try_from(total_needed).is_ok_and(|needed| needed > remaining_sequences)
+        {
+            self.flush();
+            self.armed = false;
+            self.disarm_reason = Some(DisarmReason::SequenceExhausted);
+            return false;
+        }
+        if !self.pending.is_empty() {
+            self.flush();
+        }
+        self.queue_full = false;
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut take = MAX_BYTES.min(rest.len());
+            while !rest.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take == 0 {
+                break;
+            }
+            let Some(next_sequence) = self.issued.checked_add(1) else {
+                self.armed = false;
+                self.disarm_reason = Some(DisarmReason::SequenceExhausted);
+                return false;
+            };
+            self.issued = next_sequence;
+            self.ready.push_back(TranscriptBatch {
+                sequence: next_sequence,
+                utterance_seqs: vec![utterance.utterance_seq],
+                text: rest[..take].to_owned(),
+            });
+            rest = &rest[take..];
+        }
+        // Replayed utterances were approved explicitly and must not be withheld
+        // or discarded by an unrelated popup window.
+        if let Some((_, floor)) = &mut self.popup {
+            *floor = self.issued;
+        }
+        if self.issued == u32::MAX {
+            self.armed = false;
+            self.disarm_reason = Some(DisarmReason::SequenceExhausted);
+        }
+        true
     }
 
     /// Only complete capture windows strictly after this session armed are eligible.
     /// Local capture uses wall-clock stamps; compare against monotonic time to fail
     /// closed after a substantial clock jump during the shared session.
-    pub(crate) fn captured_microphone_window(
+    pub(crate) fn captured_microphone_window_tracked(
         &mut self,
         now: Instant,
         wall_now_micros: i64,
         capture_start_micros: Option<i64>,
         duration_ms: u64,
         (words, ipa): (&str, &str),
-    ) -> bool {
+        utterance_seq: Option<u64>,
+    ) -> CaptureOutcome {
         let Some((armed_at, armed_wall)) = self.arm_clock else {
-            return false;
+            return CaptureOutcome::OutsideWindow;
         };
         let Some(start) = capture_start_micros else {
-            return false;
+            return CaptureOutcome::OutsideWindow;
         };
         let wall_elapsed = i128::from(wall_now_micros) - i128::from(armed_wall);
         let mono_elapsed = i128::try_from(now.saturating_duration_since(armed_at).as_micros())
@@ -214,7 +376,7 @@ impl TranscriptBatcher {
             // Clock discontinuity is distinct from queue pressure: disarm and discard unsent text.
             self.cancel();
             self.disarm_reason = Some(DisarmReason::ClockDiscontinuity);
-            return false;
+            return CaptureOutcome::Disarmed(DisarmReason::ClockDiscontinuity);
         }
         let end = i128::from(start) + i128::from(duration_ms) * 1_000;
         // Skip the immediate boundary to leave room for capture-clock jitter.
@@ -222,7 +384,7 @@ impl TranscriptBatcher {
             || duration_ms == 0
             || end > i128::from(wall_now_micros)
         {
-            return false;
+            return CaptureOutcome::OutsideWindow;
         }
         if (!self.continuous() || self.popup_only)
             && !self.popup.is_some_and(|(opened, _)| {
@@ -231,7 +393,7 @@ impl TranscriptBatcher {
                         && i128::from(start) >= i128::from(opened) - POPUP_PREROLL_MARGIN_MICROS)
             })
         {
-            return false;
+            return CaptureOutcome::OutsideWindow;
         }
         let text = self.options.unwrap_or_default().annotated(words, ipa);
         // An annotated window always fits one event. Seal the previous batch
@@ -242,7 +404,27 @@ impl TranscriptBatcher {
         {
             self.flush();
         }
-        self.microphone_words(now, &text)
+        self.microphone_words_tracked(now, &text, utterance_seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_microphone_window(
+        &mut self,
+        now: Instant,
+        wall_now_micros: i64,
+        capture_start_micros: Option<i64>,
+        duration_ms: u64,
+        content: (&str, &str),
+    ) -> bool {
+        self.captured_microphone_window_tracked(
+            now,
+            wall_now_micros,
+            capture_start_micros,
+            duration_ms,
+            content,
+            None,
+        )
+        .is_accepted()
     }
 
     #[cfg(test)]
@@ -258,26 +440,33 @@ impl TranscriptBatcher {
     }
 
     /// Feed finalized microphone content, never display strings or playback.
-    /// Returns `false` when stopped, when sequence numbers are exhausted, or when
-    /// the bounded unsent queue cannot fit the utterance atomically.
-    fn microphone_words(&mut self, now: Instant, words: &str) -> bool {
+    /// Returns `CaptureOutcome::QueueFull` when the bounded unsent queue cannot
+    /// fit the utterance atomically, or `CaptureOutcome::Disarmed` on sequence exhaustion.
+    fn microphone_words_tracked(
+        &mut self,
+        now: Instant,
+        words: &str,
+        utterance_seq: Option<u64>,
+    ) -> CaptureOutcome {
         self.tick(now);
         if !self.armed {
-            return false;
+            return self
+                .disarm_reason
+                .map_or(CaptureOutcome::OutsideWindow, CaptureOutcome::Disarmed);
         }
         let words = words.trim();
         if words.is_empty() {
-            return true;
+            return CaptureOutcome::Accepted;
         }
         let available_slots = MAX_UNSENT_BATCHES.saturating_sub(self.ready.len());
         if available_slots == 0 {
             self.queue_full = true;
-            return false;
+            return CaptureOutcome::QueueFull;
         }
         let batches_needed = Self::count_batches_for(&self.pending, words);
         if batches_needed > available_slots {
             self.queue_full = true;
-            return false;
+            return CaptureOutcome::QueueFull;
         }
         let remaining_sequences = u32::MAX - self.issued;
         if u32::try_from(batches_needed).is_err_and(|_| true)
@@ -286,7 +475,7 @@ impl TranscriptBatcher {
             self.flush();
             self.armed = false;
             self.disarm_reason = Some(DisarmReason::SequenceExhausted);
-            return false;
+            return CaptureOutcome::Disarmed(DisarmReason::SequenceExhausted);
         }
         self.queue_full = false;
         if !self.pending.is_empty() {
@@ -299,7 +488,9 @@ impl TranscriptBatcher {
         let mut rest = words;
         while !rest.is_empty() {
             if !self.armed {
-                return false;
+                return self
+                    .disarm_reason
+                    .map_or(CaptureOutcome::OutsideWindow, CaptureOutcome::Disarmed);
             }
             let mut take = (MAX_BYTES - self.pending.len()).min(rest.len());
             while !rest.is_char_boundary(take) {
@@ -311,13 +502,20 @@ impl TranscriptBatcher {
             }
             self.first.get_or_insert(now);
             self.last = Some(now);
+            push_utterance_seq(&mut self.pending_utterances, utterance_seq);
             self.pending.push_str(&rest[..take]);
             rest = &rest[take..];
             if self.pending.len() == MAX_BYTES || !rest.is_empty() {
                 self.flush();
             }
         }
-        true
+        CaptureOutcome::Accepted
+    }
+
+    #[cfg(test)]
+    fn microphone_words(&mut self, now: Instant, words: &str) -> bool {
+        self.microphone_words_tracked(now, words, None)
+            .is_accepted()
     }
 
     fn count_batches_for(pending: &str, words: &str) -> usize {
@@ -380,6 +578,7 @@ impl TranscriptBatcher {
         }
         let Some(next_sequence) = self.issued.checked_add(1) else {
             self.pending.clear();
+            self.pending_utterances.clear();
             self.first = None;
             self.last = None;
             self.armed = false;
@@ -389,6 +588,7 @@ impl TranscriptBatcher {
         self.issued = next_sequence;
         self.ready.push_back(TranscriptBatch {
             sequence: next_sequence,
+            utterance_seqs: mem::take(&mut self.pending_utterances),
             text: mem::take(&mut self.pending),
         });
         self.first = None;
@@ -1066,5 +1266,82 @@ mod tests {
         batcher.tick(complete + QUIET);
         assert_eq!(batcher.next_batch().unwrap().text, "ready");
         assert!(batcher.next_batch().is_none());
+    }
+
+    #[test]
+    fn tracks_utterance_sequences_across_coalescing_splits_and_replay() {
+        let now = Instant::now();
+        let mut batcher = TranscriptBatcher::default();
+        batcher.configure(DeliveryOptions {
+            continuous: true,
+            send_phonemes: true,
+            minimum_gap_secs: 1,
+            ..DeliveryOptions::default()
+        });
+        assert!(batcher.arm(now, 0));
+
+        // Utterances 1 and 2 coalesce into a single batch carrying both sequence IDs.
+        assert_eq!(
+            batcher.captured_microphone_window_tracked(
+                now + Duration::from_secs(5),
+                5_000_000,
+                Some(4_500_000),
+                200,
+                ("one", "wʌn"),
+                Some(1),
+            ),
+            CaptureOutcome::Accepted
+        );
+        assert_eq!(
+            batcher.captured_microphone_window_tracked(
+                now + Duration::from_secs(6),
+                6_000_000,
+                Some(5_500_000),
+                200,
+                ("two", "tuː"),
+                Some(2),
+            ),
+            CaptureOutcome::Accepted
+        );
+        assert!(batcher.contains_utterance(1));
+        assert!(batcher.contains_utterance(2));
+        batcher.flush();
+        let first = batcher.next_batch().unwrap();
+        assert_eq!(first.utterance_seqs, vec![1, 2]);
+        assert!(!batcher.contains_utterance(1));
+
+        // A large utterance #3 splits across multiple batches; contains_utterance stays true until last chunk pops.
+        let large = "w".repeat(MAX_BYTES + 40);
+        assert_eq!(
+            batcher.captured_microphone_window_tracked(
+                now + Duration::from_secs(7),
+                7_000_000,
+                Some(6_500_000),
+                200,
+                (&large, ""),
+                Some(3),
+            ),
+            CaptureOutcome::Accepted
+        );
+        batcher.flush();
+        let part_one = batcher.next_batch().unwrap();
+        assert_eq!(part_one.utterance_seqs, vec![3]);
+        assert!(batcher.contains_utterance(3));
+        let part_two = batcher.next_batch().unwrap();
+        assert_eq!(part_two.utterance_seqs, vec![3]);
+        assert!(!batcher.contains_utterance(3));
+
+        // Explicit replay works even while disarmed, honors send_phonemes, and preserves utterance_seqs.
+        batcher.cancel();
+        assert!(!batcher.is_armed());
+        assert!(batcher.enqueue_replay_utterance(&ReplayUtterance {
+            utterance_seq: 42,
+            words: "missed phrase".into(),
+            phonemes: "mɪst".into(),
+        }));
+        let replayed = batcher.next_batch().unwrap();
+        assert_eq!(replayed.sequence, 1);
+        assert_eq!(replayed.utterance_seqs, vec![42]);
+        assert_eq!(replayed.text, "missed phrase\nIPA: mɪst");
     }
 }

@@ -22,6 +22,8 @@ pub enum StudioTranscriptEvent {
     Gap { timestamp: String, duration_ms: u64 },
     /// One transcribed audio window with exact capture timestamp, duration, and text.
     Utterance {
+        #[facet(default)]
+        utterance_seq: Option<u64>,
         captured_at: String,
         duration_ms: u64,
         #[facet(default)]
@@ -29,6 +31,16 @@ pub enum StudioTranscriptEvent {
         is_playback: bool,
         words: Vec<String>,
         phonemes: Vec<String>,
+    },
+    /// Durable Dot delivery cursor acknowledgement appended after Dot accepts a batch.
+    DotDelivery {
+        acknowledged_at: String,
+        session_id: String,
+        batch_id: String,
+        batch_sequence: u32,
+        utterance_seqs: Vec<u64>,
+        through_utterance_seq: u64,
+        state: String,
     },
 }
 
@@ -54,6 +66,7 @@ mod tests {
                 elapsed_secs: 3_600,
             },
             StudioTranscriptEvent::Utterance {
+                utterance_seq: Some(1),
                 captured_at: "2026-12-23T07:11:15.210Z".into(),
                 duration_ms: 1_152,
                 speaker: Some("System".into()),
@@ -62,12 +75,22 @@ mod tests {
                 phonemes: vec!["æ̃mbæk".into()],
             },
             StudioTranscriptEvent::Utterance {
+                utterance_seq: Some(2),
                 captured_at: "2026-12-23T07:11:17.000Z".into(),
                 duration_ms: 960,
                 speaker: None,
                 is_playback: false,
                 words: vec!["thinking about the".into()],
                 phonemes: vec!["θɪ̃ŋkɪ̃ŋəbaʊtðiz".into()],
+            },
+            StudioTranscriptEvent::DotDelivery {
+                acknowledged_at: "2026-12-23T07:11:18.040Z".into(),
+                session_id: "session-1".into(),
+                batch_id: "batch-1".into(),
+                batch_sequence: 1,
+                utterance_seqs: vec![2],
+                through_utterance_seq: 2,
+                state: "delivered".into(),
             },
         ];
 
@@ -77,6 +100,25 @@ mod tests {
             let decoded: StudioTranscriptEvent = facet_json::from_str(&line)?;
             assert_eq!(decoded, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_legacy_utterance_lines_without_utterance_seq() -> Result<()> {
+        let legacy = r#"{"event":"utterance","captured_at":"2026-12-23T07:11:17.000Z","duration_ms":960,"is_playback":false,"words":["legacy line"],"phonemes":["lɛɡəsi"]}"#;
+        let decoded: StudioTranscriptEvent = facet_json::from_str(legacy)?;
+        assert_eq!(
+            decoded,
+            StudioTranscriptEvent::Utterance {
+                utterance_seq: None,
+                captured_at: "2026-12-23T07:11:17.000Z".into(),
+                duration_ms: 960,
+                speaker: None,
+                is_playback: false,
+                words: vec!["legacy line".into()],
+                phonemes: vec!["lɛɡəsi".into()],
+            }
+        );
         Ok(())
     }
 }

@@ -7,6 +7,7 @@ use eyre::Result;
 use eyre::bail;
 use std::fs;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -54,7 +55,14 @@ impl StudioTranscriptPaths {
                     });
                 }
             };
-            match File::create_new(&paths.detailed) {
+            // Open `.detailed.ndjson` with append semantics (`FILE_APPEND_DATA` on Windows /
+            // `O_APPEND` on Unix) so out-of-band delivery cursor appends cannot overwrite
+            // utterances written concurrently by `StudioTranscriptFile`.
+            match OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(&paths.detailed)
+            {
                 Ok(detailed_file) => return Ok((paths, plain_file, detailed_file)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     drop(plain_file);

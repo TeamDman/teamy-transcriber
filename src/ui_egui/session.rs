@@ -30,9 +30,14 @@ use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
 use crate::storage::RecordingStore;
+use crate::transcript_batcher::CaptureOutcome;
 use crate::transcript_batcher::DeliveryOptions;
+use crate::transcript_batcher::DisarmReason;
+use crate::transcript_batcher::ReplayUtterance;
 use crate::transcript_batcher::TranscriptBatcher;
+use crate::ui_egui::dot_delivery_cursor::DotDeliveryCursor;
 use crate::ui_egui::transcript_directory::TranscriptDirectory;
+use crate::ui_egui::utterance_dot_state::UtteranceDotState;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::TimeDelta;
@@ -42,6 +47,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
@@ -348,11 +355,14 @@ impl TimelineKind {
 /// One transcribed speech utterance retained for the Live transcript area.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranscriptUtterance {
+    pub utterance_seq: u64,
     pub speaker: Option<String>,
     pub at: DateTime<Utc>,
     pub source: StudioSource,
     pub words: String,
     pub phonemes: String,
+    pub dot_state: UtteranceDotState,
+    pub detailed_transcript_path: Option<PathBuf>,
 }
 
 /// Unique identifier for one transcript document in studio session history.
@@ -467,6 +477,9 @@ pub struct StudioData {
     pub(crate) active_detailed_transcript: Option<PathBuf>,
     pub(crate) playback_notice: Option<String>,
     pub(super) dot_batches: TranscriptBatcher,
+    dot_tracking_after_drop: bool,
+    dot_delivered_through_seq: Option<u64>,
+    next_utterance_seq: u64,
     labels: Option<[String; 2]>,
     private: bool,
     pub device: Option<DeviceInfo>,
@@ -500,6 +513,9 @@ impl Default for StudioData {
             active_detailed_transcript: None,
             playback_notice: None,
             dot_batches: TranscriptBatcher::default(),
+            dot_tracking_after_drop: false,
+            dot_delivered_through_seq: None,
+            next_utterance_seq: 1,
             device: None,
             whisper: ModelStatus::Unknown,
             phone: ModelStatus::Unknown,
@@ -648,6 +664,176 @@ impl StudioData {
     #[must_use]
     pub fn is_viewing_active_document(&self) -> bool {
         self.viewing_document_id == self.active_document_id
+    }
+
+    /// Whether Private mode is active for this Studio store.
+    #[must_use]
+    pub(crate) const fn is_private(&self) -> bool {
+        self.private
+    }
+
+    /// Control whether newly captured microphone utterances are marked `Unsent`
+    /// after an unexpected Dot drop so the user can replay them on reconnect.
+    pub(crate) fn set_dot_tracking_after_drop(&mut self, active: bool) {
+        self.dot_tracking_after_drop = active && !self.private;
+    }
+
+    /// Update the Dot delivery status of one tracked utterance sequence.
+    pub(crate) fn set_utterance_dot_state(&mut self, utterance_seq: u64, state: UtteranceDotState) {
+        for doc in &mut self.documents {
+            if let Some(utterance) = doc
+                .utterances
+                .iter_mut()
+                .find(|item| item.utterance_seq == utterance_seq)
+            {
+                if utterance.dot_state != UtteranceDotState::Delivered {
+                    utterance.dot_state = state;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Update the Dot delivery status of multiple tracked utterance sequences.
+    pub(crate) fn set_utterances_dot_state(
+        &mut self,
+        utterance_seqs: &[u64],
+        state: UtteranceDotState,
+    ) {
+        for &seq in utterance_seqs {
+            self.set_utterance_dot_state(seq, state);
+        }
+    }
+
+    /// Mark acknowledged utterances as `Delivered`, advance the monotonic delivery
+    /// cursor, and group them by their owning `.detailed.ndjson` file path.
+    pub(crate) fn record_dot_delivered(
+        &mut self,
+        utterance_seqs: &[u64],
+    ) -> Vec<(PathBuf, Vec<u64>)> {
+        let mut by_file: Vec<(PathBuf, Vec<u64>)> = Vec::new();
+        for &seq in utterance_seqs {
+            self.dot_delivered_through_seq = Some(
+                self.dot_delivered_through_seq
+                    .map_or(seq, |prev| prev.max(seq)),
+            );
+            let mut owning_path: Option<PathBuf> = None;
+            'docs: for doc in &mut self.documents {
+                for utterance in &mut doc.utterances {
+                    if utterance.utterance_seq == seq {
+                        utterance.dot_state = UtteranceDotState::Delivered;
+                        owning_path.clone_from(&utterance.detailed_transcript_path);
+                        break 'docs;
+                    }
+                }
+            }
+            if let Some(path) = owning_path {
+                if let Some((_, list)) = by_file.iter_mut().find(|(existing, _)| *existing == path)
+                {
+                    if !list.contains(&seq) {
+                        list.push(seq);
+                    }
+                } else {
+                    by_file.push((path, vec![seq]));
+                }
+            }
+        }
+        by_file
+    }
+
+    /// Collect all eligible unsent/missed microphone utterances in monotonic order
+    /// for explicit user-approved replay to Dot.
+    #[must_use]
+    pub(crate) fn collect_unsent_dot_utterances(&self) -> Vec<ReplayUtterance> {
+        if self.private {
+            return Vec::new();
+        }
+        let mut unsent: Vec<ReplayUtterance> = self
+            .documents
+            .iter()
+            .flat_map(|doc| doc.utterances.iter())
+            .filter(|utterance| {
+                utterance.source == StudioSource::Microphone
+                    && utterance.dot_state == UtteranceDotState::Unsent
+                    && !utterance.words.trim().is_empty()
+            })
+            .map(|utterance| ReplayUtterance {
+                utterance_seq: utterance.utterance_seq,
+                words: utterance.words.clone(),
+                phonemes: utterance.phonemes.clone(),
+            })
+            .collect();
+        unsent.sort_by_key(|item| item.utterance_seq);
+        unsent
+    }
+
+    /// Project the current per-utterance Dot delivery cursor summary for Studio UI.
+    #[must_use]
+    pub fn dot_delivery_cursor(&self) -> DotDeliveryCursor {
+        let mut cursor = DotDeliveryCursor {
+            delivered_through_seq: self.dot_delivered_through_seq,
+            tracking_after_drop: self.dot_tracking_after_drop,
+            ..DotDeliveryCursor::default()
+        };
+        for doc in &self.documents {
+            for utterance in &doc.utterances {
+                match utterance.dot_state {
+                    UtteranceDotState::NotTargeted => continue,
+                    UtteranceDotState::Delivered => {
+                        cursor.delivered_count = cursor.delivered_count.saturating_add(1);
+                        cursor.delivered_through_seq = Some(
+                            cursor
+                                .delivered_through_seq
+                                .map_or(utterance.utterance_seq, |prev| {
+                                    prev.max(utterance.utterance_seq)
+                                }),
+                        );
+                    }
+                    UtteranceDotState::Queued => {
+                        cursor.queued_count = cursor.queued_count.saturating_add(1);
+                    }
+                    UtteranceDotState::InFlight => {
+                        cursor.in_flight_count = cursor.in_flight_count.saturating_add(1);
+                    }
+                    UtteranceDotState::Unsent => {
+                        cursor.unsent_count = cursor.unsent_count.saturating_add(1);
+                        cursor.unsent_range = Some(match cursor.unsent_range {
+                            Some((lo, hi)) => (
+                                lo.min(utterance.utterance_seq),
+                                hi.max(utterance.utterance_seq),
+                            ),
+                            None => (utterance.utterance_seq, utterance.utterance_seq),
+                        });
+                    }
+                    UtteranceDotState::Discarded => {}
+                }
+                cursor
+                    .tracked_utterances
+                    .push((utterance.utterance_seq, utterance.dot_state));
+            }
+        }
+        cursor.tracked_utterances.sort_by_key(|(seq, _)| *seq);
+        cursor
+    }
+
+    /// Finish the current Dot popup window and mark any discarded utterances accurately.
+    pub(crate) fn finish_dot_popup(&mut self, commit: bool) -> bool {
+        let (discarded_any, discarded_seqs) = self.dot_batches.finish_popup_tracked(commit);
+        if !discarded_seqs.is_empty() {
+            self.set_utterances_dot_state(&discarded_seqs, UtteranceDotState::Discarded);
+        }
+        discarded_any
+    }
+
+    fn allocate_utterance_seq(&mut self, hint: Option<u64>) -> u64 {
+        if let Some(seq) = hint {
+            self.next_utterance_seq = self.next_utterance_seq.max(seq.saturating_add(1));
+            seq
+        } else {
+            let seq = self.next_utterance_seq;
+            self.next_utterance_seq = self.next_utterance_seq.saturating_add(1);
+            seq
+        }
     }
 
     /// Read only the current finalized entry on explicit request. Never search
@@ -972,6 +1158,7 @@ impl StudioData {
             }
             LiveTelemetryEvent::WindowTranscribed {
                 recording_id,
+                utterance_seq,
                 source,
                 started_at,
                 duration_ms,
@@ -1016,17 +1203,51 @@ impl StudioData {
                     window.wav_path = retained.then_some(wav_path);
                 });
                 let source = StudioSource::from_live(source);
-                if !self.private && source == StudioSource::Microphone {
-                    self.dot_batches.captured_microphone_window(
-                        Instant::now(),
-                        Utc::now().timestamp_micros(),
-                        Some(started_at.timestamp_micros()),
-                        duration_ms,
-                        (&snippet, &phoneme_snippet),
-                    );
-                }
-                if !snippet.is_empty() || !phoneme_snippet.is_empty() {
+                let has_text = !snippet.is_empty() || !phoneme_snippet.is_empty();
+                let assigned_seq = has_text.then(|| self.allocate_utterance_seq(utterance_seq));
+                let dot_state = if !self.private
+                    && source == StudioSource::Microphone
+                    && !snippet.trim().is_empty()
+                {
+                    if self.dot_batches.is_armed() {
+                        let was_popup_only = self.dot_batches.popup_only();
+                        let prior_queued = self.dot_batches.queued_utterance_seqs();
+                        match self.dot_batches.captured_microphone_window_tracked(
+                            Instant::now(),
+                            Utc::now().timestamp_micros(),
+                            Some(started_at.timestamp_micros()),
+                            duration_ms,
+                            (&snippet, &phoneme_snippet),
+                            assigned_seq,
+                        ) {
+                            CaptureOutcome::Accepted => UtteranceDotState::Queued,
+                            CaptureOutcome::OutsideWindow => UtteranceDotState::NotTargeted,
+                            CaptureOutcome::QueueFull => UtteranceDotState::Unsent,
+                            CaptureOutcome::Disarmed(reason) => {
+                                if reason == DisarmReason::ClockDiscontinuity {
+                                    self.set_utterances_dot_state(
+                                        &prior_queued,
+                                        UtteranceDotState::Unsent,
+                                    );
+                                }
+                                if !was_popup_only {
+                                    self.dot_tracking_after_drop = true;
+                                }
+                                UtteranceDotState::Unsent
+                            }
+                        }
+                    } else if self.dot_tracking_after_drop {
+                        UtteranceDotState::Unsent
+                    } else {
+                        UtteranceDotState::NotTargeted
+                    }
+                } else {
+                    UtteranceDotState::NotTargeted
+                };
+                if let Some(seq) = assigned_seq {
+                    let detailed_transcript_path = self.active_detailed_transcript.clone();
                     self.append_utterance(TranscriptUtterance {
+                        utterance_seq: seq,
                         speaker: self.labels.as_ref().map(|labels| {
                             labels[usize::from(source == StudioSource::Playback)].clone()
                         }),
@@ -1034,6 +1255,8 @@ impl StudioData {
                         source,
                         words: snippet,
                         phonemes: phoneme_snippet,
+                        dot_state,
+                        detailed_transcript_path,
                     });
                 }
                 for (elapsed, text) in words {
@@ -1415,6 +1638,7 @@ pub struct SessionController {
     playback: Arc<crate::live_microphone::PlaybackControl>,
     flush_signal: Arc<SpeechFlushSignal>,
     rotate_signal: Arc<TranscriptRotateSignal>,
+    utterance_sequence: Arc<AtomicU64>,
     token: Option<CancellationToken>,
     thread: Option<JoinHandle<()>>,
     app_home: AppHome,
@@ -1454,6 +1678,7 @@ impl SessionController {
             playback: Arc::default(),
             flush_signal: Arc::new(SpeechFlushSignal::default()),
             rotate_signal: Arc::new(TranscriptRotateSignal::default()),
+            utterance_sequence: Arc::new(AtomicU64::new(1)),
             token: None,
             thread: None,
             app_home,
@@ -1637,6 +1862,7 @@ impl SessionController {
         let flush_signal = Arc::clone(&self.flush_signal);
         let rotate_signal = Arc::clone(&self.rotate_signal);
         rotate_signal.clear();
+        let utterance_sequence = Arc::clone(&self.utterance_sequence);
         let model_cache = Arc::clone(&self.model_cache);
         let cuda = self.cuda;
         let chunk_ms = settings.chunk_ms;
@@ -1648,6 +1874,10 @@ impl SessionController {
             data.new_document();
         }
         data.private = settings.private;
+        if settings.private {
+            data.dot_tracking_after_drop = false;
+        }
+        utterance_sequence.fetch_max(data.next_utterance_seq, Ordering::Relaxed);
         data.labels = settings.computer_audio.then_some(labels);
         data.active_transcript = None;
         data.active_detailed_transcript = None;
@@ -1658,6 +1888,7 @@ impl SessionController {
             studio,
             flush_signal,
             rotate_signal,
+            utterance_sequence,
             model_cache,
             cuda,
             chunk_ms,
@@ -1750,6 +1981,7 @@ struct LiveSessionThreadConfig {
     studio: Arc<Mutex<StudioData>>,
     flush_signal: Arc<SpeechFlushSignal>,
     rotate_signal: Arc<TranscriptRotateSignal>,
+    utterance_sequence: Arc<AtomicU64>,
     model_cache: Arc<LiveModelCache>,
     cuda: CudaWhisperOptions,
     chunk_ms: MicrophoneChunkMilliseconds,
@@ -1779,6 +2011,7 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                 telemetry: Some(telemetry),
                 flush_signal: Some(Arc::clone(&config.flush_signal)),
                 rotate_signal: Some(Arc::clone(&config.rotate_signal)),
+                utterance_sequence: Some(Arc::clone(&config.utterance_sequence)),
             };
             tracing::info!(
                 mode = config.recognition_name,
@@ -1972,6 +2205,7 @@ mod tests {
         ));
         let event = |source, started_at, words: &str| LiveTelemetryEvent::WindowTranscribed {
             recording_id: RecordingId::new(),
+            utterance_seq: None,
             source,
             started_at,
             duration_ms: 250,
@@ -2038,6 +2272,7 @@ mod tests {
         ] {
             studio.apply(LiveTelemetryEvent::WindowTranscribed {
                 recording_id: RecordingId::new(),
+                utterance_seq: None,
                 source,
                 started_at: wall - TimeDelta::seconds(age),
                 duration_ms: 200,
@@ -2081,6 +2316,7 @@ mod tests {
         assert_eq!(studio.queue.queued_windows, 2);
         studio.apply(LiveTelemetryEvent::WindowTranscribed {
             recording_id: id,
+            utterance_seq: None,
             source: LiveAudioSource::Microphone,
             started_at: started,
             duration_ms: 1_500,
@@ -2126,11 +2362,14 @@ mod tests {
         let mut studio = StudioData::default();
         let doc1 = studio.active_document_id;
         studio.append_utterance(TranscriptUtterance {
+            utterance_seq: 1,
             speaker: None,
             at: Utc::now(),
             source: StudioSource::Microphone,
             words: "First thought".to_owned(),
             phonemes: String::new(),
+            dot_state: UtteranceDotState::NotTargeted,
+            detailed_transcript_path: None,
         });
 
         let doc2 = studio.new_document();
@@ -2153,11 +2392,14 @@ mod tests {
         );
 
         studio.append_utterance(TranscriptUtterance {
+            utterance_seq: 2,
             speaker: None,
             at: Utc::now(),
             source: StudioSource::Microphone,
             words: "Second thought".to_owned(),
             phonemes: String::new(),
+            dot_state: UtteranceDotState::NotTargeted,
+            detailed_transcript_path: None,
         });
         assert_eq!(studio.viewing_document().utterances.len(), 1);
         assert_eq!(studio.active_document().utterances.len(), 1);
@@ -2185,11 +2427,14 @@ mod tests {
         let mut studio = StudioData::default();
         let doc1 = studio.active_document_id;
         studio.append_utterance(TranscriptUtterance {
+            utterance_seq: 1,
             speaker: None,
             at: Utc::now(),
             source: StudioSource::Microphone,
             words: "fixture archive".into(),
             phonemes: String::new(),
+            dot_state: UtteranceDotState::NotTargeted,
+            detailed_transcript_path: None,
         });
         let doc2 = studio.new_document();
         assert!(studio.active_transcript.is_none());

@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod event_log;
 pub mod hotkeys;
 pub mod live;
+pub mod live_view_action;
 pub(crate) mod private_library;
 pub mod recordings;
 pub mod studio_views;

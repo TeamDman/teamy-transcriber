@@ -182,6 +182,7 @@ pub enum LiveTelemetryEvent {
     },
     WindowTranscribed {
         recording_id: RecordingId,
+        utterance_seq: Option<u64>,
         source: LiveAudioSource,
         started_at: DateTime<Utc>,
         duration_ms: u64,

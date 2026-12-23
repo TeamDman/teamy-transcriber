@@ -338,7 +338,6 @@ fn show_active_transcript_actions(
     let plain = telemetry.active_plain_transcript.as_ref();
     let detailed = telemetry.active_detailed_transcript.as_ref();
     let has_plain = plain.is_some();
-    let has_detailed = detailed.is_some();
     let copied = state.recently_copied_plain_path();
 
     let copy_label = if copied { "Copied" } else { "Copy plain path" };
@@ -382,6 +381,19 @@ fn show_active_transcript_actions(
         state.open_in_vs_code(path.clone(), ui.ctx().clone());
     }
 
+    show_transcript_more_menu(ui, state, settings, session, plain, detailed);
+}
+
+fn show_transcript_more_menu(
+    ui: &mut Ui,
+    state: &mut ControlBarState,
+    settings: &SessionSettings,
+    session: &SessionController,
+    plain: Option<&PathBuf>,
+    detailed: Option<&PathBuf>,
+) {
+    let has_plain = plain.is_some();
+    let has_detailed = detailed.is_some();
     icon_menu_button(
         ui,
         Icon::MoreHorizontal,
@@ -412,6 +424,27 @@ fn show_active_transcript_actions(
                 if let Some(path) = detailed {
                     ui.ctx().copy_text(path.display().to_string());
                     state.error = None;
+                }
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_plain, Button::new("Show plain transcript in Explorer"))
+                .clicked()
+            {
+                if let Some(path) = plain {
+                    state.open_in_explorer(path.clone(), ui.ctx().clone());
+                }
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_detailed,
+                    Button::new("Show detailed transcript in Explorer"),
+                )
+                .clicked()
+            {
+                if let Some(path) = detailed {
+                    state.open_in_explorer(path.clone(), ui.ctx().clone());
                 }
                 ui.close();
             }

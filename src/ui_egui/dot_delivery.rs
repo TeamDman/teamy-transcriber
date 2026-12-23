@@ -1,21 +1,30 @@
 //! Explicit sharing controls. No network work on the UI thread.
 
+mod dot_cursor_writer;
 mod manual;
 mod receipt;
 
 use crate::dot_bridge::BridgeConfig;
 use crate::dot_bridge::ConnectError;
 use crate::dot_bridge::{self};
+use crate::live_microphone::StudioTranscriptEvent;
 use crate::transcript_batcher::ARM_GUARD;
 use crate::transcript_batcher::DeliveryOptions;
 use crate::transcript_batcher::DisarmReason;
 use crate::transcript_batcher::IpaSharingTransition;
+use crate::transcript_batcher::ReplayUtterance;
 use crate::transcript_batcher::TranscriptBatcher;
+use crate::ui_egui::dot_delivery_cursor::DotDeliveryCursor;
+use crate::ui_egui::session::StudioData;
+use crate::ui_egui::utterance_dot_state::UtteranceDotState;
+use chrono::DateTime;
+use chrono::SecondsFormat;
 use chrono::Utc;
 use eframe::egui::Checkbox;
 use eframe::egui::DragValue;
 use eframe::egui::Ui;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -40,21 +49,23 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct DotBatcherSnapshot {
     pub popup_only: bool,
     pub queue_full: bool,
     pub unsent_batches: usize,
     pub disarm_reason: Option<DisarmReason>,
+    pub cursor: DotDeliveryCursor,
 }
 
 impl DotBatcherSnapshot {
-    pub(super) fn from_batcher(batcher: &TranscriptBatcher) -> Self {
+    pub(super) fn from_studio(studio: &StudioData) -> Self {
         Self {
-            popup_only: batcher.popup_only(),
-            queue_full: batcher.queue_full(),
-            unsent_batches: batcher.unsent_batches(),
-            disarm_reason: batcher.disarm_reason(),
+            popup_only: studio.dot_batches.popup_only(),
+            queue_full: studio.dot_batches.queue_full(),
+            unsent_batches: studio.dot_batches.unsent_batches(),
+            disarm_reason: studio.dot_batches.disarm_reason(),
+            cursor: studio.dot_delivery_cursor(),
         }
     }
 }
@@ -64,6 +75,25 @@ pub(super) enum DotUiAction {
     Arm,
     Stop,
     Disconnect,
+    ReplayUnsent,
+}
+
+struct DotBatchAck {
+    acknowledged_at: DateTime<Utc>,
+    session_id: String,
+    batch_id: String,
+    batch_sequence: u32,
+    utterance_seqs: Vec<u64>,
+    state: ExcerptState,
+}
+
+#[derive(Default)]
+struct DotTickOutcome {
+    start_tracking_after_drop: bool,
+    unsent_seqs: Vec<u64>,
+    queued_seqs: Vec<u64>,
+    in_flight_seqs: Vec<u64>,
+    acks: Vec<DotBatchAck>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,12 +122,16 @@ pub(super) struct DotDelivery {
     connected: Option<BridgeConfig>,
     problem: Option<ConnectError>,
     session: Option<Session>,
+    replay_only: bool,
+    replay_backlog: VecDeque<ReplayUtterance>,
     pending_submit: Option<SubmitExcerpt>,
+    pending_utterance_seqs: Vec<u64>,
     last_batch_id: Option<String>,
     delivery_phase: DeliveryPhase,
     status_phase: StatusCheckPhase,
     last_state: Option<ExcerptState>,
     disarm_notice: Option<DisarmReason>,
+    cursor_writer: dot_cursor_writer::DotCursorWriter,
 }
 
 struct MonitorUpdate {
@@ -408,8 +442,18 @@ fn start_wake_test(config: BridgeConfig) -> Option<Receiver<Option<String>>> {
 }
 
 impl DotDelivery {
+    #[cfg(test)]
     pub(super) fn disconnect(&mut self, batcher: &mut TranscriptBatcher) {
         self.stop(batcher);
+        self.clear_connection_state();
+    }
+
+    pub(super) fn disconnect_studio(&mut self, studio: &mut StudioData) {
+        self.stop_studio(studio);
+        self.clear_connection_state();
+    }
+
+    fn clear_connection_state(&mut self) {
         self.connected = None;
         self.monitor = None;
         self.wake_test = None;
@@ -421,7 +465,7 @@ impl DotDelivery {
         self.disarm_notice = None;
     }
 
-    fn poll_connection(&mut self, batcher: &mut TranscriptBatcher) {
+    fn poll_connection(&mut self, batcher: &mut TranscriptBatcher, outcome: &mut DotTickOutcome) {
         let Some(monitor) = &self.monitor else {
             return;
         };
@@ -449,16 +493,31 @@ impl DotDelivery {
             Err(TryRecvError::Disconnected) => ConnectError::Relay(RelayState::Unreachable),
             Err(TryRecvError::Empty) => return,
         };
-        self.disconnect(batcher);
+        if self.is_armed() && !batcher.popup_only() {
+            outcome.start_tracking_after_drop = true;
+        }
+        outcome
+            .unsent_seqs
+            .extend(std::mem::take(&mut self.pending_utterance_seqs));
+        outcome
+            .unsent_seqs
+            .extend(batcher.cancel_returning_utterances());
+        outcome
+            .unsent_seqs
+            .extend(self.replay_backlog.drain(..).map(|item| item.utterance_seq));
+        self.manual.reset();
+        self.clear_session_state();
+        self.clear_connection_state();
         self.problem = Some(error);
     }
 
     pub(super) const fn is_armed(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() && !self.replay_only
     }
 
-    pub(super) const fn is_active(&self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         self.session.is_some()
+            || !self.replay_backlog.is_empty()
             || self.monitor.is_some()
             || self.wake_test.is_some()
             || matches!(self.delivery_phase, DeliveryPhase::Sending)
@@ -468,26 +527,60 @@ impl DotDelivery {
     pub(super) fn stop(&mut self, batcher: &mut TranscriptBatcher) {
         self.manual.reset();
         batcher.cancel();
+        self.replay_backlog.clear();
+        self.clear_session_state();
+        self.disarm_notice = None;
+    }
+
+    pub(super) fn stop_studio(&mut self, studio: &mut StudioData) {
+        studio.set_dot_tracking_after_drop(false);
+        let queued = studio.dot_batches.cancel_returning_utterances();
+        studio.set_utterances_dot_state(&queued, UtteranceDotState::Discarded);
+        if !self.pending_utterance_seqs.is_empty() {
+            let pending = std::mem::take(&mut self.pending_utterance_seqs);
+            studio.set_utterances_dot_state(&pending, UtteranceDotState::Discarded);
+        }
+        self.replay_backlog.clear();
+        self.manual.reset();
         self.clear_session_state();
         self.disarm_notice = None;
     }
 
     fn clear_session_state(&mut self) {
         self.session = None;
+        self.replay_only = false;
         self.pending_submit = None;
+        self.pending_utterance_seqs.clear();
         self.last_batch_id = None;
         self.delivery_phase = DeliveryPhase::Idle;
         self.status_phase = StatusCheckPhase::Idle;
     }
 
-    pub(super) fn apply_action(&mut self, batcher: &mut TranscriptBatcher, action: DotUiAction) {
+    pub(super) fn apply_studio_action(&mut self, studio: &mut StudioData, action: DotUiAction) {
         match action {
-            DotUiAction::Arm => self.arm(batcher),
-            DotUiAction::Stop => self.stop(batcher),
-            DotUiAction::Disconnect => self.disconnect(batcher),
+            DotUiAction::Arm => self.arm_studio(studio),
+            DotUiAction::Stop => self.stop_studio(studio),
+            DotUiAction::Disconnect => self.disconnect_studio(studio),
+            DotUiAction::ReplayUnsent => self.replay_unsent(studio),
         }
     }
 
+    pub(super) fn configure_studio(
+        &self,
+        studio: &mut StudioData,
+        options: DeliveryOptions,
+    ) -> Option<IpaSharingTransition> {
+        let (transition, discarded) = studio.dot_batches.configure_tracked(options);
+        if !discarded.is_empty() {
+            studio.set_utterances_dot_state(&discarded, UtteranceDotState::Discarded);
+        }
+        if let Some(transition) = transition {
+            self.log_ipa_sharing_transition(transition);
+        }
+        transition
+    }
+
+    #[cfg(test)]
     pub(super) fn configure_batcher(
         &self,
         batcher: &mut TranscriptBatcher,
@@ -528,52 +621,149 @@ impl DotDelivery {
         );
     }
 
+    #[cfg(test)]
     pub(super) fn tick(&mut self, batcher: &mut TranscriptBatcher, is_private: bool) {
+        let _outcome = self.tick_core(batcher, is_private);
+    }
+
+    pub(super) fn tick_studio(&mut self, studio: &mut StudioData, is_private: bool) {
+        self.cursor_writer.poll();
         if is_private {
-            self.disconnect(batcher);
+            self.disconnect_studio(studio);
             return;
         }
-        self.poll_connection(batcher);
+        let outcome = self.tick_core(&mut studio.dot_batches, false);
+        if !outcome.unsent_seqs.is_empty() {
+            studio.set_utterances_dot_state(&outcome.unsent_seqs, UtteranceDotState::Unsent);
+        }
+        if !outcome.queued_seqs.is_empty() {
+            studio.set_utterances_dot_state(&outcome.queued_seqs, UtteranceDotState::Queued);
+        }
+        if !outcome.in_flight_seqs.is_empty() {
+            studio.set_utterances_dot_state(&outcome.in_flight_seqs, UtteranceDotState::InFlight);
+        }
+        if outcome.start_tracking_after_drop {
+            studio.set_dot_tracking_after_drop(true);
+        }
+        for ack in outcome.acks {
+            let by_file = studio.record_dot_delivered(&ack.utterance_seqs);
+            let acknowledged_at = ack
+                .acknowledged_at
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let state = excerpt_state_wire_label(ack.state).to_owned();
+            for (detailed_path, file_seqs) in by_file {
+                if let Some(&through_utterance_seq) = file_seqs.iter().max() {
+                    self.cursor_writer.enqueue(
+                        detailed_path,
+                        StudioTranscriptEvent::DotDelivery {
+                            acknowledged_at: acknowledged_at.clone(),
+                            session_id: ack.session_id.clone(),
+                            batch_id: ack.batch_id.clone(),
+                            batch_sequence: ack.batch_sequence,
+                            utterance_seqs: file_seqs,
+                            through_utterance_seq,
+                            state: state.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn tick_core(&mut self, batcher: &mut TranscriptBatcher, is_private: bool) -> DotTickOutcome {
+        let mut outcome = DotTickOutcome::default();
+        if is_private {
+            self.stop(batcher);
+            self.clear_connection_state();
+            return outcome;
+        }
+        self.poll_connection(batcher, &mut outcome);
         if self.ready() {
             self.manual.poll();
         } else {
             self.manual.reset();
         }
-        if let Some(rx) = &self.wake_test {
-            match rx.try_recv() {
-                Ok(Some(id)) => {
-                    self.wake_result = Some(match self.connected.as_ref().map(|c| c.status.wake) {
-                        Some(WakeState::AwaitingApproval) => {
-                            "Wake accepted · Receipt still required".into()
-                        }
-                        Some(WakeState::PushReady) => {
-                            "Test accepted · Check your private Dot chat".into()
-                        }
-                        _ => format!("Wake accepted · {id}"),
-                    });
-                    self.wake_test = None;
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => {
-                    self.wake_result =
-                        Some("Test unconfirmed · Check Dot or send another test".into());
-                    self.wake_test = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        self.poll_wake_test();
         if self.session.is_none() {
-            return;
+            return outcome;
         }
         // Clock discontinuity tears down the session immediately so DotDelivery and
         // TranscriptBatcher never disagree about whether sharing is armed.
         if batcher.disarm_reason() == Some(DisarmReason::ClockDiscontinuity) {
-            batcher.cancel();
+            if self.is_armed() && !batcher.popup_only() {
+                outcome.start_tracking_after_drop = true;
+            }
+            outcome
+                .unsent_seqs
+                .extend(std::mem::take(&mut self.pending_utterance_seqs));
+            outcome
+                .unsent_seqs
+                .extend(batcher.cancel_returning_utterances());
+            outcome
+                .unsent_seqs
+                .extend(self.replay_backlog.drain(..).map(|item| item.utterance_seq));
             self.clear_session_state();
             self.disarm_notice = Some(DisarmReason::ClockDiscontinuity);
-            return;
+            return outcome;
         }
+        self.drain_replay_backlog(batcher, &mut outcome);
         batcher.tick(Instant::now());
-        self.poll_session_replies();
+        self.poll_session_replies(batcher, &mut outcome);
+        self.drain_replay_backlog(batcher, &mut outcome);
+        self.dispatch_next_batch(batcher, &mut outcome);
+        // Reconcile non-clock auto-disarm (such as sequence exhaustion) or completed
+        // replay-only sessions once every queued batch has finished draining.
+        if !batcher.is_armed()
+            && self.delivery_phase != DeliveryPhase::Sending
+            && self.pending_submit.is_none()
+            && batcher.unsent_batches() == 0
+            && self.replay_backlog.is_empty()
+        {
+            let reason = batcher.disarm_reason();
+            if reason == Some(DisarmReason::SequenceExhausted)
+                && self.is_armed()
+                && !batcher.popup_only()
+            {
+                outcome.start_tracking_after_drop = true;
+            }
+            self.clear_session_state();
+            if reason.is_some() {
+                self.disarm_notice = reason;
+            }
+        }
+        outcome
+    }
+
+    fn poll_wake_test(&mut self) {
+        let Some(rx) = &self.wake_test else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(id)) => {
+                self.wake_result = Some(match self.connected.as_ref().map(|c| c.status.wake) {
+                    Some(WakeState::AwaitingApproval) => {
+                        "Wake accepted · Receipt still required".into()
+                    }
+                    Some(WakeState::PushReady) => {
+                        "Test accepted · Check your private Dot chat".into()
+                    }
+                    _ => format!("Wake accepted · {id}"),
+                });
+                self.wake_test = None;
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => {
+                self.wake_result = Some("Test unconfirmed · Check Dot or send another test".into());
+                self.wake_test = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn dispatch_next_batch(
+        &mut self,
+        batcher: &mut TranscriptBatcher,
+        outcome: &mut DotTickOutcome,
+    ) {
         if let Some(session) = &self.session
             && self.delivery_phase == DeliveryPhase::Idle
             && let Some(batch) = batcher.due(Instant::now())
@@ -594,6 +784,7 @@ impl DotDelivery {
                 session_id = %request.session_id,
                 batch_id = %request.batch_id,
                 sequence = request.sequence,
+                utterance_seqs = ?batch.utterance_seqs,
                 text_bytes,
                 includes_ipa,
                 sent,
@@ -604,22 +795,30 @@ impl DotDelivery {
             } else {
                 DeliveryPhase::Failed
             };
+            outcome
+                .in_flight_seqs
+                .extend_from_slice(&batch.utterance_seqs);
+            self.pending_utterance_seqs = batch.utterance_seqs;
             self.pending_submit = Some(request);
-        }
-        // Reconcile non-clock auto-disarm (such as sequence exhaustion) once any
-        // final queued batch has finished draining.
-        if !batcher.is_armed()
-            && self.delivery_phase != DeliveryPhase::Sending
-            && self.pending_submit.is_none()
-            && batcher.unsent_batches() == 0
-        {
-            let reason = batcher.disarm_reason();
-            self.clear_session_state();
-            self.disarm_notice = reason;
         }
     }
 
-    fn poll_session_replies(&mut self) {
+    fn drain_replay_backlog(
+        &mut self,
+        batcher: &mut TranscriptBatcher,
+        outcome: &mut DotTickOutcome,
+    ) {
+        while let Some(front) = self.replay_backlog.front() {
+            if !batcher.enqueue_replay_utterance(front) {
+                break;
+            }
+            if let Some(item) = self.replay_backlog.pop_front() {
+                outcome.queued_seqs.push(item.utterance_seq);
+            }
+        }
+    }
+
+    fn poll_session_replies(&mut self, batcher: &TranscriptBatcher, outcome: &mut DotTickOutcome) {
         let Some(session) = &self.session else {
             return;
         };
@@ -629,7 +828,27 @@ impl DotDelivery {
                     self.delivery_phase = DeliveryPhase::Idle;
                     self.status_phase = StatusCheckPhase::Idle;
                     self.last_state = Some(state);
-                    self.last_batch_id = self.pending_submit.take().map(|batch| batch.batch_id);
+                    let submitted = self.pending_submit.take();
+                    let submitted_seqs = std::mem::take(&mut self.pending_utterance_seqs);
+                    self.last_batch_id = submitted.as_ref().map(|batch| batch.batch_id.clone());
+                    if state == ExcerptState::DeliveryFailed {
+                        outcome.unsent_seqs.extend(submitted_seqs);
+                    } else if let Some(submitted) = submitted {
+                        let completed: Vec<u64> = submitted_seqs
+                            .into_iter()
+                            .filter(|&seq| !batcher.contains_utterance(seq))
+                            .collect();
+                        if !completed.is_empty() {
+                            outcome.acks.push(DotBatchAck {
+                                acknowledged_at: Utc::now(),
+                                session_id: submitted.session_id,
+                                batch_id: submitted.batch_id,
+                                batch_sequence: submitted.sequence,
+                                utterance_seqs: completed,
+                                state,
+                            });
+                        }
+                    }
                 }
                 Ok(Reply::Submit(Some(Receipt::Rejected(_)) | None)) => {
                     self.delivery_phase = DeliveryPhase::Failed;
@@ -699,11 +918,14 @@ impl DotDelivery {
     }
 
     pub(super) fn arming(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| Instant::now() < session.ready_at)
+        self.is_armed()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| Instant::now() < session.ready_at)
     }
 
+    #[cfg(test)]
     pub(super) fn popup_request(&mut self, batcher: &mut TranscriptBatcher, enable: bool) {
         if !enable {
             self.stop(batcher);
@@ -715,10 +937,69 @@ impl DotDelivery {
         }
     }
 
+    pub(super) fn popup_request_studio(&mut self, studio: &mut StudioData, enable: bool) {
+        if !enable {
+            self.stop_studio(studio);
+        } else if self.ready() && !self.is_armed() {
+            self.arm_studio(studio);
+            if self.is_armed() {
+                studio.dot_batches.restrict_to_popup();
+            }
+        }
+    }
+
+    /// Explicitly replay all unsent/missed microphone utterances to Dot without
+    /// silently enabling ongoing automatic capture when not already armed.
+    pub(super) fn replay_unsent(&mut self, studio: &mut StudioData) {
+        if studio.is_private() || !self.ready() {
+            return;
+        }
+        let unsent = studio.collect_unsent_dot_utterances();
+        if unsent.is_empty() {
+            return;
+        }
+        if self.session.is_none() {
+            let Some(config) = self.connected.as_ref().filter(|config| config.ready()) else {
+                return;
+            };
+            let Some(session) = Session::start(config.clone(), Instant::now()) else {
+                return;
+            };
+            self.clear_session_state();
+            self.replay_only = true;
+            self.last_state = None;
+            self.disarm_notice = None;
+            self.manual.reset();
+            self.session = Some(session);
+        }
+        for item in unsent {
+            if !self
+                .replay_backlog
+                .iter()
+                .any(|existing| existing.utterance_seq == item.utterance_seq)
+            {
+                self.replay_backlog.push_back(item);
+            }
+        }
+        let mut outcome = DotTickOutcome::default();
+        self.drain_replay_backlog(&mut studio.dot_batches, &mut outcome);
+        if !outcome.queued_seqs.is_empty() {
+            studio.set_utterances_dot_state(&outcome.queued_seqs, UtteranceDotState::Queued);
+        }
+        if !self.is_armed() {
+            studio.set_dot_tracking_after_drop(false);
+        }
+    }
+
+    /// Flush the background durable cursor writer cleanly on shutdown.
+    pub(super) fn flush_cursor_writer(&mut self) {
+        self.cursor_writer.flush_and_stop();
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        snapshot: DotBatcherSnapshot,
+        snapshot: &DotBatcherSnapshot,
         is_private: bool,
         options: &mut DeliveryOptions,
         latest: impl FnOnce(chrono::DateTime<Utc>) -> Option<(String, String)>,
@@ -782,7 +1063,7 @@ impl DotDelivery {
     fn controls(
         &mut self,
         ui: &mut Ui,
-        snapshot: DotBatcherSnapshot,
+        snapshot: &DotBatcherSnapshot,
         is_private: bool,
     ) -> Option<DotUiAction> {
         if is_private {
@@ -794,8 +1075,8 @@ impl DotDelivery {
             return action;
         }
         let arm_action = self.arm_checkbox(ui);
-        self.status_labels(ui, snapshot);
-        arm_action
+        let replay_action = self.status_labels(ui, snapshot);
+        arm_action.or(replay_action)
     }
 
     fn connection_controls(&mut self, ui: &mut Ui) -> Option<DotUiAction> {
@@ -861,7 +1142,8 @@ impl DotDelivery {
         None
     }
 
-    fn status_labels(&mut self, ui: &mut Ui, snapshot: DotBatcherSnapshot) {
+    fn status_labels(&mut self, ui: &mut Ui, snapshot: &DotBatcherSnapshot) -> Option<DotUiAction> {
+        let mut replay_action = None;
         if self.monitor.is_some() {
             if self.ready() && self.receipt.verified_here() {
                 ui.label("Receipt verified · Dot ready");
@@ -877,16 +1159,40 @@ impl DotDelivery {
             ui.label(connection_problem_text(problem));
         }
 
+        if snapshot.cursor.is_visible(self.is_armed()) {
+            ui.label(snapshot.cursor.summary_text())
+                .on_hover_text(snapshot.cursor.detail_tooltip());
+        }
+        if snapshot.cursor.has_unsent() {
+            let replay_button = ui
+                .add_enabled(
+                    self.ready(),
+                    eframe::egui::Button::new("Replay unsent to Dot"),
+                )
+                .on_hover_text("Send missed/unsent microphone utterances to Dot in order")
+                .on_disabled_hover_text("Reconnect and verify Dot to replay unsent utterances");
+            if replay_button.clicked() {
+                replay_action = Some(DotUiAction::ReplayUnsent);
+            }
+        }
+        if let Some(error) = self.cursor_writer.last_error() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+
         let Some(session) = &self.session else {
             if let Some(reason) = self.disarm_notice.or(snapshot.disarm_reason) {
                 ui.label(disarm_reason_text(reason));
             }
-            return;
+            return replay_action;
         };
 
         match self.delivery_phase {
             DeliveryPhase::Sending => {
-                ui.label("Sending…");
+                ui.label(if self.replay_only {
+                    "Replaying unsent…"
+                } else {
+                    "Sending…"
+                });
             }
             DeliveryPhase::Failed => {
                 ui.label("Not confirmed sent");
@@ -897,6 +1203,8 @@ impl DotDelivery {
             DeliveryPhase::Idle => {
                 if let Some(state) = self.last_state {
                     ui.label(excerpt_state_text(state));
+                } else if self.replay_only {
+                    ui.label("Replaying unsent utterances to Dot");
                 } else if Instant::now() < session.ready_at {
                     ui.label("Arming… Wait to speak.");
                 } else {
@@ -921,12 +1229,14 @@ impl DotDelivery {
             }
         }
 
-        if snapshot.popup_only {
-            ui.label("Popup only").on_hover_text(
-                "To include speech outside the popup, turn sharing off, choose continuous delivery, then enable sharing here in Studio.",
-            );
-        } else {
-            ui.label("Includes speech outside the popup");
+        if !self.replay_only {
+            if snapshot.popup_only {
+                ui.label("Popup only").on_hover_text(
+                    "To include speech outside the popup, turn sharing off, choose continuous delivery, then enable sharing here in Studio.",
+                );
+            } else {
+                ui.label("Includes speech outside the popup");
+            }
         }
         if snapshot.queue_full {
             ui.label("Unsent queue full — delivery stalled")
@@ -935,6 +1245,7 @@ impl DotDelivery {
                     snapshot.unsent_batches
                 ));
         }
+        replay_action
     }
 
     fn arm(&mut self, batcher: &mut TranscriptBatcher) {
@@ -956,6 +1267,34 @@ impl DotDelivery {
         self.disarm_notice = None;
         self.manual.reset();
         self.session = Some(session);
+    }
+
+    fn arm_studio(&mut self, studio: &mut StudioData) {
+        if self.session.is_some() && self.replay_only {
+            let armed_at = Instant::now();
+            let wall = Utc::now().timestamp_micros();
+            if studio.dot_batches.arm_preserving_replay(armed_at, wall) {
+                self.replay_only = false;
+                if let Some(session) = &mut self.session {
+                    session.ready_at = armed_at + ARM_GUARD;
+                }
+                studio.set_dot_tracking_after_drop(false);
+            }
+            return;
+        }
+        self.arm(&mut studio.dot_batches);
+        if self.is_armed() {
+            studio.set_dot_tracking_after_drop(false);
+        }
+    }
+}
+
+const fn excerpt_state_wire_label(state: ExcerptState) -> &'static str {
+    match state {
+        ExcerptState::Queued => "queued",
+        ExcerptState::Delivered => "delivered",
+        ExcerptState::Fetched => "fetched",
+        ExcerptState::DeliveryFailed => "delivery_failed",
     }
 }
 
@@ -1735,5 +2074,234 @@ pub(super) mod tests {
             (post_manual.sequence, post_manual.text.as_str()),
             (1, "plain after manual reconnect")
         );
+    }
+
+    fn emit_studio_mic_utterance(
+        studio: &mut StudioData,
+        seq: u64,
+        started_at: DateTime<Utc>,
+        words: &str,
+        phonemes: &str,
+    ) {
+        use crate::capture::LiveAudioSource;
+        use crate::domain::RecordingId;
+        use crate::live_microphone::LiveTelemetryEvent;
+        use chrono::TimeDelta;
+        use std::path::PathBuf;
+
+        studio.apply(LiveTelemetryEvent::WindowTranscribed {
+            recording_id: RecordingId::new(),
+            utterance_seq: Some(seq),
+            source: LiveAudioSource::Microphone,
+            started_at,
+            duration_ms: 200,
+            phones_ms: Some(5),
+            whisper_ms: Some(10),
+            words: vec![(TimeDelta::zero(), words.to_owned())],
+            phonemes: vec![(TimeDelta::zero(), phonemes.to_owned())],
+            wav_path: PathBuf::from("synthetic.wav"),
+            retained: false,
+            queued_windows: 0,
+            unprocessed_secs: 0.0,
+        });
+    }
+
+    fn attach_mock_replay_session(delivery: &mut DotDelivery) -> MockSessionHarness {
+        let (tx, requests) = tokio_mpsc::channel(8);
+        let (replies, rx) = mpsc::channel();
+        delivery.session = Some(Session {
+            ready_at: Instant::now(),
+            id: Uuid::new_v4().to_string(),
+            tx,
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
+        });
+        delivery.replay_only = true;
+        MockSessionHarness { requests, replies }
+    }
+
+    fn read_dot_delivery_cursors(path: &std::path::Path) -> Vec<u64> {
+        let ndjson = std::fs::read_to_string(path).unwrap();
+        ndjson
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(
+                |line| match facet_json::from_str::<StudioTranscriptEvent>(line).unwrap() {
+                    StudioTranscriptEvent::DotDelivery {
+                        through_utterance_seq,
+                        ..
+                    } => Some(through_utterance_seq),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    #[test]
+    fn drop_tracks_unsent_utterances_and_explicit_replay_persists_durable_ndjson_cursors() {
+        use crate::live_microphone::LiveTelemetryEvent;
+        use crate::live_microphone::StudioTranscriptPaths;
+        use chrono::TimeDelta;
+
+        let dir = std::env::temp_dir().join(format!("dot-cursor-replay-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (paths, _plain_file, _detailed_file) =
+            StudioTranscriptPaths::create_pair_in_dir(&dir, Utc::now()).unwrap();
+
+        let mut studio = StudioData::default();
+        studio.apply(LiveTelemetryEvent::StudioTranscriptOpened {
+            plain_path: paths.plain.clone(),
+            detailed_path: paths.detailed.clone(),
+        });
+        let mut delivery = DotDelivery::default();
+        delivery.configure_studio(
+            &mut studio,
+            DeliveryOptions {
+                continuous: true,
+                send_phonemes: true,
+                minimum_gap_secs: 1,
+                quiet_secs: 1,
+                maximum_secs: 5,
+                paste_on_close: false,
+            },
+        );
+        let armed_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let armed_wall = (Utc::now() - TimeDelta::seconds(60)).timestamp_micros();
+        let mut harness =
+            arm_mock_session(&mut delivery, &mut studio.dot_batches, armed_at, armed_wall);
+        let (tx_monitor, monitor) = test_monitor();
+        delivery.monitor = Some(monitor);
+
+        // Utterance #1 delivers and persists cursor #1.
+        emit_studio_mic_utterance(
+            &mut studio,
+            1,
+            Utc::now() - TimeDelta::milliseconds(500),
+            "first live utterance",
+            "fɜːst",
+        );
+        studio.dot_batches.flush();
+        delivery.tick_studio(&mut studio, false);
+        let Request::Submit(first_req) = harness.requests.try_recv().unwrap() else {
+            panic!("expected Submit for utterance 1");
+        };
+        assert_eq!(first_req.text, "first live utterance\nIPA: fɜːst");
+        harness
+            .replies
+            .send(Reply::Submit(Some(Receipt::Accepted(
+                ExcerptState::Delivered,
+            ))))
+            .unwrap();
+        delivery.tick_studio(&mut studio, false);
+        assert_eq!(studio.dot_delivery_cursor().delivered_through_seq, Some(1));
+
+        // Utterance #2 is queued when Dot drops; #3 arrives while disconnected.
+        emit_studio_mic_utterance(
+            &mut studio,
+            2,
+            Utc::now() - TimeDelta::milliseconds(400),
+            "in flight during drop",
+            "dɹɒp",
+        );
+        studio.dot_batches.flush();
+        tx_monitor
+            .send(Err(ConnectError::Relay(RelayState::Unreachable)))
+            .unwrap();
+        delivery.tick_studio(&mut studio, false);
+        emit_studio_mic_utterance(
+            &mut studio,
+            3,
+            Utc::now() - TimeDelta::milliseconds(300),
+            "spoken while disconnected",
+            "mɪst",
+        );
+        let after_drop = studio.dot_delivery_cursor();
+        assert_eq!(after_drop.unsent_count, 2);
+        assert_eq!(after_drop.unsent_range, Some((2, 3)));
+
+        // Reconnect stays disarmed; explicit Replay drains #2 and #3 cleanly without auto-arming.
+        let (tx_reconnected, monitor_reconnected) = test_monitor();
+        delivery.monitor = Some(monitor_reconnected);
+        tx_reconnected
+            .send(Ok(MonitorUpdate {
+                config: fixture(RelayState::DeliveryReady),
+                verification: None,
+            }))
+            .unwrap();
+        delivery.tick_studio(&mut studio, false);
+        assert!(delivery.ready() && !delivery.is_armed());
+
+        let mut replay = attach_mock_replay_session(&mut delivery);
+        delivery.replay_unsent(&mut studio);
+        assert!(!delivery.is_armed());
+        for expected_text in [
+            "in flight during drop\nIPA: dɹɒp",
+            "spoken while disconnected\nIPA: mɪst",
+        ] {
+            std::thread::sleep(Duration::from_millis(1_050));
+            delivery.tick_studio(&mut studio, false);
+            let Request::Submit(req) = replay.requests.try_recv().unwrap() else {
+                panic!("expected replay Submit");
+            };
+            assert_eq!(req.text, expected_text);
+            replay
+                .replies
+                .send(Reply::Submit(Some(Receipt::Accepted(
+                    ExcerptState::Delivered,
+                ))))
+                .unwrap();
+            delivery.tick_studio(&mut studio, false);
+        }
+        let caught_up = studio.dot_delivery_cursor();
+        assert_eq!(caught_up.delivered_through_seq, Some(3));
+        assert_eq!(caught_up.delivered_count, 3);
+        assert_eq!(caught_up.unsent_count, 0);
+        assert!(delivery.session.is_none() && !delivery.is_armed());
+
+        delivery.flush_cursor_writer();
+        assert_eq!(read_dot_delivery_cursors(&paths.detailed), vec![1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voluntary_stop_discards_queued_utterances_without_tracking_post_stop_speech() {
+        use chrono::TimeDelta;
+
+        let mut studio = StudioData::default();
+        let mut delivery = DotDelivery::default();
+        let options = DeliveryOptions {
+            continuous: true,
+            ..Default::default()
+        };
+        delivery.configure_studio(&mut studio, options);
+
+        let armed_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let armed_wall = (Utc::now() - TimeDelta::seconds(60)).timestamp_micros();
+        let _harness =
+            arm_mock_session(&mut delivery, &mut studio.dot_batches, armed_at, armed_wall);
+
+        emit_studio_mic_utterance(
+            &mut studio,
+            1,
+            Utc::now() - TimeDelta::milliseconds(400),
+            "queued before manual stop",
+            "",
+        );
+        assert_eq!(studio.dot_delivery_cursor().queued_count, 1);
+
+        delivery.stop_studio(&mut studio);
+        assert!(!delivery.is_armed());
+        assert_eq!(studio.dot_delivery_cursor().unsent_count, 0);
+        assert!(!studio.dot_delivery_cursor().tracking_after_drop);
+
+        emit_studio_mic_utterance(
+            &mut studio,
+            2,
+            Utc::now() - TimeDelta::milliseconds(200),
+            "spoken after manual stop",
+            "",
+        );
+        assert_eq!(studio.dot_delivery_cursor().unsent_count, 0);
     }
 }

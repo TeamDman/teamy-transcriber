@@ -2,11 +2,13 @@
 
 use super::fixed_slot;
 use super::format_count;
+use super::live_view_action::LiveViewAction;
 use super::slot_ltr;
 use super::slot_rtl;
 use super::waveforms::WaveformCanvasOptions;
 use super::waveforms::paint_waveform_canvas;
 use crate::live_microphone::write_plain_utterance;
+use crate::ui_egui::dot_delivery_cursor::DotDeliveryCursor;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_label_button;
 use crate::ui_egui::icons::icon_menu_button;
@@ -23,13 +25,18 @@ use crate::ui_egui::session::TranscriptUtterance;
 use crate::ui_egui::session::WaveformBin;
 use crate::ui_egui::theme::StudioTheme;
 use chrono::Local;
+use eframe::egui::Align;
 use eframe::egui::Button;
 use eframe::egui::ComboBox;
 use eframe::egui::CornerRadius;
+use eframe::egui::CursorIcon;
 use eframe::egui::Frame;
+use eframe::egui::Label;
+use eframe::egui::Layout;
 use eframe::egui::Margin;
 use eframe::egui::RichText;
 use eframe::egui::ScrollArea;
+use eframe::egui::Sense;
 use eframe::egui::Stroke;
 use eframe::egui::TextEdit;
 use eframe::egui::TextStyle;
@@ -38,6 +45,8 @@ use eframe::egui::scroll_area::ScrollSource;
 use eframe::egui::style::ScrollAnimation;
 use eframe::egui::vec2;
 use std::fmt::Write as _;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -49,6 +58,10 @@ pub const COPY_BUTTON_WIDTH: f32 = 96.0;
 const DOCUMENT_PICKER_WIDTH: f32 = 132.0;
 const NEW_DOCUMENT_BUTTON_WIDTH: f32 = 124.0;
 const TOOLBAR_ROW_HEIGHT: f32 = 20.0;
+const PATH_TAG_SLOT_WIDTH: f32 = 58.0;
+const PATH_COPIED_SLOT_WIDTH: f32 = 50.0;
+const PATH_ROW_HEIGHT: f32 = 18.0;
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1_500);
 const DRAG_SCROLL_EDGE_ZONE_PX: f32 = 24.0;
 
 /// Display options for the live transcript text area.
@@ -75,6 +88,8 @@ pub struct LiveViewState {
     pub show_vad: bool,
     pub transcript: TranscriptDisplayOptions,
     copied_at: Option<Instant>,
+    copied_plain_path_at: Option<Instant>,
+    copied_detailed_path_at: Option<Instant>,
     pending_delete: Option<TranscriptDocumentId>,
 }
 
@@ -84,6 +99,8 @@ impl Default for LiveViewState {
             show_vad: true,
             transcript: TranscriptDisplayOptions::default(),
             copied_at: None,
+            copied_plain_path_at: None,
+            copied_detailed_path_at: None,
             pending_delete: None,
         }
     }
@@ -110,6 +127,10 @@ struct LiveSnapshot {
     documents: Vec<TranscriptDocument>,
     active_document_id: TranscriptDocumentId,
     viewing_document_id: TranscriptDocumentId,
+    active_plain_transcript: Option<PathBuf>,
+    active_detailed_transcript: Option<PathBuf>,
+    dot_cursor: DotDeliveryCursor,
+    is_private: bool,
     listen_only_in_overlay: bool,
 }
 
@@ -134,11 +155,11 @@ impl LiveSnapshot {
     }
 }
 
-/// Render the calm Live landing view.
-///
-/// # Panics
-///
-/// Panics only if a previous holder panicked while mutating studio state.
+/// Render the calm Live landing view and return any requested external or Dot replay action.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Live view projects independent session, diagnostic, mode, and Dot readiness flags"
+)]
 pub fn show(
     ui: &mut Ui,
     state: &mut LiveViewState,
@@ -146,10 +167,16 @@ pub fn show(
     diagnostics: &DiagnosticsInfo,
     mode: StudioMode,
     listen_only_in_overlay: bool,
-) {
+    dot_ready: bool,
+    dot_armed: bool,
+) -> Option<LiveViewAction> {
     let mut action = DocumentAction::None;
+    let mut view_action = None;
     let snapshot = {
-        let data = studio.lock().expect("studio data lock poisoned");
+        let Ok(data) = studio.lock() else {
+            ui.colored_label(StudioTheme::DANGER, "Studio state is unavailable.");
+            return None;
+        };
         LiveSnapshot {
             session: data.session,
             whisper: data.whisper.clone(),
@@ -162,6 +189,10 @@ pub fn show(
             documents: data.documents.clone(),
             active_document_id: data.active_document_id,
             viewing_document_id: data.viewing_document_id,
+            active_plain_transcript: data.active_transcript.clone(),
+            active_detailed_transcript: data.active_detailed_transcript.clone(),
+            dot_cursor: data.dot_delivery_cursor(),
+            is_private: data.is_private(),
             listen_only_in_overlay,
         }
     };
@@ -187,7 +218,15 @@ pub fn show(
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(6.0);
-    show_transcript_section(ui, &snapshot, state, &mut action);
+    show_transcript_section(
+        ui,
+        &snapshot,
+        state,
+        dot_ready,
+        dot_armed,
+        &mut action,
+        &mut view_action,
+    );
 
     if action != DocumentAction::None
         && let Ok(mut data) = studio.lock()
@@ -208,6 +247,7 @@ pub fn show(
             }
         }
     }
+    view_action
 }
 
 fn collect_model_issues(
@@ -276,7 +316,10 @@ fn show_transcript_section(
     ui: &mut Ui,
     snapshot: &LiveSnapshot,
     state: &mut LiveViewState,
+    dot_ready: bool,
+    dot_armed: bool,
     action: &mut DocumentAction,
+    view_action: &mut Option<LiveViewAction>,
 ) {
     let viewing_doc = snapshot.viewing_document();
     let transcript = format_transcript(
@@ -287,6 +330,8 @@ fn show_transcript_section(
 
     show_transcript_toolbar(ui, snapshot, state, &transcript, action);
     show_document_banner(ui, snapshot, state, action);
+    show_active_transcript_paths(ui, snapshot, state, view_action);
+    show_dot_delivery_cursor(ui, snapshot, dot_ready, dot_armed, view_action);
     ui.add_space(6.0);
     show_transcript_body(
         ui,
@@ -299,6 +344,175 @@ fn show_transcript_section(
         &transcript,
         state.transcript.auto_scroll,
     );
+}
+
+fn show_active_transcript_paths(
+    ui: &mut Ui,
+    snapshot: &LiveSnapshot,
+    state: &mut LiveViewState,
+    view_action: &mut Option<LiveViewAction>,
+) {
+    if snapshot.active_plain_transcript.is_none() && snapshot.active_detailed_transcript.is_none() {
+        return;
+    }
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(StudioTheme::BG)
+        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if let Some(plain) = &snapshot.active_plain_transcript {
+                show_transcript_path_row(
+                    ui,
+                    "Plain",
+                    plain,
+                    &mut state.copied_plain_path_at,
+                    view_action,
+                );
+            }
+            if let Some(detailed) = &snapshot.active_detailed_transcript {
+                show_transcript_path_row(
+                    ui,
+                    "Detailed",
+                    detailed,
+                    &mut state.copied_detailed_path_at,
+                    view_action,
+                );
+            }
+        });
+}
+
+fn show_transcript_path_row(
+    ui: &mut Ui,
+    role_label: &str,
+    path: &Path,
+    copied_at: &mut Option<Instant>,
+    view_action: &mut Option<LiveViewAction>,
+) {
+    let just_copied = copied_at.is_some_and(|at| at.elapsed() < COPY_FEEDBACK_DURATION);
+    let path_text = path.display().to_string();
+    let spacing = ui.spacing().item_spacing.x;
+    let available = ui.available_width();
+    let path_width =
+        (available - PATH_TAG_SLOT_WIDTH - PATH_COPIED_SLOT_WIDTH - spacing * 2.0).max(80.0);
+
+    ui.horizontal(|ui| {
+        fixed_slot(ui, PATH_TAG_SLOT_WIDTH, PATH_ROW_HEIGHT, slot_ltr(), |ui| {
+            ui.label(
+                RichText::new(role_label)
+                    .small()
+                    .strong()
+                    .color(StudioTheme::MUTED),
+            );
+        });
+        ui.allocate_ui_with_layout(
+            vec2(path_width, PATH_ROW_HEIGHT),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_min_width(path_width);
+                ui.set_max_width(path_width);
+                let response = ui
+                    .add(
+                        Label::new(
+                            RichText::new(&path_text)
+                                .monospace()
+                                .small()
+                                .color(StudioTheme::TEXT),
+                        )
+                        .wrap()
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Click to copy path · Right-click for actions");
+                if response.clicked() {
+                    ui.ctx().copy_text(path_text.clone());
+                    *copied_at = Some(Instant::now());
+                    ui.ctx().request_repaint_after(COPY_FEEDBACK_DURATION);
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Copy path").clicked() {
+                        ui.ctx().copy_text(path_text.clone());
+                        *copied_at = Some(Instant::now());
+                        ui.ctx().request_repaint_after(COPY_FEEDBACK_DURATION);
+                        ui.close();
+                    }
+                    if ui.button("Open in Explorer").clicked() {
+                        *view_action = Some(LiveViewAction::OpenPathInExplorer(path.to_path_buf()));
+                        ui.close();
+                    }
+                    if ui.button("Open in VS Code").clicked() {
+                        *view_action = Some(LiveViewAction::OpenPathInVsCode(path.to_path_buf()));
+                        ui.close();
+                    }
+                });
+            },
+        );
+        fixed_slot(
+            ui,
+            PATH_COPIED_SLOT_WIDTH,
+            PATH_ROW_HEIGHT,
+            slot_rtl(),
+            |ui| {
+                if just_copied {
+                    ui.label(
+                        RichText::new("Copied")
+                            .small()
+                            .strong()
+                            .color(StudioTheme::SUCCESS),
+                    );
+                }
+            },
+        );
+    });
+}
+
+fn show_dot_delivery_cursor(
+    ui: &mut Ui,
+    snapshot: &LiveSnapshot,
+    dot_ready: bool,
+    dot_armed: bool,
+    view_action: &mut Option<LiveViewAction>,
+) {
+    if snapshot.is_private || !snapshot.dot_cursor.is_visible(dot_armed) {
+        return;
+    }
+    let cursor = &snapshot.dot_cursor;
+    let color = if cursor.has_unsent() {
+        StudioTheme::WARNING
+    } else if cursor.in_flight_count > 0 || cursor.queued_count > 0 {
+        StudioTheme::ACCENT
+    } else if cursor.delivered_count > 0 {
+        StudioTheme::SUCCESS
+    } else {
+        StudioTheme::MUTED
+    };
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(cursor.summary_text())
+                .small()
+                .strong()
+                .color(color),
+        )
+        .on_hover_text(cursor.detail_tooltip());
+        if cursor.has_unsent() {
+            let replay = ui
+                .add_enabled(
+                    dot_ready,
+                    Button::new(RichText::new("Replay unsent to Dot").small()),
+                )
+                .on_hover_text("Send unsent/missed microphone utterances to Dot in order")
+                .on_disabled_hover_text(
+                    "Connect and verify Dot in Settings to replay unsent utterances",
+                );
+            if replay.clicked() {
+                *view_action = Some(LiveViewAction::ReplayUnsentToDot);
+            }
+        }
+    });
 }
 
 fn show_transcript_toolbar(
@@ -735,16 +949,19 @@ pub fn format_plain_transcript(utterances: &[TranscriptUtterance]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_egui::utterance_dot_state::UtteranceDotState;
     use chrono::Utc;
-    use std::path::PathBuf;
 
     fn utterance(source: StudioSource, words: &str, phonemes: &str) -> TranscriptUtterance {
         TranscriptUtterance {
+            utterance_seq: 1,
             speaker: None,
             at: Utc::now(),
             source,
             words: words.to_owned(),
             phonemes: phonemes.to_owned(),
+            dot_state: UtteranceDotState::NotTargeted,
+            detailed_transcript_path: None,
         }
     }
 
@@ -840,6 +1057,10 @@ mod tests {
             documents: default_studio.documents,
             active_document_id: default_studio.active_document_id,
             viewing_document_id: default_studio.viewing_document_id,
+            active_plain_transcript: None,
+            active_detailed_transcript: None,
+            dot_cursor: DotDeliveryCursor::default(),
+            is_private: false,
             listen_only_in_overlay: false,
         };
         assert_eq!(
@@ -904,5 +1125,244 @@ mod tests {
         assert_eq!(lines.len(), 120);
         assert!(lines[0].ends_with("Line 1"));
         assert!(lines[119].ends_with("Line 120"));
+    }
+
+    struct LiveTestFrame {
+        texts: Vec<(String, eframe::egui::Rect)>,
+        commands: Vec<eframe::egui::OutputCommand>,
+        action: Option<LiveViewAction>,
+    }
+
+    impl LiveTestFrame {
+        fn find_rect(&self, label: &str) -> eframe::egui::Rect {
+            self.texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("expected visible text {label:?}"))
+                .1
+        }
+    }
+
+    fn run_live_test_frame(
+        ctx: &eframe::egui::Context,
+        studio: &Arc<Mutex<StudioData>>,
+        state: &mut LiveViewState,
+        dot_ready: bool,
+        events: Vec<eframe::egui::Event>,
+    ) -> LiveTestFrame {
+        use eframe::egui::Pos2;
+        use eframe::egui::RawInput;
+        use eframe::egui::Rect;
+        use eframe::egui::Shape;
+
+        let diagnostics = DiagnosticsInfo {
+            whisper_model: Ok(PathBuf::default()),
+            phone_model: Ok(PathBuf::default()),
+            vad_present: true,
+            cuda_label: String::new(),
+        };
+        let mut action = None;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 680.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                action = show(
+                    ui,
+                    state,
+                    studio,
+                    &diagnostics,
+                    StudioMode::WordsAndPhonemes,
+                    false,
+                    dot_ready,
+                    false,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|item| {
+                let Shape::Text(text) = &item.shape else {
+                    return None;
+                };
+                Some((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                ))
+            })
+            .collect();
+        LiveTestFrame {
+            texts,
+            commands: output.platform_output.commands,
+            action,
+        }
+    }
+
+    fn pointer_click_live(
+        ctx: &eframe::egui::Context,
+        studio: &Arc<Mutex<StudioData>>,
+        state: &mut LiveViewState,
+        dot_ready: bool,
+        pos: eframe::egui::Pos2,
+        button: eframe::egui::PointerButton,
+    ) -> LiveTestFrame {
+        use eframe::egui::Event;
+        use eframe::egui::Modifiers;
+
+        let _ = run_live_test_frame(
+            ctx,
+            studio,
+            state,
+            dot_ready,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_live_test_frame(
+            ctx,
+            studio,
+            state,
+            dot_ready,
+            vec![Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        )
+    }
+
+    #[test]
+    fn active_transcript_paths_render_visibly_copy_without_shift_and_expose_context_menu() {
+        use crate::live_microphone::LiveTelemetryEvent;
+        use eframe::egui::Context;
+        use eframe::egui::OutputCommand;
+        use eframe::egui::PointerButton;
+
+        let ctx = Context::default();
+        StudioTheme::apply_visuals(&ctx);
+
+        let plain_path = PathBuf::from(r"C:\Transcripts\20261223T120000Z.plain.txt");
+        let detailed_path = PathBuf::from(r"C:\Transcripts\20261223T120000Z.detailed.ndjson");
+        let mut data = StudioData::default();
+        data.apply(LiveTelemetryEvent::StudioTranscriptOpened {
+            plain_path: plain_path.clone(),
+            detailed_path: detailed_path.clone(),
+        });
+        let studio = Arc::new(Mutex::new(data));
+        let mut state = LiveViewState::default();
+
+        // Initial render with zero hover events must display both exact paths.
+        let initial = run_live_test_frame(&ctx, &studio, &mut state, false, vec![]);
+        let plain_str = plain_path.display().to_string();
+        let detailed_str = detailed_path.display().to_string();
+        let plain_rect_before = initial.find_rect(&plain_str);
+        let detailed_rect_before = initial.find_rect(&detailed_str);
+
+        // Left-clicking the plain path copies it and shows "Copied" without shifting layout.
+        let clicked = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            false,
+            plain_rect_before.center(),
+            PointerButton::Primary,
+        );
+        assert!(clicked.commands.iter().any(|cmd| matches!(
+            cmd,
+            OutputCommand::CopyText(copied) if copied == &plain_str
+        )));
+        let after_copy = run_live_test_frame(&ctx, &studio, &mut state, false, vec![]);
+        assert!(after_copy.texts.iter().any(|(text, _)| text == "Copied"));
+        let plain_rect_after = after_copy.find_rect(&plain_str);
+        let detailed_rect_after = after_copy.find_rect(&detailed_str);
+        assert!((plain_rect_after.min.x - plain_rect_before.min.x).abs() < 0.5);
+        assert!((plain_rect_after.min.y - plain_rect_before.min.y).abs() < 0.5);
+        assert!((detailed_rect_after.min.y - detailed_rect_before.min.y).abs() < 0.5);
+
+        // Right-clicking the detailed path opens the context menu with all 3 actions.
+        let _ = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            false,
+            detailed_rect_after.center(),
+            PointerButton::Secondary,
+        );
+        let menu = run_live_test_frame(&ctx, &studio, &mut state, false, vec![]);
+        assert!(menu.texts.iter().any(|(text, _)| text == "Copy path"));
+        assert!(menu.texts.iter().any(|(text, _)| text == "Open in VS Code"));
+        let explorer_rect = menu.find_rect("Open in Explorer");
+
+        let chosen = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            false,
+            explorer_rect.center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(
+            chosen.action,
+            Some(LiveViewAction::OpenPathInExplorer(detailed_path))
+        );
+    }
+
+    #[test]
+    fn dot_cursor_strip_shows_unsent_summary_and_triggers_replay_when_ready() {
+        use eframe::egui::Context;
+        use eframe::egui::PointerButton;
+
+        let ctx = Context::default();
+        StudioTheme::apply_visuals(&ctx);
+
+        let mut data = StudioData::default();
+        let active = data.documents.last_mut().expect("active doc");
+        for (seq, words, dot_state) in [
+            (1, "Delivered sentence", UtteranceDotState::Delivered),
+            (2, "Missed sentence one", UtteranceDotState::Unsent),
+            (3, "Missed sentence two", UtteranceDotState::Unsent),
+        ] {
+            active.utterances.push(TranscriptUtterance {
+                utterance_seq: seq,
+                speaker: None,
+                at: Utc::now(),
+                source: StudioSource::Microphone,
+                words: words.into(),
+                phonemes: String::new(),
+                dot_state,
+                detailed_transcript_path: None,
+            });
+        }
+        let studio = Arc::new(Mutex::new(data));
+        let mut state = LiveViewState::default();
+
+        let frame = run_live_test_frame(&ctx, &studio, &mut state, true, vec![]);
+        assert!(
+            frame
+                .texts
+                .iter()
+                .any(|(text, _)| text.contains("Dot delivered through #1 · 2 unsent (#2–#3)"))
+        );
+        let replay_rect = frame.find_rect("Replay unsent to Dot");
+        let clicked = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            true,
+            replay_rect.center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(clicked.action, Some(LiveViewAction::ReplayUnsentToDot));
     }
 }

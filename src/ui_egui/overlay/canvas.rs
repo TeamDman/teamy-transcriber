@@ -19,7 +19,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 /// Logical dimensions of the floating card itself (excluding outer drop-shadow margin).
-pub(crate) const CARD_LOGICAL_WIDTH: f32 = 384.0;
+pub(crate) const CARD_LOGICAL_WIDTH: f32 = 436.0;
 pub(crate) const CARD_LOGICAL_HEIGHT: f32 = 214.0;
 /// Outer shadow padding on every edge of the layered surface.
 pub(crate) const SHADOW_MARGIN_LOGICAL: f32 = 10.0;
@@ -72,7 +72,7 @@ pub(crate) struct OverlayFrameOutput {
     pub bgra: Vec<u8>,
     /// Hit rectangle for the `×` dismiss button.
     pub close_rect: PixelRect,
-    pub buttons: [PixelRect; 4],
+    pub buttons: [PixelRect; 5],
 }
 
 struct CachedGlyph {
@@ -225,9 +225,9 @@ impl OverlayRenderer {
         y: f32,
         scale: f32,
         accent_highlight: Color32,
-    ) -> [PixelRect; 4] {
+    ) -> [PixelRect; 5] {
         let state = &input.controls;
-        let mut buttons = [PixelRect::default(); 4];
+        let mut buttons = [PixelRect::default(); 5];
         let mut x = start_x;
         let h = 25.0 * scale;
         let armed = if state.dot_arming {
@@ -239,18 +239,19 @@ impl OverlayRenderer {
         };
         let dot_available = state.dot_ready || state.dot_armed;
         for (i, (label, selected, width)) in [
-            ("Paste on close", state.delivery.paste_on_close, 103.0),
-            (armed, state.dot_armed, 86.0),
-            ("On close", !state.delivery.continuous, 67.0),
-            ("Continuous", state.delivery.continuous, 89.0),
+            ("Paste on close", state.delivery.paste_on_close, 104.0),
+            ("IPA", state.show_phonemes, 44.0),
+            (armed, state.dot_armed, 88.0),
+            ("On close", !state.delivery.continuous, 68.0),
+            ("Continuous", state.delivery.continuous, 88.0),
         ]
         .into_iter()
         .enumerate()
         {
-            let enabled = input.phase == OverlayPhase::Listening && (i == 0 || dot_available);
+            let enabled = input.phase == OverlayPhase::Listening && (i <= 1 || dot_available);
             let w = width * scale;
             let fill = if selected {
-                if i == 1 {
+                if i == 2 {
                     StudioTheme::WARNING
                 } else {
                     accent_highlight
@@ -1127,21 +1128,93 @@ mod tests {
         input.controls.dot_ready = true;
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let frame = renderer.render(&input, scale);
-            let mut previous = 0;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded overlay card pixel bounds fit in i32"
+            )]
+            let card_left = (SHADOW_MARGIN_LOGICAL * scale).round() as i32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded overlay card pixel bounds fit in i32"
+            )]
+            let card_right = ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_WIDTH) * scale).round() as i32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded overlay card pixel bounds fit in i32"
+            )]
+            let card_bottom =
+                ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_HEIGHT) * scale).round() as i32;
+
+            let mut previous = card_left;
             for hit in frame.buttons {
-                assert!(hit.x > previous && hit.width > 0 && hit.height > 0);
+                assert!(
+                    hit.x > previous && hit.width > 0 && hit.height > 0,
+                    "button rect {hit:?} overlapped or preceded {previous} at scale {scale}"
+                );
                 previous = hit.x + hit.width;
-                assert!(previous < frame.width.cast_signed());
+                assert!(
+                    previous <= card_right,
+                    "button right edge {previous} exceeded card right {card_right} at scale {scale}"
+                );
                 assert!(hit.y > frame.close_rect.y + frame.close_rect.height);
-                assert!(hit.y + hit.height < frame.height.cast_signed());
+                assert!(
+                    hit.y + hit.height <= card_bottom,
+                    "button bottom {} exceeded card bottom {card_bottom} at scale {scale}",
+                    hit.y + hit.height
+                );
                 assert!(hit.contains(hit.x + hit.width / 2, hit.y + hit.height / 2));
+            }
+            // Verify every button label fits inside its button width without clipping.
+            let label_size = 11.5 * scale;
+            for (label, logical_width) in [
+                ("Paste on close", 104.0),
+                ("IPA", 44.0),
+                ("Send to Dot", 88.0),
+                ("Dot on", 88.0),
+                ("Arming…", 88.0),
+                ("On close", 68.0),
+                ("Continuous", 88.0),
+            ] {
+                let text_w = renderer.measure_text(label, label_size);
+                let button_w = logical_width * scale;
+                assert!(
+                    text_w <= button_w - 4.0 * scale,
+                    "label {label:?} width {text_w} clips button width {button_w} at scale {scale}"
+                );
             }
         }
         input.phase = OverlayPhase::Finishing;
         assert_eq!(
             renderer.render(&input, 1.0).buttons,
-            [PixelRect::default(); 4]
+            [PixelRect::default(); 5]
         );
+    }
+
+    #[test]
+    fn ipa_button_stays_enabled_when_dot_is_unavailable_during_listening() {
+        let mut renderer = OverlayRenderer::new();
+        let input = OverlayFrameInput {
+            phase: OverlayPhase::Listening,
+            hotkey_label: "F23".into(),
+            accent_color: StudioTheme::ACCENT,
+            speech_active: false,
+            vad_probability: None,
+            waveform_bins: Vec::new(),
+            transcript: "Check one, two.\n  /tʰʃɛkwəntʰu/".into(),
+            now: Instant::now(),
+            close_hovered: false,
+            controls: OverlayState::default(),
+        };
+        assert!(!input.controls.dot_ready && !input.controls.dot_armed);
+        for scale in [1.0, 2.0] {
+            let frame = renderer.render(&input, scale);
+            assert!(frame.buttons[0].width > 0 && frame.buttons[0].height > 0);
+            assert!(frame.buttons[1].width > 0 && frame.buttons[1].height > 0);
+            assert!(frame.buttons[1].x > frame.buttons[0].x + frame.buttons[0].width);
+            assert_eq!(frame.buttons[2], PixelRect::default());
+            assert_eq!(frame.buttons[3], PixelRect::default());
+            assert_eq!(frame.buttons[4], PixelRect::default());
+        }
     }
 
     #[test]
@@ -1189,7 +1262,8 @@ mod tests {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
         assert!(frame.close_rect.width > 10 && frame.close_rect.height > 10);
-        assert!(frame.buttons[0].width > 0 && frame.buttons[1].width == 0);
-        assert!(frame.buttons[3].x + frame.buttons[3].width < frame.width.cast_signed());
+        assert!(frame.buttons[0].width > 0 && frame.buttons[1].width > 0);
+        assert_eq!(frame.buttons[2].width, 0);
+        assert!(frame.buttons[1].x + frame.buttons[1].width < frame.width.cast_signed());
     }
 }

@@ -84,6 +84,8 @@ pub struct LiveTranscriptionOptions {
     pub(crate) flush_signal: Option<Arc<SpeechFlushSignal>>,
     /// Optional signal requesting mid-session rotation to a fresh Studio transcript pair.
     pub(crate) rotate_signal: Option<Arc<TranscriptRotateSignal>>,
+    /// Optional shared monotonic utterance sequence generator shared with Studio UI.
+    pub(crate) utterance_sequence: Option<Arc<AtomicU64>>,
 }
 
 impl std::fmt::Debug for LiveTranscriptionOptions {
@@ -98,6 +100,7 @@ impl std::fmt::Debug for LiveTranscriptionOptions {
             .field("telemetry", &self.telemetry.is_some())
             .field("flush_signal", &self.flush_signal.is_some())
             .field("rotate_signal", &self.rotate_signal.is_some())
+            .field("utterance_sequence", &self.utterance_sequence.is_some())
             .finish()
     }
 }

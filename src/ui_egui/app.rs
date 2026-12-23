@@ -34,6 +34,7 @@ use crate::ui_egui::views::diagnostics;
 use crate::ui_egui::views::event_log;
 use crate::ui_egui::views::hotkeys;
 use crate::ui_egui::views::live;
+use crate::ui_egui::views::live_view_action::LiveViewAction;
 use crate::ui_egui::views::recordings;
 use crate::ui_egui::views::timeline;
 use crate::ui_egui::views::waveforms;
@@ -498,14 +499,30 @@ impl StudioApp {
     fn show_active_view(&mut self, ui: &mut Ui) {
         match self.active_page {
             PageKind::Live => {
-                live::show(
+                if let Some(action) = live::show(
                     ui,
                     &mut self.views.live,
                     self.session.studio(),
                     &self.diagnostics,
                     self.settings.mode,
                     self.settings.listen_only_in_overlay,
-                );
+                    self.dot_delivery.ready(),
+                    self.dot_delivery.is_armed(),
+                ) {
+                    let ctx = ui.ctx().clone();
+                    match action {
+                        LiveViewAction::OpenPathInExplorer(path) => {
+                            self.control_bar.open_in_explorer(path, ctx);
+                        }
+                        LiveViewAction::OpenPathInVsCode(path) => {
+                            self.control_bar.open_in_vs_code(path, ctx);
+                        }
+                        LiveViewAction::ReplayUnsentToDot => {
+                            let mut data = self.session.lock();
+                            self.dot_delivery.replay_unsent(&mut data);
+                        }
+                    }
+                }
             }
             PageKind::Timeline => {
                 timeline::show(
@@ -618,13 +635,12 @@ impl StudioApp {
         );
         let mut data = self.session.lock();
         self.dot_delivery
-            .configure_batcher(&mut data.dot_batches, self.settings.delivery);
+            .configure_studio(&mut data, self.settings.delivery);
         if let Some(enable) = request.filter(|_| !self.settings.private) {
-            self.dot_delivery
-                .popup_request(&mut data.dot_batches, enable);
+            self.dot_delivery.popup_request_studio(&mut data, enable);
         }
         self.dot_delivery
-            .tick(&mut data.dot_batches, self.settings.private);
+            .tick_studio(&mut data, self.settings.private);
         drop(data);
         self.session.poll_idle_unload(self.model_idle_timeout());
         let overlay = self.hotkeys.overlay_state();
@@ -660,7 +676,7 @@ impl StudioApp {
         self.last_overlay_phase = overlay.phase;
         self.last_listen_only_in_overlay = listen_only;
         self.hotkeys.sync_copy_options(
-            self.views.live.transcript.show_phonemes,
+            &mut self.views.live.transcript.show_phonemes,
             self.views.live.transcript.show_timestamps,
         );
         let current_settings = StudioSettings::from_session(&self.settings);
@@ -775,11 +791,10 @@ impl eframe::App for StudioApp {
                 &mut self.command_palette,
                 dot_armed,
                 |ui, settings, session| {
-                    let dot_snapshot =
-                        DotBatcherSnapshot::from_batcher(&session.lock().dot_batches);
+                    let dot_snapshot = DotBatcherSnapshot::from_studio(&session.lock());
                     dot_action = dot_delivery.show(
                         ui,
-                        dot_snapshot,
+                        &dot_snapshot,
                         settings.private,
                         &mut settings.delivery,
                         |since| session.lock().latest_dot_words(since),
@@ -808,10 +823,9 @@ impl eframe::App for StudioApp {
             }
             let mut data = self.session.lock();
             self.dot_delivery
-                .configure_batcher(&mut data.dot_batches, self.settings.delivery);
+                .configure_studio(&mut data, self.settings.delivery);
             if let Some(action) = dot_action {
-                self.dot_delivery
-                    .apply_action(&mut data.dot_batches, action);
+                self.dot_delivery.apply_studio_action(&mut data, action);
             }
             drop(data);
         });
@@ -861,7 +875,8 @@ impl eframe::App for StudioApp {
             tracing::warn!(%error, "Failed to save Studio window placement on exit");
         }
         self.dot_delivery
-            .disconnect(&mut self.session.lock().dot_batches);
+            .disconnect_studio(&mut self.session.lock());
+        self.dot_delivery.flush_cursor_writer();
         self.hotkeys.shutdown();
         self.tray.shutdown();
         self.session.shutdown(Duration::from_secs(2));

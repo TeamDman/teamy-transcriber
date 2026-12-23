@@ -154,6 +154,7 @@ impl LiveTranscribeArgs {
                 telemetry: None,
                 flush_signal: None,
                 rotate_signal: None,
+                utterance_sequence: None,
             },
             cancellation,
             captures,

@@ -590,6 +590,7 @@ mod tests {
                 playback_label: "System".into(),
             },
             StudioTranscriptEvent::Utterance {
+                utterance_seq: Some(1),
                 captured_at: "2026-12-23T07:10:01.250Z".into(),
                 duration_ms: 840,
                 speaker: None,
@@ -597,11 +598,21 @@ mod tests {
                 words: vec!["thinking about the".into()],
                 phonemes: vec!["θɪ̃ŋkɪ̃ŋəbaʊtðiz".into()],
             },
+            StudioTranscriptEvent::DotDelivery {
+                acknowledged_at: "2026-12-23T07:10:02.000Z".into(),
+                session_id: "sess-1".into(),
+                batch_id: "batch-1".into(),
+                batch_sequence: 1,
+                utterance_seqs: vec![1],
+                through_utterance_seq: 1,
+                state: "delivered".into(),
+            },
             StudioTranscriptEvent::Gap {
                 timestamp: "2026-12-23T07:10:02.090Z".into(),
                 duration_ms: 1_200,
             },
             StudioTranscriptEvent::Utterance {
+                utterance_seq: Some(2),
                 captured_at: "2026-12-23T07:10:03.290Z".into(),
                 duration_ms: 910,
                 speaker: Some("System".into()),
@@ -686,6 +697,45 @@ mod tests {
                 .map(|entry| entry.text.as_str())
                 .collect::<Vec<_>>(),
             vec!["thinking about the", "hello from computer audio"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn detailed_ndjson_remains_backward_compatible_with_legacy_utterance_lines() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "transcriber-ndjson-legacy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir)?;
+        let legacy_ndjson = dir.join("20261223T070000Z.detailed.ndjson");
+        fs::write(
+            &legacy_ndjson,
+            concat!(
+                r#"{"event":"session_start","timestamp":"2026-12-23T07:00:00.000Z","mic_label":"Mic","playback_label":"System"}"#,
+                "\n",
+                r#"{"event":"utterance","captured_at":"2026-12-23T07:00:05.000Z","duration_ms":600,"is_playback":false,"words":["old log line"],"phonemes":["oʊld"]}"#,
+                "\n",
+            ),
+        )?;
+
+        let home = AppHome(dir.clone());
+        let now = DateTime::parse_from_rfc3339("2026-12-23T07:05:00Z")?.with_timezone(&Utc);
+        let rows = UtterancesArgs {
+            after: None,
+            since: None,
+            include_uncertain: false,
+            document: Some(legacy_ndjson.display().to_string()),
+            dir: None,
+        }
+        .query(&home, now)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "old log line");
+        assert_eq!(
+            rows[0].exact_time.as_deref(),
+            Some("2026-12-23T07:00:05.000Z")
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -19,6 +19,7 @@ use eyre::Context;
 use eyre::Result;
 use std::fmt::Write as _;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -33,6 +34,7 @@ pub(super) struct StudioTranscriptFile {
     detailed_file: File,
     last_anchor: DateTime<Utc>,
     last_window_end: DateTime<Utc>,
+    next_utterance_seq: u64,
 }
 
 impl StudioTranscriptFile {
@@ -60,6 +62,7 @@ impl StudioTranscriptFile {
             detailed_file,
             last_anchor: started_at,
             last_window_end: started_at,
+            next_utterance_seq: 1,
         };
         let mut line = String::new();
         append_event(
@@ -85,12 +88,23 @@ impl StudioTranscriptFile {
         speaker: Option<TranscriptSpeaker>,
         phonemes: impl IntoIterator<Item = impl AsRef<str>>,
         words: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> Result<()> {
+        utterance_seq: Option<u64>,
+    ) -> Result<Option<u64>> {
         let is_playback = matches!(speaker, Some(TranscriptSpeaker::Playback));
         let speaker_label = speaker
             .map(|s| self.labels[usize::from(matches!(s, TranscriptSpeaker::Playback))].clone());
         let normalized_words = collect_normalized_lines(words);
         let normalized_phonemes = collect_normalized_lines(phonemes);
+        let assigned_seq = if normalized_words.is_empty() && normalized_phonemes.is_empty() {
+            None
+        } else if let Some(seq) = utterance_seq {
+            self.next_utterance_seq = self.next_utterance_seq.max(seq.saturating_add(1));
+            Some(seq)
+        } else {
+            let seq = self.next_utterance_seq;
+            self.next_utterance_seq = self.next_utterance_seq.saturating_add(1);
+            Some(seq)
+        };
 
         let mut detailed = String::new();
         let gap_ms = (captured_at - self.last_window_end).num_milliseconds();
@@ -119,6 +133,7 @@ impl StudioTranscriptFile {
         append_event(
             &mut detailed,
             &StudioTranscriptEvent::Utterance {
+                utterance_seq: assigned_seq,
                 captured_at: format_rfc3339_millis(captured_at),
                 duration_ms,
                 speaker: speaker_label,
@@ -150,7 +165,7 @@ impl StudioTranscriptFile {
         if window_end > self.last_window_end {
             self.last_window_end = window_end;
         }
-        Ok(())
+        Ok(assigned_seq)
     }
 
     fn write_plain(&mut self, text: &str) -> Result<()> {
@@ -176,6 +191,38 @@ impl StudioTranscriptFile {
                 )
             })
     }
+}
+
+/// Append one serialized [`StudioTranscriptEvent`] line to an existing `.detailed.ndjson`
+/// file using OS append semantics so concurrent writers never overwrite each other.
+///
+/// # Errors
+///
+/// Returns an error if the event cannot be serialized or the file cannot be opened,
+/// written, or flushed.
+pub(crate) fn append_studio_transcript_event(
+    detailed_path: &Path,
+    event: &StudioTranscriptEvent,
+) -> Result<()> {
+    let mut line = String::new();
+    append_event(&mut line, event)?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(detailed_path)
+        .wrap_err_with(|| {
+            format!(
+                "could not open detailed transcript {} for append",
+                detailed_path.display()
+            )
+        })?;
+    file.write_all(line.as_bytes())
+        .and_then(|()| file.flush())
+        .wrap_err_with(|| {
+            format!(
+                "could not append event to detailed transcript {}",
+                detailed_path.display()
+            )
+        })
 }
 
 /// Append one utterance's words and optional phonemes in `.plain.txt` indentation format.
@@ -287,6 +334,7 @@ mod tests {
             None,
             ["θɪ̃ŋkɪ̃ŋəbaʊtðiz"],
             ["thinking about the"],
+            None,
         )?;
         first.write_chunk(
             start + TimeDelta::hours(1),
@@ -294,6 +342,7 @@ mod tests {
             Some(TranscriptSpeaker::Playback),
             ["həloʊ"],
             ["hello from computer audio", "second line"],
+            None,
         )?;
         // Empty chunk produces no lines in .plain.txt but is recorded in .detailed.ndjson.
         first.write_chunk(
@@ -302,6 +351,7 @@ mod tests {
             None,
             [] as [&str; 0],
             [] as [&str; 0],
+            None,
         )?;
         first.write_chunk(
             start + TimeDelta::hours(4) + TimeDelta::seconds(1),
@@ -309,6 +359,7 @@ mod tests {
             Some(TranscriptSpeaker::Mic),
             ["fə\r\ndo"],
             ["one\rtwo"],
+            None,
         )?;
 
         let plain_path = first.paths().plain.clone();
@@ -351,6 +402,7 @@ mod tests {
                     duration_ms: 3_540_000,
                 },
                 StudioTranscriptEvent::Utterance {
+                    utterance_seq: Some(1),
                     captured_at: "2026-12-05T06:05:07.000Z".into(),
                     duration_ms: 125,
                     speaker: None,
@@ -367,6 +419,7 @@ mod tests {
                     elapsed_secs: 3_600,
                 },
                 StudioTranscriptEvent::Utterance {
+                    utterance_seq: Some(2),
                     captured_at: "2026-12-05T06:06:07.000Z".into(),
                     duration_ms: 4_010,
                     speaker: Some("Guest".into()),
@@ -375,6 +428,7 @@ mod tests {
                     phonemes: vec!["həloʊ".into()],
                 },
                 StudioTranscriptEvent::Utterance {
+                    utterance_seq: None,
                     captured_at: "2026-12-05T06:06:10.000Z".into(),
                     duration_ms: 90,
                     speaker: None,
@@ -391,6 +445,7 @@ mod tests {
                     elapsed_secs: 10_801,
                 },
                 StudioTranscriptEvent::Utterance {
+                    utterance_seq: Some(3),
                     captured_at: "2026-12-05T09:06:08.000Z".into(),
                     duration_ms: 1_200,
                     speaker: Some("Mic".into()),
@@ -419,6 +474,7 @@ mod tests {
             Some(TranscriptSpeaker::Playback),
             ["lɔ̃ŋ"],
             ["Long sentence."],
+            None,
         )?;
         // Concurrent mic window arriving after playback must not emit a gap or rewind high-water mark.
         journal.write_chunk(
@@ -427,6 +483,7 @@ mod tests {
             Some(TranscriptSpeaker::Mic),
             ["jɛp"],
             ["Yep."],
+            None,
         )?;
         // 20ms jitter (< 50ms) does not emit a gap.
         journal.write_chunk(
@@ -435,6 +492,7 @@ mod tests {
             Some(TranscriptSpeaker::Playback),
             ["nɛkst"],
             ["Next."],
+            None,
         )?;
         // Exact 50ms silence gap after 6.020s -> emits Gap(50ms).
         journal.write_chunk(
@@ -443,6 +501,7 @@ mod tests {
             Some(TranscriptSpeaker::Mic),
             ["dʌn"],
             ["Done."],
+            None,
         )?;
 
         let plain_path = journal.paths().plain.clone();
@@ -474,6 +533,69 @@ mod tests {
             })
             .collect();
         assert_eq!(gaps, vec![("2026-12-21T22:40:06.020Z".into(), 50)]);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dot_delivery_cursor_appends_interleave_cleanly_while_transcript_file_is_open() -> Result<()>
+    {
+        let dir = env::temp_dir().join(format!("studio-dual-cursor-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let start: DateTime<Utc> = "2026-12-23T12:00:00.000Z".parse()?;
+        let mut journal =
+            StudioTranscriptFile::create_in_dir(&dir, start, ["Mic".into(), "System".into()])?;
+        let detailed_path = journal.paths().detailed.clone();
+
+        let seq1 = journal.write_chunk(start, 500, None, ["wʌn"], ["First"], Some(10))?;
+        assert_eq!(seq1, Some(10));
+
+        // Append a durable DotDelivery event via an independent append handle while
+        // `StudioTranscriptFile` still holds its open handle.
+        append_studio_transcript_event(
+            &detailed_path,
+            &StudioTranscriptEvent::DotDelivery {
+                acknowledged_at: "2026-12-23T12:00:01.000Z".into(),
+                session_id: "sess-a".into(),
+                batch_id: "batch-a".into(),
+                batch_sequence: 1,
+                utterance_seqs: vec![10],
+                through_utterance_seq: 10,
+                state: "delivered".into(),
+            },
+        )?;
+
+        // Writing a subsequent utterance through the original open handle must NOT
+        // overwrite the appended cursor event.
+        let seq2 = journal.write_chunk(
+            start + TimeDelta::seconds(2),
+            600,
+            None,
+            ["tuː"],
+            ["Second"],
+            Some(11),
+        )?;
+        assert_eq!(seq2, Some(11));
+        drop(journal);
+
+        let events = read_events(&detailed_path)?;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StudioTranscriptEvent::DotDelivery {
+                through_utterance_seq: 10,
+                batch_sequence: 1,
+                ..
+            }
+        )));
+        let utterance_seqs: Vec<Option<u64>> = events
+            .iter()
+            .filter_map(|event| match event {
+                StudioTranscriptEvent::Utterance { utterance_seq, .. } => Some(*utterance_seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(utterance_seqs, vec![Some(10), Some(11)]);
 
         fs::remove_dir_all(&dir)?;
         Ok(())

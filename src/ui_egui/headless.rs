@@ -36,6 +36,8 @@ use uuid::Uuid;
 
 const WORDS: &str = "Blue bird";
 const IPA: &str = "bluː bɜːd";
+const PLAIN_PATH: &str = "synthetic/20261223T120000Z.plain.txt";
+const DETAILED_PATH: &str = "synthetic/20261223T120000Z.detailed.ndjson";
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -88,8 +90,13 @@ impl Viewport {
         // Use the same styles and egui's bundled fonts, without OS font discovery.
         StudioTheme::apply_visuals(&ctx);
         let mut data = StudioData::default();
+        data.apply(LiveTelemetryEvent::StudioTranscriptOpened {
+            plain_path: PathBuf::from(PLAIN_PATH),
+            detailed_path: PathBuf::from(DETAILED_PATH),
+        });
         data.apply(LiveTelemetryEvent::WindowTranscribed {
             recording_id: RecordingId::from(Uuid::from_u128(1)),
+            utterance_seq: Some(1),
             source: LiveAudioSource::Microphone,
             started_at: DateTime::<Utc>::UNIX_EPOCH,
             duration_ms: 700,
@@ -145,13 +152,15 @@ impl Viewport {
             // Render the actual unverified control. Never dispatch its action,
             // even if a regression were to make the checkbox clickable.
             requested |= self.dot.arm_checkbox(ui).is_some();
-            live::show(
+            let _action = live::show(
                 ui,
                 &mut self.live,
                 &self.studio,
                 &self.diagnostics,
                 self.settings.mode,
                 self.settings.listen_only_in_overlay,
+                self.dot.ready(),
+                self.dot.is_armed(),
             );
         });
         output.textures_delta.clear();
@@ -230,6 +239,10 @@ pub(crate) fn run() -> Result<HeadlessReport> {
         sharing_armed: viewport.dot.is_armed() || data.dot_batches.is_armed(),
         pending_batches: data.dot_batches.unsent_batches(),
     };
+    ensure!(
+        start.contains(PLAIN_PATH) && start.contains(DETAILED_PATH),
+        "Active plain and detailed transcript paths must render visibly without hover"
+    );
     ensure!(
         report.words_visible && report.ipa_before_toggle && !report.ipa_after_toggle,
         "Live transcript or IPA display check failed"

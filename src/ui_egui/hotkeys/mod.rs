@@ -633,6 +633,11 @@ impl TranscriptCopyOptions {
             .store(show_timestamps, Ordering::Relaxed);
     }
 
+    /// Update whether phonetic/IPA lines are included in overlay preview and clipboard output.
+    pub fn set_show_phonemes(&self, show_phonemes: bool) {
+        self.show_phonemes.store(show_phonemes, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn show_phonemes(&self) -> bool {
         self.show_phonemes.load(Ordering::Relaxed)
@@ -671,7 +676,7 @@ pub enum OverlayPhase {
 }
 
 /// Snapshot of the floating dictation overlay state shared with the native overlay thread.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "overlay snapshot carries independent UI readiness and toggle flags"
@@ -681,12 +686,70 @@ pub struct OverlayState {
     pub hotkey_label: String,
     pub open_generation: u64,
     pub request_start_session: bool,
+    pub(crate) show_phonemes: bool,
+    pub(crate) show_phonemes_override: Option<bool>,
     pub(crate) delivery: crate::transcript_batcher::DeliveryOptions,
     pub(crate) delivery_changed: bool,
     pub(crate) dot_ready: bool,
     pub(crate) dot_armed: bool,
     pub(crate) dot_arming: bool,
     pub(crate) arm_request: Option<bool>,
+}
+
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self {
+            phase: OverlayPhase::default(),
+            hotkey_label: String::new(),
+            open_generation: 0,
+            request_start_session: false,
+            show_phonemes: true,
+            show_phonemes_override: None,
+            delivery: crate::transcript_batcher::DeliveryOptions::default(),
+            delivery_changed: false,
+            dot_ready: false,
+            dot_armed: false,
+            dot_arming: false,
+            arm_request: None,
+        }
+    }
+}
+
+/// Toggle overlay IPA inclusion immediately during an active `Listening` session.
+///
+/// Updates both `copy_options` (so the live preview and paste/copy-on-finish reflect
+/// the change immediately) and a pending override for Studio's Live view checkbox.
+pub(crate) fn toggle_overlay_ipa(
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    copy_options: &TranscriptCopyOptions,
+    expected_generation: u64,
+) -> Option<bool> {
+    let mut state = shared.lock().ok()?;
+    let overlay = &mut state.overlay;
+    if overlay.phase != OverlayPhase::Listening || overlay.open_generation != expected_generation {
+        return None;
+    }
+    let next = !copy_options.show_phonemes();
+    copy_options.set_show_phonemes(next);
+    overlay.show_phonemes = next;
+    overlay.show_phonemes_override = Some(next);
+    Some(next)
+}
+
+/// Bidirectionally synchronize Studio's Live view IPA toggle with overlay clicks and `copy_options`.
+pub(crate) fn sync_copy_options_state(
+    shared: &Arc<Mutex<SharedHotkeyState>>,
+    copy_options: &TranscriptCopyOptions,
+    show_phonemes: &mut bool,
+    show_timestamps: bool,
+) {
+    if let Ok(mut state) = shared.lock() {
+        if let Some(overlay_value) = state.overlay.show_phonemes_override.take() {
+            *show_phonemes = overlay_value;
+        }
+        state.overlay.show_phonemes = *show_phonemes;
+    }
+    copy_options.update(*show_phonemes, show_timestamps);
 }
 
 #[derive(Debug, Default)]
@@ -912,9 +975,15 @@ impl HotkeyManager {
         self.overlay.notifier().notify();
     }
 
-    /// Mirror Live view transcript formatting toggles (`Show IPA`, `Timestamps`).
-    pub fn sync_copy_options(&self, show_phonemes: bool, show_timestamps: bool) {
-        self.copy_options.update(show_phonemes, show_timestamps);
+    /// Synchronize Live view transcript formatting toggles (`Show IPA`, `Timestamps`)
+    /// bidirectionally with the floating overlay's `IPA` button.
+    pub fn sync_copy_options(&self, show_phonemes: &mut bool, show_timestamps: bool) {
+        sync_copy_options_state(
+            &self.shared,
+            &self.copy_options,
+            show_phonemes,
+            show_timestamps,
+        );
     }
 
     /// Temporarily pause or resume global hotkeys (used while capturing a new keybinding).
@@ -1075,6 +1144,7 @@ mod tests {
     use super::*;
     use crate::ui_egui::session::StudioSource;
     use crate::ui_egui::session::TranscriptUtterance;
+    use crate::ui_egui::utterance_dot_state::UtteranceDotState;
     use chrono::TimeDelta;
 
     #[test]
@@ -1159,11 +1229,14 @@ mod tests {
             .expect("default studio has an active document")
             .utterances
             .push(TranscriptUtterance {
+                utterance_seq: 1,
                 speaker: None,
                 at: Utc::now(),
                 source: StudioSource::Microphone,
                 words: "Hello Gemini".to_owned(),
                 phonemes: "həloʊ".to_owned(),
+                dot_state: UtteranceDotState::NotTargeted,
+                detailed_transcript_path: None,
             });
 
         // Clipboard failure must not rotate away the active document.
@@ -1206,5 +1279,96 @@ mod tests {
                 .take_if_due(Utc::now() + TimeDelta::seconds(1))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn toggling_overlay_ipa_flips_copy_paste_output_and_syncs_with_studio() {
+        let shared = Arc::new(Mutex::new(SharedHotkeyState::default()));
+        let studio = Arc::new(Mutex::new(StudioData::default()));
+        let rotate_signal = Arc::new(TranscriptRotateSignal::default());
+        let copy_options = Arc::new(TranscriptCopyOptions::default());
+        let mut studio_show_phonemes = true;
+
+        open_dictation_overlay(&shared, &studio, &rotate_signal, "F9".to_owned());
+        let generation = shared.lock().expect("shared lock").overlay.open_generation;
+
+        // Stale generation click is ignored.
+        assert_eq!(
+            toggle_overlay_ipa(&shared, &copy_options, generation.wrapping_add(1)),
+            None
+        );
+        assert!(copy_options.show_phonemes());
+
+        // Push an utterance with both words and IPA.
+        let push_sample = |seq: u64| {
+            studio
+                .lock()
+                .expect("studio lock")
+                .documents
+                .last_mut()
+                .expect("active document")
+                .utterances
+                .push(TranscriptUtterance {
+                    utterance_seq: seq,
+                    speaker: None,
+                    at: Utc::now(),
+                    source: StudioSource::Microphone,
+                    words: "Blue bird".to_owned(),
+                    phonemes: "bluː bɜːd".to_owned(),
+                    dot_state: UtteranceDotState::NotTargeted,
+                    detailed_transcript_path: None,
+                });
+        };
+
+        // Clicking IPA in the overlay turns IPA off immediately for preview and copy/paste.
+        assert_eq!(
+            toggle_overlay_ipa(&shared, &copy_options, generation),
+            Some(false)
+        );
+        assert!(!copy_options.show_phonemes());
+        push_sample(1);
+        let mut copied_words_only = String::new();
+        assert_eq!(
+            copy_active_transcript_and_start_new_doc(&studio, &copy_options, |text| {
+                copied_words_only = text.to_owned();
+                Ok(())
+            }),
+            Ok(Some((1, 2)))
+        );
+        assert_eq!(copied_words_only, "Blue bird\n");
+
+        // Studio Live view checkbox syncs cleanly to false without overwriting the overlay toggle.
+        sync_copy_options_state(&shared, &copy_options, &mut studio_show_phonemes, false);
+        assert!(!studio_show_phonemes);
+        assert!(!copy_options.show_phonemes());
+
+        // Clicking IPA again turns IPA back on immediately.
+        assert_eq!(
+            toggle_overlay_ipa(&shared, &copy_options, generation),
+            Some(true)
+        );
+        assert!(copy_options.show_phonemes());
+        push_sample(2);
+        let mut copied_with_ipa = String::new();
+        assert_eq!(
+            copy_active_transcript_and_start_new_doc(&studio, &copy_options, |text| {
+                copied_with_ipa = text.to_owned();
+                Ok(())
+            }),
+            Ok(Some((1, 3)))
+        );
+        assert_eq!(copied_with_ipa, "Blue bird\n  /bluː bɜːd/\n");
+
+        // Studio syncs back to true, then a Studio checkbox uncheck propagates back to overlay/copy.
+        sync_copy_options_state(&shared, &copy_options, &mut studio_show_phonemes, false);
+        assert!(studio_show_phonemes);
+        studio_show_phonemes = false;
+        sync_copy_options_state(&shared, &copy_options, &mut studio_show_phonemes, false);
+        assert!(!copy_options.show_phonemes());
+        assert!(!shared.lock().expect("shared lock").overlay.show_phonemes);
+
+        // Once Finishing, overlay IPA clicks are ignored.
+        shared.lock().expect("shared lock").overlay.phase = OverlayPhase::Finishing;
+        assert_eq!(toggle_overlay_ipa(&shared, &copy_options, generation), None);
     }
 }

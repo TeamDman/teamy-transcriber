@@ -68,6 +68,7 @@ pub(crate) use playback_control::PlaybackSelection;
 use saved_window::SavedWindow;
 pub use studio_transcript_event::StudioTranscriptEvent;
 use studio_transcript_file::StudioTranscriptFile;
+pub(crate) use studio_transcript_file::append_studio_transcript_event;
 pub(crate) use studio_transcript_file::write_plain_utterance;
 pub use studio_transcript_paths::StudioTranscriptPaths;
 pub use telemetry::LiveTelemetryEvent;
@@ -684,6 +685,15 @@ pub fn run_live_session_with_cache(
                 } else {
                     Ok(())
                 };
+                let allocated_seq = (!words.is_empty() || !phonemes.is_empty())
+                    .then(|| {
+                        options
+                            .utterance_sequence
+                            .as_ref()
+                            .map(|counter| counter.fetch_add(1, Ordering::Relaxed))
+                    })
+                    .flatten();
+                let mut written_seq = allocated_seq;
                 let journal = rotation.and_then(|()| {
                     studio_transcript_file
                         .as_mut()
@@ -694,10 +704,15 @@ pub fn run_live_session_with_cache(
                                 speaker,
                                 phonemes.iter().map(|(_, text)| text),
                                 words.iter().map(|(_, text)| text),
+                                allocated_seq,
                             )
                         })
                         .transpose()
-                        .map(|_| ())
+                        .map(|assigned| {
+                            if let Some(Some(seq)) = assigned {
+                                written_seq = Some(seq);
+                            }
+                        })
                 });
                 let run = run.and(journal);
                 match &run {
@@ -707,6 +722,7 @@ pub fn run_live_session_with_cache(
                             telemetry,
                             LiveTelemetryEvent::WindowTranscribed {
                                 recording_id: id,
+                                utterance_seq: written_seq,
                                 source,
                                 started_at,
                                 duration_ms,
@@ -1735,6 +1751,7 @@ mod tests {
             telemetry: None,
             flush_signal: None,
             rotate_signal: None,
+            utterance_sequence: None,
         }
     }
 

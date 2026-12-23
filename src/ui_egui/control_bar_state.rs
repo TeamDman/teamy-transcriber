@@ -130,6 +130,23 @@ impl ControlBarState {
         }
     }
 
+    /// Reveal `path` in the OS file explorer (or open its containing folder if the file
+    /// no longer exists) on a background thread without blocking the render loop.
+    pub fn open_in_explorer(&mut self, path: PathBuf, ctx: Context) {
+        self.error = None;
+        let tx = self.external_op_tx.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("studio-open-explorer".to_owned())
+            .spawn(move || {
+                let result = launch_in_explorer(&path);
+                let _sent = tx.send(result);
+                ctx.request_repaint();
+            })
+        {
+            self.error = Some(format!("Could not launch Explorer worker: {error}"));
+        }
+    }
+
     /// Ensure the configured transcript directory exists and open it in the OS file explorer
     /// on a background thread without blocking the render loop.
     pub fn open_transcript_folder(
@@ -229,5 +246,74 @@ fn launch_vs_code(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("Could not open VS Code: {error}"))
+    }
+}
+
+fn launch_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        use std::process::Stdio;
+
+        if path.exists() {
+            let select_arg = format_windows_explorer_select_arg(path);
+            return Command::new("explorer.exe")
+                .raw_arg(select_arg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| format!("Could not open Explorer: {error}"));
+        }
+    }
+
+    if let Some(parent) = path.parent().filter(|dir| dir.is_dir()) {
+        return open::that_detached(parent)
+            .map_err(|error| format!("Could not open containing folder: {error}"));
+    }
+    if path.is_dir() {
+        return open::that_detached(path)
+            .map_err(|error| format!("Could not open folder: {error}"));
+    }
+    Err(format!(
+        "Neither {} nor its containing folder is available.",
+        path.display()
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_explorer_select_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let normalized = stripped.replace('/', "\\").replace('"', "");
+    format!("/select,\"{normalized}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_explorer_select_arg_normalizes_separators_spaces_and_verbatim_prefix() {
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(
+                r"\\?\C:\Users\Teamy\My Transcripts/20261223T120000Z.plain.txt"
+            )),
+            r#"/select,"C:\Users\Teamy\My Transcripts\20261223T120000Z.plain.txt""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(
+                r"\\?\UNC\server\share\20261223T120000Z.detailed.ndjson"
+            )),
+            r#"/select,"\\server\share\20261223T120000Z.detailed.ndjson""#
+        );
     }
 }

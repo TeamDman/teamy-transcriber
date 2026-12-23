@@ -60,7 +60,7 @@ fn draw_with(
     let mut output = ctx.run_ui(input, |ui| {
         frame.action = panel.show(
             ui,
-            DotBatcherSnapshot::default(),
+            &DotBatcherSnapshot::default(),
             false,
             &mut DeliveryOptions {
                 send_phonemes: live.is_some_and(|(_, ipa)| ipa),
@@ -203,6 +203,7 @@ fn preview_freezes_completed_window_across_matching_offsets_and_multiple_phone_s
         let complete = |source, words: &str, first: &str, second: &str| {
             LiveTelemetryEvent::WindowTranscribed {
                 recording_id: RecordingId::new(),
+                utterance_seq: None,
                 source,
                 started_at,
                 duration_ms: 900,
@@ -413,7 +414,7 @@ fn send_phonemes_checkbox_toggles_off_on_and_on_off_while_dot_sharing_is_armed()
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            let _ = panel.show(ui, DotBatcherSnapshot::default(), false, options, |_| None);
+            let _ = panel.show(ui, &DotBatcherSnapshot::default(), false, options, |_| None);
         });
         output.textures_delta.clear();
         for clipped in output.shapes {

@@ -103,6 +103,7 @@ mod platform {
     use crate::ui_egui::hotkeys::OverlayPhase;
     use crate::ui_egui::hotkeys::SharedHotkeyState;
     use crate::ui_egui::hotkeys::TranscriptCopyOptions;
+    use crate::ui_egui::hotkeys::toggle_overlay_ipa;
     use crate::ui_egui::session::StudioData;
     use crate::ui_egui::theme::StudioTheme;
     use crate::ui_egui::views::live::format_transcript;
@@ -401,7 +402,7 @@ mod platform {
         y: i32,
         accent_color: Color32,
         close_rect: PixelRect,
-        buttons: [PixelRect; 4],
+        buttons: [PixelRect; 5],
         close_hovered: bool,
         dragging: bool,
         drag_offset_x: i32,
@@ -516,11 +517,14 @@ mod platform {
                     Err(_) => (false, None, Vec::new(), String::new()),
                 };
 
+            let mut controls = self
+                .shared
+                .lock()
+                .map_or_default(|state| state.overlay.clone());
+            controls.show_phonemes = show_phonemes;
+
             OverlayFrameInput {
-                controls: self
-                    .shared
-                    .lock()
-                    .map_or_default(|state| state.overlay.clone()),
+                controls,
                 phase,
                 hotkey_label,
                 accent_color: self.accent_color,
@@ -539,7 +543,7 @@ mod platform {
                     shared.overlay.phase = OverlayPhase::Hidden;
                 }
                 if let Ok(mut data) = self.studio.lock() {
-                    let _discarded = data.dot_batches.finish_popup(false);
+                    let _discarded = data.finish_dot_popup(false);
                 }
                 self.hide(hwnd);
                 self.ctx.request_repaint();
@@ -550,25 +554,46 @@ mod platform {
                 .iter()
                 .position(|r| r.contains(client_x, client_y))
             {
-                if let Ok(mut s) = self.shared.lock() {
+                let handled = if index == 1 {
+                    toggle_overlay_ipa(&self.shared, &self.copy_options, self.seen_generation)
+                        .is_some()
+                } else if let Ok(mut s) = self.shared.lock() {
                     let o = &mut s.overlay;
                     if o.phase != OverlayPhase::Listening
                         || o.open_generation != self.seen_generation
                     {
-                        return;
+                        false
+                    } else {
+                        match index {
+                            0 => {
+                                o.delivery.paste_on_close = !o.delivery.paste_on_close;
+                                o.delivery_changed = true;
+                                true
+                            }
+                            2 if o.dot_ready || o.dot_armed => {
+                                o.arm_request = Some(!o.dot_armed);
+                                true
+                            }
+                            3 if o.dot_ready || o.dot_armed => {
+                                o.delivery.continuous = false;
+                                o.delivery_changed = true;
+                                true
+                            }
+                            4 if o.dot_ready || o.dot_armed => {
+                                o.delivery.continuous = true;
+                                o.delivery_changed = true;
+                                true
+                            }
+                            _ => false,
+                        }
                     }
-                    match index {
-                        0 => o.delivery.paste_on_close = !o.delivery.paste_on_close,
-                        1 if o.dot_ready || o.dot_armed => o.arm_request = Some(!o.dot_armed),
-                        2 if o.dot_ready || o.dot_armed => o.delivery.continuous = false,
-                        3 if o.dot_ready || o.dot_armed => o.delivery.continuous = true,
-                        _ => return,
-                    }
-                    if index != 1 {
-                        o.delivery_changed = true;
-                    }
+                } else {
+                    false
+                };
+                if handled {
+                    self.sync(hwnd);
+                    self.ctx.request_repaint();
                 }
-                self.ctx.request_repaint();
                 return;
             }
             let mut cursor = POINT::default();
@@ -715,7 +740,7 @@ mod platform {
             y: 100,
             accent_color: StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT),
             close_rect: PixelRect::default(),
-            buttons: [PixelRect::default(); 4],
+            buttons: [PixelRect::default(); 5],
             close_hovered: false,
             dragging: false,
             drag_offset_x: 0,
