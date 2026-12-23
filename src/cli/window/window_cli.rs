@@ -83,11 +83,11 @@ pub struct WindowActionReport {
 
 #[cfg(windows)]
 pub(crate) fn list_studio_windows() -> Vec<WindowSummary> {
+    use crate::ui_egui::screen_rect::ScreenRect;
+    use crate::ui_egui::win32_window::is_rect_reachable_on_current_monitors;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
-    use windows::Win32::Graphics::Gdi::MonitorFromRect;
     use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -149,9 +149,9 @@ pub(crate) fn list_studio_windows() -> Vec<WindowSummary> {
             }
         };
         let on_screen = bounds.as_ref().map(|_| {
-            // SAFETY: `rect` holds valid screen coordinates populated by `GetWindowRect`.
-            let monitor = unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONULL) };
-            !minimized && !monitor.0.is_null()
+            !minimized
+                && ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom)
+                    .is_some_and(is_rect_reachable_on_current_monitors)
         });
         let mut placement = WINDOWPLACEMENT {
             length: u32::try_from(std::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
@@ -212,7 +212,7 @@ pub(crate) fn control_studio_window(
     };
     #[cfg(windows)]
     {
-        use crate::ui_egui::win32_window::recover_offscreen_window;
+        use crate::ui_egui::win32_window::ensure_window_on_screen;
         use std::ffi::c_void;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -258,7 +258,7 @@ pub(crate) fn control_studio_window(
             _ => {}
         }
         if matches!(action, "show" | "focus")
-            && let Err(error) = recover_offscreen_window(window.hwnd)
+            && let Err(error) = ensure_window_on_screen(window.hwnd)
         {
             tracing::warn!(%error, "Could not recover Studio window placement");
         }

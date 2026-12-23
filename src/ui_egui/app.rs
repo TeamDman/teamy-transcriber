@@ -18,6 +18,7 @@ use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::nav::NavRailState;
 use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
+use crate::ui_egui::screen_rect::ScreenRect;
 use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::SessionController;
@@ -39,6 +40,7 @@ use crate::ui_egui::views::waveforms;
 use crate::ui_egui::win32_window;
 use crate::ui_egui::win32_window::WindowDpiGuard;
 use crate::ui_egui::window_icon;
+use crate::ui_egui::window_placement::WindowPlacement;
 use eframe::egui::CentralPanel;
 use eframe::egui::Context;
 use eframe::egui::Frame;
@@ -46,6 +48,7 @@ use eframe::egui::Key;
 use eframe::egui::Margin;
 use eframe::egui::Modifiers;
 use eframe::egui::Ui;
+use eframe::egui::ViewportBuilder;
 use eframe::egui::ViewportCommand;
 use eframe::egui::vec2;
 use std::sync::Arc;
@@ -63,6 +66,23 @@ const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1200.0, 780.0];
 const MIN_WINDOW_INNER_SIZE: [f32; 2] = [440.0, 320.0];
 /// Delay before persisting rapidly changing UI settings (such as speaker name text edits).
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Delay before persisting window move/resize geometry to disk.
+const WINDOW_PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// Strip legacy window geometry loaded from `eframe`'s `app.ron`.
+///
+/// `eframe 0.36.2` still loads any persisted `"window"` entry even when `persist_window`
+/// is `false`, and `egui-winit` passes that position as `LogicalPosition` which `winit 0.30.13`
+/// scales by the primary monitor's DPI (pushing secondary-monitor windows offscreen in mixed-DPI
+/// setups). Clearing those fields lets Win32 create the hidden window cleanly before
+/// [`WindowPlacement`] restores exact physical-pixel coordinates.
+fn clear_eframe_persisted_window_geometry(mut builder: ViewportBuilder) -> ViewportBuilder {
+    builder.position = None;
+    builder.inner_size = Some(DEFAULT_WINDOW_INNER_SIZE.into());
+    builder.maximized = None;
+    builder.fullscreen = None;
+    builder
+}
 
 /// Launch the studio window.
 ///
@@ -95,6 +115,8 @@ pub(crate) fn run_with_capture(
     }
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
+        window_builder: Some(Box::new(clear_eframe_persisted_window_geometry)),
         ..eframe::NativeOptions::default()
     };
     let _settings_lock = StudioSettings::lock_home(app_home, false)?;
@@ -148,6 +170,38 @@ struct StudioApp {
     last_listen_only_in_overlay: bool,
     saved_studio_settings: StudioSettings,
     settings_dirty_since: Option<Instant>,
+    saved_window_placement: Option<WindowPlacement>,
+    pending_window_placement: Option<WindowPlacement>,
+    placement_dirty_since: Option<Instant>,
+    last_normal_rect: Option<ScreenRect>,
+    pending_initial_maximize: bool,
+}
+
+fn restore_saved_window_placement(
+    app_home: &AppHome,
+    dpi_guard: &WindowDpiGuard,
+) -> (Option<WindowPlacement>, bool) {
+    let saved_window_placement = match WindowPlacement::load(app_home) {
+        Ok(saved) => saved,
+        Err(error) => {
+            tracing::warn!(%error, "Failed to load saved Studio window placement");
+            None
+        }
+    };
+    let mut pending_initial_maximize = false;
+    #[cfg(windows)]
+    if let Some(hwnd) = dpi_guard.hwnd_bits() {
+        match win32_window::restore_initial_window_placement(hwnd, saved_window_placement.as_ref())
+        {
+            Ok(should_maximize) => pending_initial_maximize = should_maximize,
+            Err(error) => {
+                tracing::warn!(%error, "Could not restore initial Studio placement");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dpi_guard;
+    (saved_window_placement, pending_initial_maximize)
 }
 
 impl StudioApp {
@@ -162,12 +216,9 @@ impl StudioApp {
         StudioTheme::apply(&cc.egui_ctx);
         let zoom_factor = cc.egui_ctx.zoom_factor();
         let dpi_guard = win32_window::install_dpi_guard(cc, MIN_WINDOW_INNER_SIZE, zoom_factor);
-        #[cfg(windows)]
-        if let Some(hwnd) = dpi_guard.hwnd_bits()
-            && let Err(error) = win32_window::recover_offscreen_window(hwnd)
-        {
-            tracing::warn!(%error, "Could not restore initial Studio placement");
-        }
+        let (saved_window_placement, pending_initial_maximize) =
+            restore_saved_window_placement(&app_home, &dpi_guard);
+        let last_normal_rect = saved_window_placement.map(WindowPlacement::normal_rect);
         let devices = if capture_enabled {
             DeviceInventory::refresh()
         } else {
@@ -239,6 +290,50 @@ impl StudioApp {
             last_listen_only_in_overlay,
             saved_studio_settings,
             settings_dirty_since: None,
+            saved_window_placement,
+            pending_window_placement: saved_window_placement,
+            placement_dirty_since: None,
+            last_normal_rect,
+            pending_initial_maximize,
+        }
+    }
+
+    fn sync_window_placement(&mut self, now: Instant) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.dpi_guard.hwnd_bits()
+            && let Some(current) =
+                win32_window::capture_window_placement(hwnd, self.last_normal_rect)
+        {
+            if !current.maximized() {
+                self.last_normal_rect = Some(current.normal_rect());
+            }
+            if self.pending_window_placement != Some(current) {
+                self.pending_window_placement = Some(current);
+                if self.saved_window_placement == Some(current) {
+                    self.placement_dirty_since = None;
+                } else {
+                    self.placement_dirty_since = Some(now);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = now;
+
+        if let (Some(placement), Some(dirty_since)) =
+            (self.pending_window_placement, self.placement_dirty_since)
+            && self.saved_window_placement != Some(placement)
+            && now.saturating_duration_since(dirty_since) >= WINDOW_PLACEMENT_SAVE_DEBOUNCE
+        {
+            match placement.save(&self.app_home) {
+                Ok(()) => {
+                    self.saved_window_placement = Some(placement);
+                    self.placement_dirty_since = None;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Failed to save Studio window placement");
+                    self.placement_dirty_since = Some(now);
+                }
+            }
         }
     }
 
@@ -475,6 +570,12 @@ impl StudioApp {
                     self.hidden_to_tray = false;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    #[cfg(windows)]
+                    if let Some(hwnd) = self.dpi_guard.hwnd_bits()
+                        && let Err(error) = win32_window::ensure_window_on_screen(hwnd)
+                    {
+                        tracing::warn!(%error, "Could not ensure restored Studio window is on screen");
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayCommand::Exit => {
@@ -580,6 +681,7 @@ impl StudioApp {
                 }
             }
         }
+        self.sync_window_placement(now);
         if self.cancellation.is_cancelled() {
             self.session.stop();
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -633,6 +735,9 @@ impl eframe::App for StudioApp {
         if self.settings_dirty_since.is_some() {
             ctx.request_repaint_after(SETTINGS_SAVE_DEBOUNCE);
         }
+        if self.placement_dirty_since.is_some() {
+            ctx.request_repaint_after(WINDOW_PLACEMENT_SAVE_DEBOUNCE);
+        }
         if !self.session.is_running() && self.session.models_loaded() {
             ctx.request_repaint_after(Duration::from_secs(15));
         }
@@ -640,6 +745,9 @@ impl eframe::App for StudioApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if std::mem::take(&mut self.pending_initial_maximize) {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         self.sync_window_min_size_for_dpi(&ctx);
         self.tick_background(&ctx);
         if self.active_page != PageKind::Hotkeys && self.views.hotkeys.is_capturing() {
@@ -746,6 +854,12 @@ impl eframe::App for StudioApp {
         {
             tracing::warn!(error = %error, "Failed to save studio settings on exit");
         }
+        if let Some(placement) = self.pending_window_placement
+            && self.saved_window_placement != Some(placement)
+            && let Err(error) = placement.save(&self.app_home)
+        {
+            tracing::warn!(%error, "Failed to save Studio window placement on exit");
+        }
         self.dot_delivery
             .disconnect(&mut self.session.lock().dot_batches);
         self.hotkeys.shutdown();
@@ -796,6 +910,25 @@ mod tests {
         }
         assert!(heights[1] > heights[0]);
         assert_eq!(heights[0], heights[2]);
+    }
+
+    #[test]
+    fn clear_eframe_persisted_window_geometry_strips_stale_position_and_state() {
+        let polluted = ViewportBuilder::default()
+            .with_title("Teamy Transcriber")
+            .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
+            .with_position([7986.0, 1676.0])
+            .with_inner_size([878.0, 1048.0])
+            .with_maximized(true)
+            .with_fullscreen(true);
+
+        let cleaned = clear_eframe_persisted_window_geometry(polluted);
+        assert_eq!(cleaned.position, None);
+        assert_eq!(cleaned.inner_size, Some(DEFAULT_WINDOW_INNER_SIZE.into()));
+        assert_eq!(cleaned.maximized, None);
+        assert_eq!(cleaned.fullscreen, None);
+        assert_eq!(cleaned.title.as_deref(), Some("Teamy Transcriber"));
+        assert_eq!(cleaned.min_inner_size, Some(MIN_WINDOW_INNER_SIZE.into()));
     }
 
     #[test]

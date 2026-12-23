@@ -98,6 +98,7 @@ mod platform {
     use crate::console_log_buffer::ConsoleLogBuffer;
     use crate::tray_console::ConsoleMode;
     use crate::tray_console::{self};
+    use crate::ui_egui::win32_window;
     use eframe::egui::Context;
     use std::ffi::c_void;
     use std::sync::mpsc::Sender;
@@ -260,6 +261,9 @@ mod platform {
                 let main_hwnd = HWND(bits as *mut c_void);
                 // SAFETY: Restoring and focusing the main application window handle.
                 let _ = unsafe { ShowWindow(main_hwnd, SW_RESTORE) };
+                if let Err(error) = win32_window::ensure_window_on_screen(bits) {
+                    warn!(%error, "Failed to keep restored Studio window on screen");
+                }
                 // SAFETY: Bringing the restored main window to the foreground.
                 let _ = unsafe { SetForegroundWindow(main_hwnd) };
             }

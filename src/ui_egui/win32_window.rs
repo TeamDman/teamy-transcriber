@@ -138,6 +138,7 @@ mod platform {
         zoom_factor: f32,
         minimize_to_tray: bool,
         in_dpi_change: bool,
+        suppress_dpi_suggested_rect: bool,
         pending_dpi: Option<u32>,
     }
 
@@ -185,6 +186,7 @@ mod platform {
                             zoom_factor,
                             minimize_to_tray: false,
                             in_dpi_change: false,
+                            suppress_dpi_suggested_rect: false,
                             pending_dpi: None,
                         },
                     );
@@ -232,6 +234,45 @@ mod platform {
                 }
             });
         }
+    }
+
+    pub(super) struct PlacementRestoreGuard {
+        hwnd_key: isize,
+        active: bool,
+    }
+
+    impl PlacementRestoreGuard {
+        fn enter(hwnd_key: isize) -> Self {
+            let mut active = false;
+            SUBCLASSES.with(|cell| {
+                if let Ok(mut map) = cell.try_borrow_mut()
+                    && let Some(state) = map.get_mut(&hwnd_key)
+                {
+                    state.suppress_dpi_suggested_rect = true;
+                    active = true;
+                }
+            });
+            Self { hwnd_key, active }
+        }
+    }
+
+    impl Drop for PlacementRestoreGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            SUBCLASSES.with(|cell| {
+                if let Ok(mut map) = cell.try_borrow_mut()
+                    && let Some(state) = map.get_mut(&self.hwnd_key)
+                {
+                    state.suppress_dpi_suggested_rect = false;
+                }
+            });
+        }
+    }
+
+    pub(super) fn enter_placement_restore_guard(hwnd_key: isize) -> PlacementRestoreGuard {
+        PlacementRestoreGuard::enter(hwnd_key)
     }
 
     struct DpiChangeGuard {
@@ -395,7 +436,10 @@ mod platform {
 
         // SAFETY: Querying whether the live window is minimized before applying `suggested_rect`.
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        if !minimized && let Some(rect) = suggested {
+        if !minimized
+            && !state.suppress_dpi_suggested_rect
+            && let Some(rect) = suggested
+        {
             // SAFETY: Applies the exact outer rectangle Windows 11 supplied in `WM_DPICHANGED`.
             let _ = unsafe {
                 SetWindowPos(
@@ -448,24 +492,254 @@ pub(crate) fn detach_standalone_studio_console() {
     }
 }
 
-/// Recover a fully offscreen normal Studio window onto the nearest monitor work area.
-/// Do not move a window that still intersects a display, or a minimized window.
+/// Enumerate all attached displays and their physical-pixel work areas.
 #[cfg(windows)]
-pub(crate) fn recover_offscreen_window(hwnd_bits: isize) -> eyre::Result<bool> {
+#[must_use]
+pub(crate) fn enumerate_monitor_work_areas() -> Vec<super::monitor_work_area::MonitorWorkArea> {
+    use super::monitor_work_area::MonitorWorkArea;
+    use super::screen_rect::ScreenRect;
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::EnumDisplayMonitors;
+    use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
+    use windows::Win32::Graphics::Gdi::HDC;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+    use windows::Win32::Graphics::Gdi::MONITORINFO;
+    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `lparam` points to the live `Vec<MonitorWorkArea>` on our stack during `EnumDisplayMonitors`.
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<MonitorWorkArea>) };
+        let Ok(cb_size) = u32::try_from(size_of::<MONITORINFO>()) else {
+            return BOOL(1);
+        };
+        let mut info = MONITORINFO {
+            cbSize: cb_size,
+            ..Default::default()
+        };
+        // SAFETY: `monitor` was enumerated by Windows and `info` is initialized with `cbSize`.
+        if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+            return BOOL(1);
+        }
+        let Some(bounds) = ScreenRect::new(
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+        ) else {
+            return BOOL(1);
+        };
+        let Some(work) = ScreenRect::new(
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right,
+            info.rcWork.bottom,
+        ) else {
+            return BOOL(1);
+        };
+        list.push(MonitorWorkArea {
+            bounds,
+            work,
+            primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+        });
+        BOOL(1)
+    }
+
+    let mut monitors = Vec::new();
+    let ptr = (&raw mut monitors) as isize;
+    // SAFETY: `collect` only mutates `monitors` synchronously during `EnumDisplayMonitors`.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(ptr)) };
+    monitors
+}
+
+/// Whether `rect` is currently reachable on the attached displays.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn is_rect_reachable_on_current_monitors(rect: super::screen_rect::ScreenRect) -> bool {
+    let monitors = enumerate_monitor_work_areas();
+    rect.is_reachable_on_monitors(&monitors)
+}
+
+/// Capture the current physical-pixel placement of a visible, non-minimized Studio window.
+///
+/// Returns `None` while the window is hidden or minimized so tray minimization and exit
+/// never overwrite valid geometry with `(-32000, -32000)` or zero dimensions.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn capture_window_placement(
+    hwnd_bits: isize,
+    fallback_normal_rect: Option<super::screen_rect::ScreenRect>,
+) -> Option<super::window_placement::WindowPlacement> {
+    use super::screen_rect::ScreenRect;
+    use super::window_placement::WindowPlacement;
+    use std::ffi::c_void;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
-    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
-    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
-    use windows::Win32::Graphics::Gdi::MONITORINFO;
-    use windows::Win32::Graphics::Gdi::MonitorFromRect;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    use windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+
+    let hwnd = HWND(hwnd_bits as *mut c_void);
+    // SAFETY: Querying visibility of our live Studio HWND.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
+    // SAFETY: Querying minimized state of our live Studio HWND.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
+    // SAFETY: Querying maximized state of our live Studio HWND.
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let normal_rect = if maximized {
+        fallback_normal_rect.or_else(|| {
+            let cb_size = u32::try_from(size_of::<WINDOWPLACEMENT>()).ok()?;
+            let mut placement = WINDOWPLACEMENT {
+                length: cb_size,
+                ..Default::default()
+            };
+            // SAFETY: `placement` has `length` initialized to its struct size.
+            unsafe { GetWindowPlacement(hwnd, &raw mut placement) }.ok()?;
+            let workspace_rect = ScreenRect::new(
+                placement.rcNormalPosition.left,
+                placement.rcNormalPosition.top,
+                placement.rcNormalPosition.right,
+                placement.rcNormalPosition.bottom,
+            )?;
+            // `WINDOWPLACEMENT::rcNormalPosition` uses workspace coordinates relative to
+            // the primary monitor's work-area origin; shift back into true screen pixels.
+            let monitors = enumerate_monitor_work_areas();
+            let (dx, dy) =
+                monitors
+                    .iter()
+                    .find(|monitor| monitor.primary)
+                    .map_or((0, 0), |primary| {
+                        (
+                            primary.work.left() - primary.bounds.left(),
+                            primary.work.top() - primary.bounds.top(),
+                        )
+                    });
+            workspace_rect.offset(dx, dy)
+        })?
+    } else {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is an initialized writable output buffer for our live HWND.
+        unsafe { GetWindowRect(hwnd, &raw mut rect) }.ok()?;
+        ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom)?
+    };
+    WindowPlacement::new(normal_rect, maximized)
+}
+
+/// Move and size `hwnd_bits` to an exact physical-pixel outer rectangle.
+///
+/// Moving across mixed-DPI monitors triggers `WM_DPICHANGED`, during which `winit` updates
+/// its scale factor and may temporarily resize the window to Windows's suggested rectangle.
+/// Applying `SetWindowPos` a second time once the window sits on the target monitor's DPI
+/// lands on `target` pixel-for-pixel while keeping `winit` and `egui` DPI state synced.
+#[cfg(windows)]
+pub(crate) fn apply_window_rect(
+    hwnd_bits: isize,
+    target: super::screen_rect::ScreenRect,
+) -> eyre::Result<()> {
+    use super::screen_rect::ScreenRect;
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
     use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
 
-    let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
+    let hwnd = HWND(hwnd_bits as *mut c_void);
+    let _restore_guard = platform::enter_placement_restore_guard(hwnd_bits);
+    // SAFETY: Positioning the identified Studio window in physical screen coordinates.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            target.left(),
+            target.top(),
+            target.width(),
+            target.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }?;
+    let mut observed = RECT::default();
+    // SAFETY: `observed` is an initialized writable output buffer for `hwnd`.
+    if unsafe { GetWindowRect(hwnd, &raw mut observed) }.is_ok()
+        && ScreenRect::new(observed.left, observed.top, observed.right, observed.bottom)
+            != Some(target)
+    {
+        // SAFETY: Re-applying exact physical dimensions after a cross-DPI `WM_DPICHANGED` transition.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                target.left(),
+                target.top(),
+                target.width(),
+                target.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }?;
+    }
+    Ok(())
+}
+
+/// Restore initial saved placement (clamped to current displays) or ensure the default
+/// OS-chosen placement is reachable before the window becomes visible.
+///
+/// Returns `true` when the restored window should be maximized once visible.
+#[cfg(windows)]
+pub(crate) fn restore_initial_window_placement(
+    hwnd_bits: isize,
+    saved: Option<&super::window_placement::WindowPlacement>,
+) -> eyre::Result<bool> {
+    let Some(saved) = saved else {
+        let _ = ensure_window_on_screen(hwnd_bits)?;
+        return Ok(false);
+    };
+    let monitors = enumerate_monitor_work_areas();
+    let Some(target) = saved.normal_rect().fit_to_monitors(&monitors) else {
+        return Err(eyre::eyre!(
+            "No display available to restore Studio window placement"
+        ));
+    };
+    apply_window_rect(hwnd_bits, target)?;
+    tracing::info!(
+        left = target.left(),
+        top = target.top(),
+        width = target.width(),
+        height = target.height(),
+        maximized = saved.maximized(),
+        "Restored physical Studio window placement"
+    );
+    Ok(saved.maximized())
+}
+
+/// Ensure a non-minimized Studio window is reachable on an attached display's work area.
+///
+/// Preserves windows that are already reachable (including Aero-snapped windows with DWM
+/// resize borders). Recovers windows that are completely offscreen, mostly offscreen,
+/// oversized for their monitor, or whose title bar cannot be reached.
+#[cfg(windows)]
+pub(crate) fn ensure_window_on_screen(hwnd_bits: isize) -> eyre::Result<bool> {
+    use super::screen_rect::ScreenRect;
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    let hwnd = HWND(hwnd_bits as *mut c_void);
     // SAFETY: The caller supplies an enumerated Studio HWND or the app's own root HWND.
     if unsafe { IsIconic(hwnd) }.as_bool() {
         return Ok(false);
@@ -473,52 +747,26 @@ pub(crate) fn recover_offscreen_window(hwnd_bits: isize) -> eyre::Result<bool> {
     let mut rect = RECT::default();
     // SAFETY: The rectangle is initialized and writable for the Win32 call.
     unsafe { GetWindowRect(hwnd, &raw mut rect) }?;
-    if rect.right <= rect.left || rect.bottom <= rect.top {
+    let Some(current) = ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom) else {
         return Ok(false);
-    }
-    // SAFETY: Both monitor queries borrow a valid screen-coordinate rectangle.
-    if !unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONULL) }
-        .0
-        .is_null()
-    {
-        return Ok(false);
-    }
-    // SAFETY: `rect` is a valid screen-coordinate rectangle populated by `GetWindowRect`.
-    let monitor = unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST) };
-    if monitor.0.is_null() {
+    };
+    let monitors = enumerate_monitor_work_areas();
+    let Some(target) = current.fit_to_monitors(&monitors) else {
         return Err(eyre::eyre!(
             "No display available for offscreen Studio recovery"
         ));
-    }
-    let mut info = MONITORINFO {
-        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>())?,
-        ..Default::default()
     };
-    // SAFETY: MONITORINFO has the required size and is writable.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-        return Err(windows::core::Error::from_thread().into());
+    if target == current {
+        return Ok(false);
     }
-    let work = info.rcWork;
-    let width = (rect.right - rect.left).min(work.right - work.left);
-    let height = (rect.bottom - rect.top).min(work.bottom - work.top);
-    if width <= 0 || height <= 0 {
-        return Err(eyre::eyre!("Monitor work area has no usable dimensions"));
-    }
-    let x = work.left + (work.right - work.left - width) / 2;
-    let y = work.top + (work.bottom - work.top - height) / 2;
-    // SAFETY: Move only the identified Studio window; preserve z-order and focus.
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    }?;
-    tracing::info!(x, y, width, height, "Recovered offscreen Studio window");
+    apply_window_rect(hwnd_bits, target)?;
+    tracing::info!(
+        left = target.left(),
+        top = target.top(),
+        width = target.width(),
+        height = target.height(),
+        "Recovered unreachable Studio window onto display work area"
+    );
     Ok(true)
 }
 
