@@ -1,10 +1,23 @@
 use crate::cli::Cli;
+use crate::cli::document::list::DocumentListArgs;
+use crate::cli::document::show::DocumentShowArgs;
 use crate::cli::dot_bridge::request_share::DotBridgeRequestShareArgs;
 use crate::cli::dot_bridge::status::DotBridgeStatusArgs;
+use crate::cli::listen::ListenArgs;
 use crate::cli::microphone::transcribe::MicrophoneTranscribeArgs;
 use crate::cli::model::show::ModelShowArgs;
+use crate::cli::recording::show::RecordingShowArgs;
+use crate::cli::recording::start::RecordingStartArgs;
+use crate::cli::recording::stop::RecordingStopArgs;
+use crate::cli::recording::toggle::RecordingToggleArgs;
+use crate::cli::utterances::UtterancesArgs;
+use crate::cli::window::focus::WindowFocusArgs;
+use crate::cli::window::hide::WindowHideArgs;
+use crate::cli::window::list::WindowListArgs;
+use crate::cli::window::show::WindowShowArgs;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
+use cloud_terrastodon_ctmp::Command as CtmpCommand;
 use cloud_terrastodon_ctmp::CtmpCallRequest;
 use cloud_terrastodon_ctmp::CtmpControlMessage;
 use cloud_terrastodon_ctmp::CtmpStreamEvent;
@@ -12,6 +25,7 @@ use cloud_terrastodon_ctmp::Manifest;
 use cloud_terrastodon_ctmp::ModDescriptor;
 use cloud_terrastodon_ctmp::Output;
 use cloud_terrastodon_ctmp::PROTOCOL;
+use cloud_terrastodon_ctmp::TypeGraph;
 use cloud_terrastodon_ctmp_vox::CtmpService;
 use cloud_terrastodon_ctmp_vox::CtmpServiceDispatcher;
 use cloud_terrastodon_ctmp_vox::Rx;
@@ -22,6 +36,7 @@ use cloud_terrastodon_ctmp_vox::dispatch;
 use cloud_terrastodon_registry::ProviderOperation;
 use eyre::Result;
 use eyre::eyre;
+use facet::Facet;
 use std::collections::BTreeMap;
 use std::future::ready;
 use std::io::Write;
@@ -35,11 +50,12 @@ use tokio::sync::mpsc::Sender;
 use tokio::task::spawn_blocking;
 
 fn registration() -> Result<Manifest> {
-    let mut descriptor = ModDescriptor::from_cli::<Cli>("teamy-transcriber", &["transcriber"])?;
-    let root = descriptor
-        .commands
-        .first_mut()
-        .ok_or_else(|| eyre!("CTMP root command missing from the CLI catalogue"))?;
+    let config = figue::builder::<Cli>()?.build();
+    let mut types = TypeGraph::new("teamy-transcriber");
+    let mut root = CtmpCommand::new("teamy-transcriber", &["transcriber"]);
+    root.reflect::<Cli>(&config.schema, &mut types)?;
+    let text_result = types.export(<std::result::Result<String, String>>::SHAPE)?;
+
     let microphone = root
         .children
         .iter_mut()
@@ -50,16 +66,31 @@ fn registration() -> Result<Manifest> {
                 .find(|child| child.name == "transcribe")
         })
         .ok_or_else(|| eyre!("CTMP microphone stream missing from the CLI catalogue"))?;
-    let contract = microphone
+    let mic_contract = microphone
         .contract
         .as_mut()
         .ok_or_else(|| eyre!("missing microphone contract"))?;
-    let Output::Value(ty) = &contract.output else {
-        return Err(eyre!("missing microphone line type"));
-    };
-    contract.output = Output::Stream(ty.clone());
+    mic_contract.output = Output::Stream(text_result.clone());
     // Cooperative capture pause/resume is not implemented in live_microphone; do not advertise it.
     microphone.supports_pause = false;
+
+    let listen = root
+        .children
+        .iter_mut()
+        .find(|node| node.name == "listen")
+        .ok_or_else(|| eyre!("CTMP listen stream missing from the CLI catalogue"))?;
+    let listen_contract = listen
+        .contract
+        .as_mut()
+        .ok_or_else(|| eyre!("missing listen contract"))?;
+    listen_contract.output = Output::Stream(text_result);
+    listen.supports_pause = false;
+
+    let descriptor = ModDescriptor {
+        id: "teamy-transcriber".into(),
+        commands: vec![root],
+        things: types.finish(),
+    };
     Ok(Manifest {
         protocol: PROTOCOL,
         provider: env!("CARGO_PKG_NAME").into(),
@@ -97,6 +128,41 @@ fn watch_controls(mut controls: Receiver<CtmpControlMessage>, token: Cancellatio
     });
 }
 
+async fn emit_value<T: Facet<'static>>(events: &Sender<CtmpStreamEvent>, value: &T) -> Result<()> {
+    events
+        .send(CtmpStreamEvent::Item(Ok(facet_json::to_string(value)?)))
+        .await?;
+    Ok(())
+}
+
+async fn emit_stream_result(events: &Sender<CtmpStreamEvent>, outcome: Result<()>) -> Result<()> {
+    if let Err(error) = outcome {
+        let row: std::result::Result<String, String> = Err(format!("{error:#}"));
+        events
+            .send(CtmpStreamEvent::Item(Ok(facet_json::to_string(&row)?)))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn invoke_op<A>(
+    arguments_json: &str,
+    service: &A::Service,
+    token: &CancellationToken,
+    events: &Sender<CtmpStreamEvent>,
+) -> Result<()>
+where
+    A: ProviderOperation<Error = eyre::Report> + Facet<'static>,
+    A::Service: Sync,
+    A::Output: Facet<'static>,
+{
+    let args: A = facet_json::from_str(arguments_json)?;
+    let value = token
+        .with_async_scope(async |scope| ProviderOperation::invoke(args, service, &scope).await)
+        .await?;
+    emit_value(events, &value).await
+}
+
 async fn invoke(
     request: CtmpCallRequest,
     events: Sender<CtmpStreamEvent>,
@@ -110,43 +176,71 @@ async fn invoke(
     let token = CancellationToken::new();
     let mut on_disconnect = CancelOnDrop(Some(token.clone()));
     watch_controls(controls, token.clone());
+    let json = request.arguments_json.as_str();
     match path.as_slice() {
         ["teamy-transcriber", "microphone", "transcribe"] => {
-            let args = facet_json::from_str::<MicrophoneTranscribeArgs>(&request.arguments_json)?;
+            let args = facet_json::from_str::<MicrophoneTranscribeArgs>(json)?;
             let capture = token.clone();
-            spawn_blocking(move || capture.with_scope(|scope| args.stream(&scope, events)))
-                .await??;
+            let stream_events = events.clone();
+            let outcome = spawn_blocking(move || {
+                capture.with_scope(|scope| args.stream(&scope, stream_events))
+            })
+            .await?;
+            emit_stream_result(&events, outcome).await?;
+        }
+        ["teamy-transcriber", "listen"] => {
+            let args = facet_json::from_str::<ListenArgs>(json)?;
+            let capture = token.clone();
+            let stream_events = events.clone();
+            let outcome = spawn_blocking(move || {
+                capture.with_scope(|scope| args.stream(&scope, stream_events))
+            })
+            .await?;
+            emit_stream_result(&events, outcome).await?;
+        }
+        ["teamy-transcriber", "recording", "show"] => {
+            invoke_op::<RecordingShowArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "recording", "start"] => {
+            invoke_op::<RecordingStartArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "recording", "stop"] => {
+            invoke_op::<RecordingStopArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "recording", "toggle"] => {
+            invoke_op::<RecordingToggleArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "document", "list"] => {
+            invoke_op::<DocumentListArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "document", "show"] => {
+            invoke_op::<DocumentShowArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "utterances"] => {
+            invoke_op::<UtterancesArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "window", "list"] => {
+            invoke_op::<WindowListArgs>(json, &(), &token, &events).await?;
+        }
+        ["teamy-transcriber", "window", "show"] => {
+            invoke_op::<WindowShowArgs>(json, &(), &token, &events).await?;
+        }
+        ["teamy-transcriber", "window", "focus"] => {
+            invoke_op::<WindowFocusArgs>(json, &(), &token, &events).await?;
+        }
+        ["teamy-transcriber", "window", "hide"] => {
+            invoke_op::<WindowHideArgs>(json, &(), &token, &events).await?;
         }
         ["teamy-transcriber", "dot-bridge", "request-share"] => {
-            let args: DotBridgeRequestShareArgs = facet_json::from_str(&request.arguments_json)?;
-            let home = AppHome::resolve()?;
-            let reply = token
-                .with_async_scope(async |scope| args.invoke(&home, &scope).await)
-                .await?;
-            events
-                .send(CtmpStreamEvent::Item(Ok(facet_json::to_string(&reply)?)))
+            invoke_op::<DotBridgeRequestShareArgs>(json, &AppHome::resolve()?, &token, &events)
                 .await?;
         }
         ["teamy-transcriber", "dot-bridge", "status"] => {
-            let args: DotBridgeStatusArgs = facet_json::from_str(&request.arguments_json)?;
-            let state = token
-                .with_async_scope(async |scope| args.invoke(&(), &scope).await)
-                .await?;
-            events
-                .send(CtmpStreamEvent::Item(Ok(facet_json::to_string(&state)?)))
-                .await?;
+            invoke_op::<DotBridgeStatusArgs>(json, &(), &token, &events).await?;
         }
         ["teamy-transcriber", "model", "show"] => {
-            let args: ModelShowArgs = facet_json::from_str(&request.arguments_json)?;
             let service = (AppHome::resolve()?, CacheHome::resolve()?);
-            let model = token
-                .with_async_scope(async |scope| {
-                    ProviderOperation::invoke(args, &service, &scope).await
-                })
-                .await?;
-            events
-                .send(CtmpStreamEvent::Item(Ok(facet_json::to_string(&model)?)))
-                .await?;
+            invoke_op::<ModelShowArgs>(json, &service, &token, &events).await?;
         }
         _ => return Err(eyre!("unsupported operation for this CTMP provider")),
     }
@@ -212,23 +306,61 @@ pub(crate) fn run(flag: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cloud_terrastodon_ctmp::Thing;
     use cloud_terrastodon_registry::Effect;
 
     #[test]
-    fn manifest_describes_capture_and_read_only_dot_status() -> Result<()> {
+    fn manifest_describes_capture_voice_contract_and_read_only_dot_status() -> Result<()> {
         let manifest = registration()?;
         let decoded = Manifest::decode(manifest.encode()?.as_bytes())?;
-        let root = &decoded.mods[0].commands[0];
-        let mic = root
-            .child("microphone")
-            .unwrap()
-            .child("transcribe")
-            .unwrap();
-        assert!(matches!(
-            mic.contract.as_ref().unwrap().output,
-            Output::Stream(_)
-        ));
-        assert!(!mic.supports_pause);
+        let descriptor = &decoded.mods[0];
+        let root = &descriptor.commands[0];
+
+        for path in [
+            "recording show",
+            "recording start",
+            "recording stop",
+            "recording toggle",
+            "document list",
+            "document show",
+            "utterances",
+            "listen",
+            "window list",
+            "window show",
+            "window focus",
+            "window hide",
+        ] {
+            let node = path
+                .split_whitespace()
+                .try_fold(root, |parent, name| parent.child(name))
+                .unwrap_or_else(|| panic!("missing transcriber command {path}"));
+            let contract = node
+                .contract
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing contract on {path}"));
+            assert!(
+                !matches!(contract.output, Output::Unavailable),
+                "{path} has unavailable output metadata"
+            );
+        }
+
+        for stream_node in [
+            root.child("listen").unwrap(),
+            root.child("microphone")
+                .unwrap()
+                .child("transcribe")
+                .unwrap(),
+        ] {
+            let Output::Stream(item_type) = &stream_node.contract.as_ref().unwrap().output else {
+                panic!("expected stream output on {}", stream_node.name);
+            };
+            assert!(matches!(
+                descriptor.things.get(item_type),
+                Some(Thing::Result { ok, error }) if ok == "core::String" && error == "core::String"
+            ));
+            assert!(!stream_node.supports_pause);
+        }
+
         let bridge = root.child("dot-bridge").unwrap();
         assert_eq!(bridge.children.len(), 4);
         let connect = bridge.child("connect").unwrap().contract.as_ref().unwrap();

@@ -6,6 +6,9 @@ use crate::cli::recording::export::RecordingExportArgs;
 use crate::cli::recording::list::RecordingListArgs;
 use crate::cli::recording::prepare::RecordingPrepareArgs;
 use crate::cli::recording::show::RecordingShowArgs;
+use crate::cli::recording::start::RecordingStartArgs;
+use crate::cli::recording::stop::RecordingStopArgs;
+use crate::cli::recording::toggle::RecordingToggleArgs;
 use crate::cli::recording::transcribe::RecordingTranscribeArgs;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -37,8 +40,14 @@ pub enum RecordingCommand {
     List(RecordingListArgs),
     /// Normalize a WAV recording into local 16 kHz mono audio.
     Prepare(RecordingPrepareArgs),
-    /// Show a recording manifest and its current clip/transcript counts.
+    /// Show a recording manifest or inspect current live recording state.
     Show(RecordingShowArgs),
+    /// Request starting live recording.
+    Start(RecordingStartArgs),
+    /// Request stopping live recording.
+    Stop(RecordingStopArgs),
+    /// Toggle the desired live recording state.
+    Toggle(RecordingToggleArgs),
     /// Transcribe a prepared recording clip with native local Whisper.
     Transcribe(RecordingTranscribeArgs),
 }
@@ -56,6 +65,9 @@ impl RecordingArgs {
             RecordingCommand::List(args) => args.invoke(app_home).await,
             RecordingCommand::Prepare(args) => args.invoke(app_home).await,
             RecordingCommand::Show(args) => args.invoke(app_home).await,
+            RecordingCommand::Start(args) => args.invoke(app_home).await,
+            RecordingCommand::Stop(args) => args.invoke(app_home).await,
+            RecordingCommand::Toggle(args) => args.invoke(app_home).await,
             RecordingCommand::Transcribe(args) => args.invoke(app_home, cache_home).await,
         }
     }

@@ -3,11 +3,13 @@ pub mod cloud_terrastodon;
 pub(crate) mod cuda_whisper_options;
 pub mod decode_token_limit;
 pub mod doctor;
+pub mod document;
 pub mod dot_bridge;
 pub mod facet_shape;
 pub mod global_args;
 pub mod gui;
 pub mod home;
+pub mod listen;
 pub(crate) mod live_transcribe_args;
 pub mod live_transcribe_mode;
 pub mod microphone;
@@ -21,20 +23,26 @@ pub mod recording_chunk_milliseconds;
 pub mod studio_preferences;
 pub mod transcribe;
 pub mod transcript;
+pub mod utterances;
 pub mod verify;
+pub mod window;
 use crate::cli::cache::CacheArgs;
 use crate::cli::cloud_terrastodon::CloudTerrastodonArgs;
 use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::doctor::DoctorArgs;
+use crate::cli::document::DocumentArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::gui::GuiArgs;
 use crate::cli::home::HomeArgs;
+use crate::cli::listen::ListenArgs;
 use crate::cli::microphone::MicrophoneArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::output::CliOutput;
 use crate::cli::playback::PlaybackArgs;
 use crate::cli::recording::RecordingArgs;
+use crate::cli::utterances::UtterancesArgs;
 use crate::cli::verify::VerifyArgs;
+use crate::cli::window::WindowArgs;
 pub use crate::microphone_chunk_milliseconds;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -118,12 +126,16 @@ pub enum Command {
     CloudTerrastodon(CloudTerrastodonArgs),
     /// Report local paths and transcription-runtime readiness.
     Doctor(DoctorArgs),
+    /// Inspect saved transcript documents.
+    Document(DocumentArgs),
     /// Inspect the local opt-in Send to Dot bridge.
     DotBridge(dot_bridge::DotBridgeArgs),
     /// Home-related commands.
     Home(HomeArgs),
     /// Open Studio or run an isolated headless check.
     Gui(GuiArgs),
+    /// Stream live microphone utterances until cancelled or `--duration-ms` elapses.
+    Listen(ListenArgs),
     /// Local model inspection commands.
     Model(ModelArgs),
     /// Local microphone inventory commands.
@@ -138,8 +150,12 @@ pub enum Command {
     Transcribe(transcribe::TranscribeArgs),
     /// Transcribe a call live or merge timestamped transcript files.
     Transcript(transcript::TranscriptArgs),
+    /// Query saved transcript utterances with `--after` or `--since` cutoffs.
+    Utterances(UtterancesArgs),
     /// Reproducible local speech verification commands.
     Verify(VerifyArgs),
+    /// Inspect or control open Studio windows.
+    Window(WindowArgs),
     /// Recognize IPA phones directly from a media file.
     Phones(phones::PhonesArgs),
 }
@@ -171,9 +187,11 @@ impl Command {
             Command::Cache(args) => args.invoke(cache_home).await,
             Command::CloudTerrastodon(args) => args.invoke().await,
             Command::Doctor(args) => args.invoke(app_home, cache_home).await,
+            Command::Document(args) => args.invoke(app_home).await,
             Command::DotBridge(args) => args.invoke(app_home, cancellation).await,
             Command::Home(args) => args.invoke(app_home).await,
             Command::Gui(args) => args.invoke(app_home, cache_home, cancellation).await,
+            Command::Listen(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Model(args) => args.invoke(app_home, cache_home).await,
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),
@@ -181,7 +199,9 @@ impl Command {
             Command::StudioPreferences(args) => args.invoke(app_home),
             Command::Transcribe(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Transcript(args) => args.invoke(app_home, cache_home, cancellation),
+            Command::Utterances(args) => args.invoke(app_home).await,
             Command::Verify(args) => args.invoke(app_home, cache_home).await,
+            Command::Window(args) => args.invoke().await,
             Command::Phones(args) => args.invoke(app_home, cancellation),
         }
     }

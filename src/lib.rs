@@ -20,6 +20,7 @@ pub mod native_whisper;
 pub mod paths;
 pub mod presentation;
 mod recording_cleanup;
+pub mod recording_control;
 pub mod storage;
 pub mod transcript;
 pub mod transcript_batcher;
@@ -136,7 +137,8 @@ pub fn main() -> eyre::Result<()> {
 
     // For live transcription cancellation stops the producers; the
     // consumer must finish queued audio and return success after draining.
-    let drains_capture = matches!(cli.command.as_ref(), Some(Command::Microphone(args))
+    let drains_capture = matches!(cli.command.as_ref(), Some(Command::Listen(_)))
+        || matches!(cli.command.as_ref(), Some(Command::Microphone(args))
     if matches!(&args.command, MicrophoneCommand::Transcribe(_)))
         || matches!(cli.command.as_ref(), Some(Command::Playback(args))
     if matches!(&args.command, PlaybackCommand::Transcribe(_)))

@@ -117,6 +117,34 @@ async fn binary_exports_and_serves_a_read_only_v3_operation() -> Result<()> {
         .await?;
         assert!(prompt_json.contains("Requested"));
 
+        let docs_json = invoke_single_item(
+            &client,
+            &["teamy-transcriber", "document", "list"],
+            r"{}".into(),
+        )
+        .await?;
+        assert_eq!(docs_json, "[]");
+
+        let utterances_json =
+            invoke_single_item(&client, &["teamy-transcriber", "utterances"], r"{}".into()).await?;
+        assert_eq!(utterances_json, "[]");
+
+        let recording_json = invoke_single_item(
+            &client,
+            &["teamy-transcriber", "recording", "show"],
+            r"{}".into(),
+        )
+        .await?;
+        assert!(recording_json.contains("\"desired_state\""));
+
+        let windows_json = invoke_single_item(
+            &client,
+            &["teamy-transcriber", "window", "list"],
+            r"{}".into(),
+        )
+        .await?;
+        assert!(windows_json.starts_with('['));
+
         let marker = home.0.join("dot-share-request");
         assert_eq!(std::fs::read(marker)?, Vec::<u8>::new());
         assert_eq!(std::fs::read_dir(&home.0)?.count(), 1);

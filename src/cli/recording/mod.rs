@@ -5,6 +5,9 @@ pub mod export;
 pub mod list;
 pub mod prepare;
 pub mod show;
+pub mod start;
+pub mod stop;
+pub mod toggle;
 pub mod transcribe;
 
 mod recording_cli;

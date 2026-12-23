@@ -5,14 +5,14 @@ use std::mem;
 use tokio::sync::mpsc::Sender;
 
 /// Bounded receiver backpressure is applied on the capture worker, never the Vox runtime.
-pub(super) struct TranscriptSink {
+pub(crate) struct TranscriptSink {
     events: Sender<CtmpStreamEvent>,
     pending: Vec<u8>,
     items: u64,
     bytes: u64,
 }
 impl TranscriptSink {
-    pub fn new(events: Sender<CtmpStreamEvent>) -> Self {
+    pub(crate) fn new(events: Sender<CtmpStreamEvent>) -> Self {
         Self {
             events,
             pending: Vec::new(),
@@ -34,7 +34,8 @@ impl Write for TranscriptSink {
         }
         self.items += 1;
         self.bytes += u64::try_from(line.len()).unwrap_or(u64::MAX);
-        let json = facet_json::to_string(line).map_err(io::Error::other)?;
+        let item: Result<String, String> = Ok(line.to_owned());
+        let json = facet_json::to_string(&item).map_err(io::Error::other)?;
         self.events
             .blocking_send(CtmpStreamEvent::Item(Ok(json)))
             .map_err(io::Error::other)?;
