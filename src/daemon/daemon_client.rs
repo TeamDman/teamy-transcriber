@@ -358,10 +358,7 @@ impl DaemonClient {
         if Self::is_daemon_disabled() {
             return Ok(None);
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
+        Self::block_on(async {
             let Some(mut client) = Self::connect_if_running(app_home).await? else {
                 return Ok(None);
             };
@@ -378,20 +375,12 @@ impl DaemonClient {
     pub fn poll_snapshot_blocking(
         app_home: &AppHome,
     ) -> Result<Option<(DaemonStatusReport, Vec<BacklogEntry>)>> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
+        Self::block_on(async {
             let Some(mut status_client) = Self::connect_if_running(app_home).await? else {
                 return Ok(None);
             };
             let status = status_client.status().await?;
-            let backlog =
-                if let Some(mut backlog_client) = Self::connect_if_running(app_home).await? {
-                    backlog_client.backlog().await?
-                } else {
-                    Vec::new()
-                };
+            let backlog = status_client.backlog().await?;
             Ok(Some((status, backlog)))
         })
     }
@@ -459,5 +448,24 @@ impl DaemonClient {
                 Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DaemonClient;
+    use crate::paths::AppHome;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn blocking_helpers_do_not_panic_inside_active_tokio_runtime() {
+        let temp = tempdir().expect("tempdir");
+        let app_home = AppHome(temp.path().to_path_buf());
+        let focus = DaemonClient::try_focus_running_studio_blocking(&app_home)
+            .expect("try_focus_running_studio_blocking inside runtime");
+        assert_eq!(focus, None);
+        let snapshot = DaemonClient::poll_snapshot_blocking(&app_home)
+            .expect("poll_snapshot_blocking inside runtime");
+        assert!(snapshot.is_none());
     }
 }
