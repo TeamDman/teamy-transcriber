@@ -308,10 +308,31 @@ impl DaemonHost {
     {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
-        let request = match read_json_line::<_, DaemonRequest>(&mut reader).await {
-            Ok(Some(req)) => req,
-            Ok(None) => return,
-            Err(error) => {
+        while !self.cancellation.is_cancelled() {
+            let request = tokio::select! {
+                () = self.cancellation.cancelled() => return,
+                next = read_json_line::<_, DaemonRequest>(&mut reader) => match next {
+                    Ok(Some(req)) => req,
+                    Ok(None) => return,
+                    Err(error) => {
+                        let _ = write_json_line(
+                            &mut write_half,
+                            &DaemonResponse::Error {
+                                message: format!("{error:#}"),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                },
+            };
+            let is_terminal = matches!(
+                request,
+                DaemonRequest::Stop
+                    | DaemonRequest::StartListen { .. }
+                    | DaemonRequest::AttuneSession { .. }
+            );
+            if let Err(error) = self.dispatch_request(request, &mut write_half).await {
                 let _ = write_json_line(
                     &mut write_half,
                     &DaemonResponse::Error {
@@ -321,23 +342,13 @@ impl DaemonHost {
                 .await;
                 return;
             }
-        };
-        if let Err(error) = self.dispatch_request(request, &mut write_half).await {
-            let _ = write_json_line(
-                &mut write_half,
-                &DaemonResponse::Error {
-                    message: format!("{error:#}"),
-                },
-            )
-            .await;
+            if is_terminal {
+                return;
+            }
         }
     }
 
-    async fn dispatch_request<W>(
-        self: Arc<Self>,
-        request: DaemonRequest,
-        writer: &mut W,
-    ) -> Result<()>
+    async fn dispatch_request<W>(&self, request: DaemonRequest, writer: &mut W) -> Result<()>
     where
         W: AsyncWrite + Unpin,
     {

@@ -7,18 +7,18 @@ use super::daemon_transport::LocalStream;
 use super::daemon_transport::connect_local;
 use super::daemon_transport::read_json_line;
 use super::daemon_transport::write_json_line;
+use super::detached_process::spawn_detached_daemon;
 use super::idle_shutdown_tracker::DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES;
 use super::session_event::SessionEvent;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::transcribe::TranscribeOutput;
-use crate::paths::APP_CACHE_ENV_VAR;
 use crate::paths::APP_HOME_ENV_VAR;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use eyre::Result;
 use eyre::bail;
 use eyre::eyre;
-use std::process::Stdio;
+use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationToken;
@@ -108,10 +108,27 @@ impl DaemonClient {
         cache_home: &CacheHome,
         idle_timeout_minutes: u32,
     ) -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        Self::connect_or_start_with_executable(&exe, app_home, cache_home, idle_timeout_minutes)
+            .await
+    }
+
+    /// Connect to a running daemon or spawn `executable` as a detached background daemon and
+    /// wait until it accepts local IPC connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning or connecting to the daemon fails before readiness timeout.
+    pub async fn connect_or_start_with_executable(
+        executable: &Path,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        idle_timeout_minutes: u32,
+    ) -> Result<Self> {
         if let Some(client) = Self::connect_if_running(app_home).await? {
             return Ok(client);
         }
-        spawn_detached_daemon(app_home, cache_home, idle_timeout_minutes)?;
+        spawn_detached_daemon(executable, app_home, cache_home, idle_timeout_minutes)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Some(client) = Self::connect_if_running(app_home).await? {
@@ -443,33 +460,4 @@ impl DaemonClient {
             }
         }
     }
-}
-
-fn spawn_detached_daemon(
-    app_home: &AppHome,
-    cache_home: &CacheHome,
-    idle_timeout_minutes: u32,
-) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args([
-        "daemon",
-        "start",
-        "--idle-timeout-minutes",
-        &idle_timeout_minutes.to_string(),
-    ])
-    .env(APP_HOME_ENV_VAR, app_home.as_os_str())
-    .env(APP_CACHE_ENV_VAR, cache_home.as_os_str())
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let _ = cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
-    let _child = cmd.spawn()?;
-    Ok(())
 }

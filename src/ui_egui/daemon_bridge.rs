@@ -47,18 +47,20 @@ impl std::fmt::Debug for StudioDaemonBridge {
 impl StudioDaemonBridge {
     /// Start an in-process resident daemon for Studio, or attach to an already-running external daemon.
     ///
-    /// When `capture_enabled` is `false` (headless smoke checks) or daemon mode is disabled via
+    /// When `headless` is `true` (bounded virtual-viewport checks) or daemon mode is disabled via
     /// environment variable, returns an inert bridge with no background threads.
+    /// Note that `--no-capture` disables live microphone capture only; Studio still hosts or
+    /// attaches to the resident daemon so CLI/CTMP jobs appear in the Backlog view.
     #[must_use]
     pub fn start_or_attach(
         app_home: &AppHome,
         cache_home: &CacheHome,
         idle_timeout_minutes: u32,
         ctx: Context,
-        capture_enabled: bool,
+        headless: bool,
     ) -> Self {
         let idle_default = DaemonStatusReport::not_running(idle_timeout_minutes);
-        if !capture_enabled || DaemonClient::is_daemon_disabled() {
+        if headless || DaemonClient::is_daemon_disabled() {
             return Self {
                 in_process: None,
                 external_status: Arc::new(Mutex::new(idle_default)),
@@ -287,4 +289,48 @@ fn spawn_external_poller(
             }
         })
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_bridge_is_inert_while_windowed_bridge_hosts_daemon() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().join("app"));
+        let cache_home = CacheHome(root.path().join("cache"));
+        let ctx = Context::default();
+
+        // Headless virtual-viewport mode must stay inert and never bind a daemon lock.
+        let headless_bridge =
+            StudioDaemonBridge::start_or_attach(&app_home, &cache_home, 15, ctx.clone(), true);
+        assert!(headless_bridge.in_process_host().is_none());
+        assert!(!headless_bridge.status_snapshot().running);
+
+        // Windowed mode (including `gui --no-capture`) hosts the resident daemon with studio_windows == 1.
+        let mut windowed_bridge =
+            StudioDaemonBridge::start_or_attach(&app_home, &cache_home, 15, ctx, false);
+        assert!(windowed_bridge.in_process_host().is_some());
+        let status = windowed_bridge.status_snapshot();
+        assert!(status.running);
+        assert_eq!(status.studio_windows, 1);
+
+        // External CLI clients immediately discover the Studio-hosted daemon over local IPC.
+        let discovered = DaemonClient::block_on({
+            let home = app_home.clone();
+            async move {
+                let Some(mut client) = DaemonClient::connect_if_running(&home).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(client.status().await?))
+            }
+        })?
+        .expect("CLI client should connect to Studio's in-process daemon");
+        assert!(discovered.running);
+        assert_eq!(discovered.studio_windows, 1);
+
+        windowed_bridge.shutdown();
+        Ok(())
+    }
 }

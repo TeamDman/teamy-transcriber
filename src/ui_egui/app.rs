@@ -111,9 +111,7 @@ pub(crate) fn run_with_capture(
     capture_enabled: bool,
 ) -> eyre::Result<()> {
     win32_window::detach_standalone_studio_console();
-    if capture_enabled
-        && let Ok(Some(true)) = DaemonClient::try_focus_running_studio_blocking(app_home)
-    {
+    if let Ok(Some(true)) = DaemonClient::try_focus_running_studio_blocking(app_home) {
         tracing::info!("Focused running Teamy Transcriber Studio window via resident daemon");
         return Ok(());
     }
@@ -258,7 +256,7 @@ impl StudioApp {
             &cache_home,
             settings.model_idle_unload_minutes,
             cc.egui_ctx.clone(),
-            capture_enabled,
+            false,
         );
         let mut session = match daemon.in_process_host() {
             Some(host) => SessionController::with_daemon(app_home.clone(), cache_home, cuda, host),
