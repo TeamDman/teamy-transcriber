@@ -11,12 +11,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
-pub(super) struct BatchFile {
-    pub(super) source: PathBuf,
-    pub(super) output: PathBuf,
+pub(crate) struct BatchFile {
+    pub(crate) source: PathBuf,
+    pub(crate) output: PathBuf,
 }
 
-pub(super) fn canonical_source(source: &str) -> Result<PathBuf> {
+pub(crate) fn canonical_source(source: &str) -> Result<PathBuf> {
     let path = Path::new(source).canonicalize().wrap_err_with(|| {
         format!("source file is unavailable: {source}; no recording was created for this file")
     })?;
@@ -38,7 +38,7 @@ fn path_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub(super) fn plan(sources: &[String]) -> Result<Vec<BatchFile>> {
+pub(crate) fn plan(sources: &[String]) -> Result<Vec<BatchFile>> {
     let mut destinations = HashSet::new();
     sources
         .iter()
@@ -81,7 +81,7 @@ pub(super) fn plan(sources: &[String]) -> Result<Vec<BatchFile>> {
         .collect()
 }
 
-pub(super) fn canonical_parent(path: &Path) -> Result<PathBuf> {
+pub(crate) fn canonical_parent(path: &Path) -> Result<PathBuf> {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
@@ -89,7 +89,7 @@ pub(super) fn canonical_parent(path: &Path) -> Result<PathBuf> {
         .wrap_err("output parent directory is unavailable")
 }
 
-pub(super) fn publish_new(
+pub(crate) fn publish_new(
     output: &Path,
     text: &str,
     cancellation: &CancellationScope,

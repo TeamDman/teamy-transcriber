@@ -6,6 +6,7 @@ pub mod cli;
 pub mod console_log_buffer;
 #[cfg(feature = "ctmp-provider")]
 mod ctmp_provider;
+pub mod daemon;
 pub mod domain;
 mod dot_bridge;
 mod dot_message;

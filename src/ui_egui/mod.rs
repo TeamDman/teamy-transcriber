@@ -7,6 +7,7 @@ pub mod audio_player;
 pub mod command_palette;
 pub mod control_bar;
 pub mod control_bar_state;
+pub mod daemon_bridge;
 mod dot_delivery;
 pub mod dot_delivery_cursor;
 pub mod fonts;

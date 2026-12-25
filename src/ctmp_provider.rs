@@ -1,4 +1,7 @@
 use crate::cli::Cli;
+use crate::cli::daemon::backlog::DaemonBacklogArgs;
+use crate::cli::daemon::status::DaemonStatusArgs;
+use crate::cli::daemon::stop::DaemonStopArgs;
 use crate::cli::document::list::DocumentListArgs;
 use crate::cli::document::show::DocumentShowArgs;
 use crate::cli::dot_bridge::request_share::DotBridgeRequestShareArgs;
@@ -247,6 +250,15 @@ async fn invoke(
             let service = (AppHome::resolve()?, CacheHome::resolve()?);
             invoke_op::<TranscribeArgs>(json, &service, &token, &events).await?;
         }
+        ["teamy-transcriber", "daemon", "status"] => {
+            invoke_op::<DaemonStatusArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "daemon", "backlog"] => {
+            invoke_op::<DaemonBacklogArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "daemon", "stop"] => {
+            invoke_op::<DaemonStopArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
         _ => return Err(eyre!("unsupported operation for this CTMP provider")),
     }
     on_disconnect.0 = None;
@@ -331,6 +343,9 @@ mod tests {
             "utterances",
             "listen",
             "transcribe",
+            "daemon status",
+            "daemon backlog",
+            "daemon stop",
             "window list",
             "window show",
             "window focus",
@@ -535,6 +550,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "integration test validates every zero-required-arg CTMP command against the exported manifest"
+    )]
     fn all_transcribe_args_and_ctmp_commands_match_manifest_and_decode_minimal_payloads()
     -> Result<()> {
         use crate::cli::playback::transcribe::PlaybackTranscribeArgs;
@@ -632,6 +651,17 @@ mod tests {
         )?;
         check_empty::<ModelShowArgs>(descriptor, &["teamy-transcriber", "model", "show"], false)?;
         check_empty::<TranscribeArgs>(descriptor, &["teamy-transcriber", "transcribe"], false)?;
+        check_empty::<DaemonStatusArgs>(
+            descriptor,
+            &["teamy-transcriber", "daemon", "status"],
+            false,
+        )?;
+        check_empty::<DaemonBacklogArgs>(
+            descriptor,
+            &["teamy-transcriber", "daemon", "backlog"],
+            false,
+        )?;
+        check_empty::<DaemonStopArgs>(descriptor, &["teamy-transcriber", "daemon", "stop"], false)?;
 
         let playback: PlaybackTranscribeArgs = facet_json::from_str("{}")?;
         assert_eq!(playback.device_id, None);

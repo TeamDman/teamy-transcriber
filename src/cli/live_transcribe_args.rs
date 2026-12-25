@@ -3,6 +3,10 @@ use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
 use crate::cli::output::CliOutput;
 use crate::cli::positive_milliseconds::PositiveMilliseconds;
+use crate::daemon::DaemonClient;
+use crate::daemon::DaemonRequest;
+use crate::daemon::MicSessionKind;
+use crate::daemon::SessionEvent;
 use crate::live_microphone::CaptureInput;
 use crate::live_microphone::LiveTranscriptionOptions;
 use crate::live_microphone::Recognition;
@@ -26,6 +30,7 @@ use figue as args;
 use std::path::PathBuf;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
+use teamy_cancellation::CancellationToken;
 
 #[derive(Facet, Arbitrary, Debug, Default, PartialEq)]
 pub(crate) struct LiveTranscribeArgs {
@@ -59,6 +64,10 @@ pub(crate) struct LiveTranscribeArgs {
     #[facet(args::named, default)]
     #[arbitrary(default)]
     pub save: bool,
+    /// Bypass the resident shared-model daemon and capture directly in this process.
+    #[facet(args::named, default)]
+    #[arbitrary(default)]
+    pub no_daemon: bool,
 }
 
 impl LiveTranscribeArgs {
@@ -111,12 +120,28 @@ impl LiveTranscribeArgs {
         let elapsed_duration_warn_threshold =
             duration.map(|duration| duration.saturating_add(Duration::from_mins(1)));
         let chunk_ms = self.chunk_duration_ms.unwrap_or_default();
-        let model = self.model_dir.map_or_else(
+        let model = self.model_dir.as_ref().map_or_else(
             || WhisperModelDir::resolve(app_home, cache_home),
             |path| Ok(WhisperModelDir::from(PathBuf::from(path))),
         )?;
         if recognition.includes_words() {
             validate_prepared(&model)?;
+        }
+        if !self.no_daemon
+            && devices.len() == 1
+            && devices[0].0 == LiveAudioSource::Microphone
+            && self.try_via_daemon(
+                app_home,
+                cache_home,
+                cancellation,
+                devices[0].1.clone(),
+                chunk_ms.get(),
+                inactivity,
+                output,
+            )?
+        {
+            tracing::info!("Daemon microphone session stopped cleanly.");
+            return Ok(CliOutput::none(elapsed_duration_warn_threshold));
         }
         let store = RecordingStore::new(app_home.as_ref());
         let source_names = match devices.as_slice() {
@@ -171,6 +196,110 @@ impl LiveTranscribeArgs {
         tracing::info!("Capture stopped; all queued transcription drained.");
         Ok(CliOutput::none(elapsed_duration_warn_threshold))
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "daemon live listen routing keeps homes, cancellation, endpoint ID, chunk/inactivity settings, and output writer explicit"
+    )]
+    fn try_via_daemon(
+        &self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        cancellation: &CancellationScope,
+        device_id: Option<String>,
+        chunk_duration_ms: u64,
+        inactivity: Option<Duration>,
+        output: &mut (dyn std::io::Write + Send),
+    ) -> Result<bool> {
+        if DaemonClient::is_daemon_disabled() {
+            return Ok(false);
+        }
+        let request = DaemonRequest::StartListen {
+            device_id,
+            mode: self.mode,
+            duration_ms: self.duration_ms.map(PositiveMilliseconds::get),
+            chunk_duration_ms,
+            model_dir: self.model_dir.clone(),
+            phone_model_dir: self.phone_model_dir.clone(),
+            inactivity_ms: inactivity
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+            keep_recording: self.keep_recording,
+            transcript_file: self.transcript_file.clone(),
+            save: self.save,
+            label: "CLI/CTMP listen".to_owned(),
+            kind: MicSessionKind::CliListen,
+        };
+        let mode = self.mode;
+        let app_home = app_home.clone();
+        let cache_home = cache_home.clone();
+        let cancellation_clone = cancellation.clone();
+        let routed = DaemonClient::block_on(async move {
+            let Some(mut client) =
+                DaemonClient::connect_for_workload(&app_home, &cache_home).await?
+            else {
+                return Ok(false);
+            };
+            let token = CancellationToken::new();
+            let watcher_token = token.clone();
+            let scope_cancel = cancellation_clone.clone();
+            let watcher = tokio::spawn(async move {
+                scope_cancel.cancelled().await;
+                watcher_token.request_cancel("live listen caller cancelled");
+            });
+            let stream_result = client
+                .stream_listen(request, &token, |event| {
+                    write_daemon_session_event(mode, event, output)
+                })
+                .await;
+            watcher.abort();
+            stream_result?;
+            Ok(true)
+        })?;
+        if routed && cancellation.is_cancelled() {
+            cancellation.bail_if_cancelled()?;
+        }
+        Ok(routed)
+    }
+}
+
+fn write_daemon_session_event(
+    mode: LiveTranscribeMode,
+    event: SessionEvent,
+    output: &mut dyn std::io::Write,
+) -> Result<()> {
+    match event {
+        SessionEvent::Utterance { text, phonemes, .. } => {
+            match mode {
+                LiveTranscribeMode::Words => {
+                    if !text.is_empty() {
+                        writeln!(output, "{text}")?;
+                    }
+                }
+                LiveTranscribeMode::Phonemes => {
+                    if let Some(ipa) = phonemes {
+                        writeln!(output, "{ipa}")?;
+                    } else if !text.is_empty() {
+                        writeln!(output, "{text}")?;
+                    }
+                }
+                LiveTranscribeMode::WordsAndPhonemes => {
+                    if let Some(ipa) = phonemes {
+                        writeln!(output, "[IPA] {ipa}")?;
+                    }
+                    if !text.is_empty() {
+                        writeln!(output, "{text}")?;
+                    }
+                }
+            }
+            output.flush()?;
+        }
+        SessionEvent::Status { message, .. } if message == "..." => {
+            writeln!(output, "...")?;
+            output.flush()?;
+        }
+        SessionEvent::Status { .. } | SessionEvent::Ended { .. } => {}
+    }
+    Ok(())
 }
 
 fn clean_speaker_label(raw: &str, default: &str) -> String {

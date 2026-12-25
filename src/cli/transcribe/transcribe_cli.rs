@@ -11,6 +11,7 @@ use crate::cli::output::CliOutputValue;
 use crate::cli::output::OutputFormat;
 use crate::cli::output::write_facet;
 use crate::cli::recording::create::RecordingKind;
+use crate::daemon::DaemonClient;
 use crate::domain::AppState;
 use crate::domain::Command;
 use crate::domain::RecordingId;
@@ -45,11 +46,16 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
+use teamy_cancellation::CancellationToken;
 use teamy_whisper_native::CudaDeviceIndex;
 use tokio::task::spawn_blocking;
 
 /// Import, prepare and transcribe media; remove intermediate work after successful output.
-#[derive(Facet, Arbitrary, Debug, PartialEq)]
+#[derive(Clone, Facet, Arbitrary, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI arguments map directly to independent user-facing flags"
+)]
 pub struct TranscribeArgs {
     /// Audio/video files. With multiple inputs, write one sidecar per file. Omit with --resume.
     #[facet(args::positional, default)]
@@ -84,6 +90,10 @@ pub struct TranscribeArgs {
     /// Maximum generated tokens per clip (default 448).
     #[facet(args::named)]
     pub max_decode_tokens: Option<DecodeTokenLimit>,
+    /// Bypass the resident shared-model daemon and run inference directly in this process.
+    #[facet(args::named, default)]
+    #[arbitrary(default)]
+    pub no_daemon: bool,
 }
 
 cloud_terrastodon_registry::register_thing!(TranscribeArgs);
@@ -120,6 +130,12 @@ impl ProviderOperation for TranscribeArgs {
         Box::pin(async move {
             let app_home = service.0.clone();
             let cache_home = service.1.clone();
+            if let Some(output) = self
+                .try_via_daemon_async(&app_home, &cache_home, false, scope)
+                .await?
+            {
+                return Ok(output);
+            }
             let scope = scope.clone();
             spawn_blocking(move || {
                 scope.with_scope(|blocking_scope| {
@@ -210,6 +226,86 @@ impl TranscribeArgs {
         Ok(())
     }
 
+    fn validate_models_ready(&self, app_home: &AppHome, cache_home: &CacheHome) -> Result<()> {
+        if self.phonemes {
+            let _ = PhoneModelDir::resolve(app_home, self.phone_model_dir.as_deref())?;
+            return Ok(());
+        }
+        let model_dir = self.model_dir.as_ref().map_or_else(
+            || WhisperModelDir::resolve(app_home, cache_home).map(PathBuf::from),
+            |path| Ok(PathBuf::from(path)),
+        )?;
+        inspect_model_dir(&model_dir).wrap_err(
+            "model validation: run teamy-transcriber model prepare or supply --model-dir",
+        )?;
+        Ok(())
+    }
+
+    async fn try_via_daemon_async(
+        &self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        allow_batch_sidecars: bool,
+        cancellation: &CancellationScope,
+    ) -> Result<Option<TranscribeOutput>> {
+        if self.no_daemon || DaemonClient::is_daemon_disabled() {
+            return Ok(None);
+        }
+        self.validate_options()?;
+        if self.sources.len() > 1 {
+            ensure!(
+                self.output.is_none(),
+                "--output only accepts one input or --resume; batch outputs are named automatically"
+            );
+        }
+        let client = if let Some(running) = DaemonClient::connect_if_running(app_home).await? {
+            Some(running)
+        } else if DaemonClient::should_autostart(app_home) {
+            // Confirm local model paths exist before auto-starting a background daemon.
+            if self.validate_models_ready(app_home, cache_home).is_err() {
+                return Ok(None);
+            }
+            DaemonClient::connect_for_workload(app_home, cache_home).await?
+        } else {
+            None
+        };
+        let Some(mut client) = client else {
+            return Ok(None);
+        };
+        let token = CancellationToken::new();
+        let watcher_token = token.clone();
+        let scope_cancel = cancellation.clone();
+        let watcher = tokio::spawn(async move {
+            scope_cancel.cancelled().await;
+            watcher_token.request_cancel("transcribe caller cancelled");
+        });
+        let outcome = client
+            .transcribe_files(self.clone(), allow_batch_sidecars, &token)
+            .await;
+        watcher.abort();
+        outcome.map(Some)
+    }
+
+    fn try_via_daemon_blocking(
+        &self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        allow_batch_sidecars: bool,
+        cancellation: &CancellationScope,
+    ) -> Result<Option<TranscribeOutput>> {
+        if self.no_daemon || DaemonClient::is_daemon_disabled() {
+            return Ok(None);
+        }
+        let args = self.clone();
+        let app_home = app_home.clone();
+        let cache_home = cache_home.clone();
+        let cancellation = cancellation.clone();
+        DaemonClient::block_on(async move {
+            args.try_via_daemon_async(&app_home, &cache_home, allow_batch_sidecars, &cancellation)
+                .await
+        })
+    }
+
     /// Execute transcription for CTMP, returning structured results without writing
     /// implicit sidecar files when `--output` is omitted.
     ///
@@ -298,6 +394,11 @@ impl TranscribeArgs {
         cancellation: &CancellationScope,
     ) -> Result<CliOutput> {
         self.validate_options()?;
+        if let Some(daemon_output) =
+            self.try_via_daemon_blocking(app_home, cache_home, true, cancellation)?
+        {
+            return self.format_daemon_cli_output(app_home, daemon_output, cancellation);
+        }
         if self.sources.len() > 1 {
             ensure!(
                 self.output.is_none(),
@@ -365,6 +466,60 @@ impl TranscribeArgs {
         Ok(CliOutput::custom(output, None))
     }
 
+    fn format_daemon_cli_output(
+        &self,
+        app_home: &AppHome,
+        output: TranscribeOutput,
+        cancellation: &CancellationScope,
+    ) -> Result<CliOutput> {
+        if self.sources.len() > 1 {
+            let rows = output
+                .files
+                .into_iter()
+                .map(|file| BatchReport {
+                    source_path: file.source.unwrap_or_default(),
+                    output_path: file
+                        .output_path
+                        .map_or_default(|path| path.display().to_string()),
+                    recording_id: file.recording_id,
+                    no_speech: file.no_speech,
+                    chunk_count: file.segments.len(),
+                    recording_retained: self.keep_recording,
+                })
+                .collect();
+            return Ok(CliOutput::custom(BatchOutput(rows), None));
+        }
+        let file_output = output
+            .files
+            .into_iter()
+            .next()
+            .ok_or_else(|| eyre::eyre!("daemon returned no transcription file results"))?;
+        let recording_id = RecordingId::parse(&file_output.recording_id).unwrap_or_default();
+        let report = TranscribeReport {
+            recording_id: file_output.recording_id.clone(),
+            text: file_output.text.clone(),
+            no_speech: file_output.no_speech,
+            chunk_count: file_output.segments.len(),
+            cleanup_requested: !self.keep_recording,
+            output_path: file_output
+                .output_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        };
+        let cli_output = TranscribeCliOutput {
+            report,
+            file_output,
+            recovery: Recovery {
+                store: RecordingStore::new(app_home.as_ref()),
+                id: recording_id,
+                phonemes: self.phonemes,
+            },
+            cancellation: cancellation.clone(),
+            skip_local_cleanup: true,
+        };
+        Ok(CliOutput::custom(cli_output, None))
+    }
+
     fn run_one(
         &self,
         app_home: &AppHome,
@@ -424,6 +579,7 @@ impl TranscribeArgs {
             file_output,
             recovery,
             cancellation: cancellation.clone(),
+            skip_local_cleanup: false,
         })
     }
 
@@ -690,6 +846,7 @@ struct TranscribeCliOutput {
     file_output: TranscribeFileOutput,
     recovery: Recovery,
     cancellation: CancellationScope,
+    skip_local_cleanup: bool,
 }
 
 impl CliOutputValue for TranscribeCliOutput {
@@ -730,7 +887,7 @@ impl CliOutputValue for TranscribeCliOutput {
         self.cancellation
             .bail_if_cancelled()
             .map_err(|error| self.recovery.error("cleanup cancelled", error.into()))?;
-        if self.report.cleanup_requested {
+        if self.report.cleanup_requested && !self.skip_local_cleanup {
             let directory = self
                 .recovery
                 .checked_directory()
@@ -746,7 +903,6 @@ mod tests {
     use super::*;
     use crate::domain::AssetKind;
     use std::io::ErrorKind;
-    use teamy_cancellation::CancellationToken;
 
     struct BrokenPipe;
     impl Write for BrokenPipe {
@@ -794,6 +950,7 @@ mod tests {
                     phonemes: false,
                 },
                 cancellation,
+                skip_local_cleanup: false,
             },
             None, /* Media duration and inference work are unbounded. */
         );
@@ -945,6 +1102,7 @@ mod tests {
             keep_recording: false,
             no_vad: false,
             max_decode_tokens: None,
+            no_daemon: false,
         };
         assert_eq!(args.subspace(), TranscribeSubspace::ReadOnly);
 

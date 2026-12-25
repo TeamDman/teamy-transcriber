@@ -10,13 +10,13 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-pub(super) struct TranscriptFile {
+pub(crate) struct TranscriptFile {
     path: PathBuf,
     file: File,
 }
 
 impl TranscriptFile {
-    pub(super) fn create(path: &Path) -> Result<Self> {
+    pub(crate) fn create(path: &Path) -> Result<Self> {
         let file = File::create_new(path)
             .wrap_err_with(|| format!("could not create new transcript {}", path.display()))?;
         Ok(Self {
@@ -25,7 +25,7 @@ impl TranscriptFile {
         })
     }
 
-    pub(super) fn write_entry(
+    pub(crate) fn write_entry(
         &mut self,
         started_at: DateTime<Utc>,
         speaker: Option<TranscriptSpeaker>,

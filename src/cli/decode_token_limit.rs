@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 pub struct DecodeTokenLimit(NonZeroUsize);
 
 impl DecodeTokenLimit {
-    pub(super) const fn get(self) -> usize {
+    pub(crate) const fn get(self) -> usize {
         self.0.get()
     }
 }

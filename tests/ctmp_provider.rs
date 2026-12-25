@@ -15,6 +15,7 @@ use std::time::Duration;
 use teamy_transcriber::cli::dot_bridge::request_share::DotBridgeRequestShareArgs;
 use teamy_transcriber::cli::dot_bridge::status::DotBridgeStatus;
 use teamy_transcriber::cli::dot_bridge::status::DotBridgeStatusArgs;
+use teamy_transcriber::daemon::DaemonStatusReport;
 
 async fn invoke_single_item(
     client: &CtmpClient,
@@ -150,6 +151,97 @@ async fn binary_exports_and_serves_a_read_only_v3_operation() -> Result<()> {
         assert_eq!(std::fs::read_dir(&home.0)?.count(), 1);
         drop(client);
         child.kill().await?;
+        Ok::<(), eyre::Report>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn daemon_cli_start_serves_status_backlog_and_stops_over_ctmp() -> Result<()> {
+    let exe = env!("CARGO_BIN_EXE_teamy-transcriber");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir()?;
+        let app_home = root.path().join("app");
+        let cache_home = root.path().join("cache");
+        std::fs::create_dir_all(&app_home)?;
+        std::fs::create_dir_all(&cache_home)?;
+
+        let mut ctmp = tokio::process::Command::new(exe)
+            .env("TEAMY_TRANSCRIBER_HOME_DIR", &app_home)
+            .env("TEAMY_TRANSCRIBER_CACHE_DIR", &cache_home)
+            .arg("--ctmp-serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let link = StreamLink::new(ctmp.stdout.take().unwrap(), ctmp.stdin.take().unwrap());
+        let client = initiator_on(link)
+            .establish::<CtmpClient>()
+            .await
+            .map_err(|e| eyre!("Vox: {e:?}"))?;
+
+        let initial_json = invoke_single_item(
+            &client,
+            &["teamy-transcriber", "daemon", "status"],
+            r"{}".into(),
+        )
+        .await?;
+        let initial_status: DaemonStatusReport = facet_json::from_str(&initial_json)?;
+        assert!(!initial_status.running);
+
+        let mut daemon = tokio::process::Command::new(exe)
+            .env("TEAMY_TRANSCRIBER_HOME_DIR", &app_home)
+            .env("TEAMY_TRANSCRIBER_CACHE_DIR", &cache_home)
+            .args(["daemon", "start", "--idle-timeout-minutes", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let mut ready_status = None;
+        for _ in 0..80 {
+            let status_json = invoke_single_item(
+                &client,
+                &["teamy-transcriber", "daemon", "status"],
+                r"{}".into(),
+            )
+            .await?;
+            let status: DaemonStatusReport = facet_json::from_str(&status_json)?;
+            if status.running {
+                ready_status = Some(status);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let status =
+            ready_status.ok_or_else(|| eyre!("daemon did not become reachable in time"))?;
+        assert!(status.running);
+        assert_eq!(status.pid, daemon.id());
+        assert_eq!(status.idle_timeout_minutes, 0);
+        assert!(status.endpoint.is_some());
+
+        let backlog_json = invoke_single_item(
+            &client,
+            &["teamy-transcriber", "daemon", "backlog"],
+            r"{}".into(),
+        )
+        .await?;
+        assert_eq!(backlog_json, "[]");
+
+        let stop_json = invoke_single_item(
+            &client,
+            &["teamy-transcriber", "daemon", "stop"],
+            r"{}".into(),
+        )
+        .await?;
+        assert!(stop_json.contains("shutdown"));
+
+        let exit_status = daemon.wait().await?;
+        assert!(exit_status.success());
+
+        drop(client);
+        ctmp.kill().await?;
         Ok::<(), eyre::Report>(())
     })
     .await?

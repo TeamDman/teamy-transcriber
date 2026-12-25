@@ -1,0 +1,475 @@
+use super::backlog_entry::BacklogEntry;
+use super::daemon_endpoint::DaemonEndpoint;
+use super::daemon_request::DaemonRequest;
+use super::daemon_response::DaemonResponse;
+use super::daemon_status_report::DaemonStatusReport;
+use super::daemon_transport::LocalStream;
+use super::daemon_transport::connect_local;
+use super::daemon_transport::read_json_line;
+use super::daemon_transport::write_json_line;
+use super::idle_shutdown_tracker::DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES;
+use super::session_event::SessionEvent;
+use crate::cli::transcribe::TranscribeArgs;
+use crate::cli::transcribe::TranscribeOutput;
+use crate::paths::APP_CACHE_ENV_VAR;
+use crate::paths::APP_HOME_ENV_VAR;
+use crate::paths::AppHome;
+use crate::paths::CacheHome;
+use eyre::Result;
+use eyre::bail;
+use eyre::eyre;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
+use teamy_cancellation::CancellationToken;
+use tokio::io::BufReader;
+use tokio::io::ReadHalf;
+use tokio::io::WriteHalf;
+
+/// Environment variable that forces direct standalone execution without contacting a daemon.
+pub const NO_DAEMON_ENV_VAR: &str = "TEAMY_TRANSCRIBER_NO_DAEMON";
+/// Environment variable that explicitly enables daemon auto-start even for custom app homes.
+pub const AUTOSTART_DAEMON_ENV_VAR: &str = "TEAMY_TRANSCRIBER_AUTOSTART_DAEMON";
+
+/// Local IPC client for communicating with a resident [`super::DaemonHost`].
+pub struct DaemonClient {
+    reader: BufReader<ReadHalf<LocalStream>>,
+    writer: WriteHalf<LocalStream>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient").finish_non_exhaustive()
+    }
+}
+
+impl DaemonClient {
+    /// Whether daemon usage has been explicitly disabled by environment variable.
+    #[must_use]
+    pub fn is_daemon_disabled() -> bool {
+        std::env::var(NO_DAEMON_ENV_VAR)
+            .is_ok_and(|val| matches!(val.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    }
+
+    /// Whether auto-starting a background daemon is appropriate for `app_home`.
+    ///
+    /// Returns `true` for normal user homes (where `TEAMY_TRANSCRIBER_HOME_DIR` is not
+    /// overridden and `app_home` is not inside the system temp directory) or when
+    /// `TEAMY_TRANSCRIBER_AUTOSTART_DAEMON=1`.
+    #[must_use]
+    pub fn should_autostart(app_home: &AppHome) -> bool {
+        if Self::is_daemon_disabled() {
+            return false;
+        }
+        if std::env::var(AUTOSTART_DAEMON_ENV_VAR)
+            .is_ok_and(|val| matches!(val.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        {
+            return true;
+        }
+        if std::env::var_os(APP_HOME_ENV_VAR).is_some() {
+            return false;
+        }
+        !app_home.as_ref().starts_with(std::env::temp_dir())
+    }
+
+    /// Connect to an already-running daemon for `app_home`, returning `Ok(None)` when absent.
+    ///
+    /// Automatically cleans up stale endpoint descriptors whose daemon no longer holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if the endpoint file exists and is unreadable/malformed.
+    pub async fn connect_if_running(app_home: &AppHome) -> Result<Option<Self>> {
+        if Self::is_daemon_disabled() {
+            return Ok(None);
+        }
+        let Some(endpoint) = DaemonEndpoint::load(app_home)? else {
+            return Ok(None);
+        };
+        if let Ok(stream) = connect_local(&endpoint.address).await {
+            let (read_half, write_half) = tokio::io::split(stream);
+            Ok(Some(Self {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+            }))
+        } else {
+            DaemonEndpoint::remove_if_stale(app_home);
+            Ok(None)
+        }
+    }
+
+    /// Connect to a running daemon or spawn a detached background daemon and wait until ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning or connecting to the daemon fails before readiness timeout.
+    pub async fn connect_or_start(
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        idle_timeout_minutes: u32,
+    ) -> Result<Self> {
+        if let Some(client) = Self::connect_if_running(app_home).await? {
+            return Ok(client);
+        }
+        spawn_detached_daemon(app_home, cache_home, idle_timeout_minutes)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(client) = Self::connect_if_running(app_home).await? {
+                return Ok(client);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        bail!("timed out waiting for resident teamy-transcriber daemon to accept IPC connections");
+    }
+
+    /// Query daemon status, shared model residency, active mic leases, sessions, and backlog depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure or unexpected response framing.
+    pub async fn status(&mut self) -> Result<DaemonStatusReport> {
+        match self.request_once(&DaemonRequest::Status).await? {
+            DaemonResponse::Status { report } => Ok(report),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon status response: {other:?}")),
+        }
+    }
+
+    /// Query the live transcription priority backlog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure or unexpected response framing.
+    pub async fn backlog(&mut self) -> Result<Vec<BacklogEntry>> {
+        match self.request_once(&DaemonRequest::Backlog).await? {
+            DaemonResponse::Backlog { entries } => Ok(entries),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon backlog response: {other:?}")),
+        }
+    }
+
+    /// Ask the running daemon to shut down gracefully.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure or unexpected response framing.
+    pub async fn stop(&mut self) -> Result<String> {
+        match self.request_once(&DaemonRequest::Stop).await? {
+            DaemonResponse::Ack { message } => Ok(message),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon stop response: {other:?}")),
+        }
+    }
+
+    /// Ask the running daemon to focus an open Studio window (or report that none is open).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure or unexpected response framing.
+    pub async fn open_or_focus_studio(&mut self) -> Result<(bool, String)> {
+        match self.request_once(&DaemonRequest::OpenOrFocusStudio).await? {
+            DaemonResponse::StudioWindowAction {
+                opened_or_focused,
+                message,
+            } => Ok((opened_or_focused, message)),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon focus response: {other:?}")),
+        }
+    }
+
+    /// Register a Studio window with an externally running daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure.
+    pub async fn register_studio_window(&mut self) -> Result<()> {
+        match self
+            .request_once(&DaemonRequest::RegisterStudioWindow)
+            .await?
+        {
+            DaemonResponse::Ack { .. } => Ok(()),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!(
+                "unexpected daemon register-window response: {other:?}"
+            )),
+        }
+    }
+
+    /// Unregister a Studio window from an externally running daemon and read its close policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure.
+    pub async fn unregister_studio_window(
+        &mut self,
+    ) -> Result<super::window_close_decision::WindowCloseDecision> {
+        match self
+            .request_once(&DaemonRequest::UnregisterStudioWindow)
+            .await?
+        {
+            DaemonResponse::WindowClosePolicy { decision } => Ok(decision),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!(
+                "unexpected daemon unregister-window response: {other:?}"
+            )),
+        }
+    }
+
+    /// Run file transcription through the daemon's priority scheduler and shared model host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure, cancellation, or remote transcription failure.
+    pub async fn transcribe_files(
+        &mut self,
+        args: TranscribeArgs,
+        allow_batch_sidecars: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<TranscribeOutput> {
+        write_json_line(
+            &mut self.writer,
+            &DaemonRequest::TranscribeFiles {
+                args,
+                allow_batch_sidecars,
+            },
+        )
+        .await?;
+        let response = tokio::select! {
+            () = cancellation.cancelled() => return Err(eyre!("transcription cancelled")),
+            frame = read_json_line::<_, DaemonResponse>(&mut self.reader) => frame?,
+        };
+        match response {
+            Some(DaemonResponse::TranscribeResult { output }) => Ok(output),
+            Some(DaemonResponse::Error { message }) => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon transcribe response: {other:?}")),
+        }
+    }
+
+    /// Stream live microphone utterances from a daemon-leased session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure or remote session failure.
+    pub async fn stream_listen<F>(
+        &mut self,
+        request: DaemonRequest,
+        cancellation: &CancellationToken,
+        mut on_event: F,
+    ) -> Result<Option<String>>
+    where
+        F: FnMut(SessionEvent) -> Result<()>,
+    {
+        write_json_line(&mut self.writer, &request).await?;
+        let mut session_id = None;
+        loop {
+            let frame = tokio::select! {
+                () = cancellation.cancelled() => break,
+                next = read_json_line::<_, DaemonResponse>(&mut self.reader) => next?,
+            };
+            match frame {
+                Some(DaemonResponse::SessionStarted { session_id: id }) => {
+                    session_id = Some(id);
+                }
+                Some(DaemonResponse::SessionEvent { event }) => {
+                    on_event(event)?;
+                }
+                Some(DaemonResponse::StreamCompleted) | None => break,
+                Some(DaemonResponse::Error { message }) => return Err(eyre!("{message}")),
+                Some(other) => return Err(eyre!("unexpected daemon listen frame: {other:?}")),
+            }
+        }
+        Ok(session_id)
+    }
+
+    /// Attune to an already-active daemon session's live event stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session does not exist or IPC fails.
+    pub async fn attune_session<F>(
+        &mut self,
+        session_id: &str,
+        cancellation: &CancellationToken,
+        mut on_event: F,
+    ) -> Result<()>
+    where
+        F: FnMut(SessionEvent) -> Result<()>,
+    {
+        write_json_line(
+            &mut self.writer,
+            &DaemonRequest::AttuneSession {
+                session_id: session_id.to_owned(),
+            },
+        )
+        .await?;
+        loop {
+            let frame = tokio::select! {
+                () = cancellation.cancelled() => break,
+                next = read_json_line::<_, DaemonResponse>(&mut self.reader) => next?,
+            };
+            match frame {
+                Some(DaemonResponse::SessionStarted { .. }) => {}
+                Some(DaemonResponse::SessionEvent { event }) => {
+                    let ended = matches!(event, SessionEvent::Ended { .. });
+                    on_event(event)?;
+                    if ended {
+                        break;
+                    }
+                }
+                Some(DaemonResponse::StreamCompleted) | None => break,
+                Some(DaemonResponse::Error { message }) => return Err(eyre!("{message}")),
+                Some(other) => return Err(eyre!("unexpected daemon attune frame: {other:?}")),
+            }
+        }
+        Ok(())
+    }
+
+    async fn request_once(&mut self, request: &DaemonRequest) -> Result<DaemonResponse> {
+        write_json_line(&mut self.writer, request).await?;
+        read_json_line::<_, DaemonResponse>(&mut self.reader)
+            .await?
+            .ok_or_else(|| eyre::eyre!("daemon closed IPC connection without responding"))
+    }
+
+    /// Connect (or auto-start when appropriate) using a temporary single-thread Tokio runtime
+    /// from synchronous callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the temporary runtime cannot be created.
+    pub fn try_focus_running_studio_blocking(app_home: &AppHome) -> Result<Option<bool>> {
+        if Self::is_daemon_disabled() {
+            return Ok(None);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let Some(mut client) = Self::connect_if_running(app_home).await? else {
+                return Ok(None);
+            };
+            let (focused, _) = client.open_or_focus_studio().await?;
+            Ok(Some(focused))
+        })
+    }
+
+    /// Synchronously query status + backlog from an external running daemon (for UI background polling).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the runtime cannot be initialized or IPC fails.
+    pub fn poll_snapshot_blocking(
+        app_home: &AppHome,
+    ) -> Result<Option<(DaemonStatusReport, Vec<BacklogEntry>)>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let Some(mut status_client) = Self::connect_if_running(app_home).await? else {
+                return Ok(None);
+            };
+            let status = status_client.status().await?;
+            let backlog =
+                if let Some(mut backlog_client) = Self::connect_if_running(app_home).await? {
+                    backlog_client.backlog().await?
+                } else {
+                    Vec::new()
+                };
+            Ok(Some((status, backlog)))
+        })
+    }
+
+    /// Run an async daemon IPC future safely from synchronous code, even when called
+    /// inside an active Tokio runtime thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the temporary runtime cannot be created or the future returns an error.
+    pub fn block_on<F, T>(future: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send,
+        T: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        runtime.block_on(future)
+                    })
+                    .join()
+                    .map_err(|_panicked| eyre!("daemon IPC bridge thread panicked"))?
+            })
+        } else {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(future)
+        }
+    }
+
+    /// Connect to a running daemon, or auto-start one when appropriate.
+    ///
+    /// Returns `Ok(None)` when daemon mode is disabled or auto-start is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if endpoint discovery fails unexpectedly.
+    pub async fn connect_for_workload(
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+    ) -> Result<Option<Self>> {
+        if Self::is_daemon_disabled() {
+            return Ok(None);
+        }
+        if let Some(client) = Self::connect_if_running(app_home).await? {
+            return Ok(Some(client));
+        }
+        if !Self::should_autostart(app_home) {
+            return Ok(None);
+        }
+        match Self::connect_or_start(app_home, cache_home, DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES)
+            .await
+        {
+            Ok(client) => Ok(Some(client)),
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Could not auto-start resident daemon; falling back to direct execution"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn spawn_detached_daemon(
+    app_home: &AppHome,
+    cache_home: &CacheHome,
+    idle_timeout_minutes: u32,
+) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "daemon",
+        "start",
+        "--idle-timeout-minutes",
+        &idle_timeout_minutes.to_string(),
+    ])
+    .env(APP_HOME_ENV_VAR, app_home.as_os_str())
+    .env(APP_CACHE_ENV_VAR, cache_home.as_os_str())
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let _ = cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _child = cmd.spawn()?;
+    Ok(())
+}

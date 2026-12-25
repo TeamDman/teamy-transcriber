@@ -1,5 +1,7 @@
 //! `eframe` application: clean single-view navigation, live session wiring, and views.
 
+use crate::daemon::DaemonClient;
+use crate::daemon::WindowCloseDecision;
 use crate::dot_share_request;
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::paths::AppHome;
@@ -11,6 +13,7 @@ use crate::ui_egui::command_palette::StudioCommand;
 use crate::ui_egui::command_palette::StudioCommandContext;
 use crate::ui_egui::control_bar;
 use crate::ui_egui::control_bar_state::ControlBarState;
+use crate::ui_egui::daemon_bridge::StudioDaemonBridge;
 use crate::ui_egui::dot_delivery::DotBatcherSnapshot;
 use crate::ui_egui::dot_delivery::DotDelivery;
 use crate::ui_egui::hotkeys::HotkeyManager;
@@ -30,6 +33,7 @@ use crate::ui_egui::theme::StudioTheme;
 use crate::ui_egui::tray::StudioTray;
 use crate::ui_egui::tray::TrayCommand;
 use crate::ui_egui::views::StudioViews;
+use crate::ui_egui::views::backlog;
 use crate::ui_egui::views::diagnostics;
 use crate::ui_egui::views::event_log;
 use crate::ui_egui::views::hotkeys;
@@ -107,6 +111,12 @@ pub(crate) fn run_with_capture(
     capture_enabled: bool,
 ) -> eyre::Result<()> {
     win32_window::detach_standalone_studio_console();
+    if capture_enabled
+        && let Ok(Some(true)) = DaemonClient::try_focus_running_studio_blocking(app_home)
+    {
+        tracing::info!("Focused running Teamy Transcriber Studio window via resident daemon");
+        return Ok(());
+    }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(DEFAULT_WINDOW_INNER_SIZE)
         .with_min_inner_size(MIN_WINDOW_INNER_SIZE)
@@ -141,6 +151,10 @@ pub(crate) fn run_with_capture(
     .map_err(|error| eyre::eyre!("studio window failed: {error}"))
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "StudioApp tracks independent window, tray, overlay, and exit lifecycle flags"
+)]
 struct StudioApp {
     active_page: PageKind,
     control_bar: ControlBarState,
@@ -151,10 +165,14 @@ struct StudioApp {
     dot_prompt_until: Option<Instant>,
     rail_state: NavRailState,
     views: StudioViews,
+    daemon: StudioDaemonBridge,
     session: SessionController,
     hotkeys: HotkeyManager,
     tray: StudioTray,
     hidden_to_tray: bool,
+    hidden_for_resident_daemon: bool,
+    force_exit: bool,
+    last_daemon_idle_minutes: u32,
     player: AudioPlayer,
     settings: SessionSettings,
     devices: DeviceInventory,
@@ -235,7 +253,17 @@ impl StudioApp {
             }
         };
         saved_studio_settings.apply_to(&mut settings);
-        let mut session = SessionController::new(app_home.clone(), cache_home, cuda);
+        let daemon = StudioDaemonBridge::start_or_attach(
+            &app_home,
+            &cache_home,
+            settings.model_idle_unload_minutes,
+            cc.egui_ctx.clone(),
+            capture_enabled,
+        );
+        let mut session = match daemon.in_process_host() {
+            Some(host) => SessionController::with_daemon(app_home.clone(), cache_home, cuda, host),
+            None => SessionController::new(app_home.clone(), cache_home, cuda),
+        };
         if capture_enabled {
             session.auto_start(&devices, &diagnostics, &mut settings);
         } else {
@@ -271,10 +299,14 @@ impl StudioApp {
             dot_prompt_until: None,
             rail_state: NavRailState::default(),
             views: StudioViews::default(),
+            daemon,
             session,
             hotkeys,
             tray,
             hidden_to_tray: false,
+            hidden_for_resident_daemon: false,
+            force_exit: false,
+            last_daemon_idle_minutes: settings.model_idle_unload_minutes,
             player: AudioPlayer::new(),
             settings,
             devices,
@@ -389,6 +421,7 @@ impl StudioApp {
             (Key::Num5, 4),
             (Key::Num6, 5),
             (Key::Num7, 6),
+            (Key::Num8, 7),
         ] {
             if ctx.input_mut(|input| input.consume_key(ctrl, key))
                 && let Some(page) = PageKind::from_shortcut_index(index)
@@ -571,6 +604,9 @@ impl StudioApp {
                     self.session.studio(),
                 );
             }
+            PageKind::Backlog => {
+                backlog::show(ui, &mut self.views.backlog, &self.daemon);
+            }
         }
     }
 
@@ -580,31 +616,59 @@ impl StudioApp {
             && StudioViews::page_shows_waveform(self.active_page)
     }
 
+    fn show_window(&mut self, ctx: &Context) {
+        self.hidden_for_resident_daemon = false;
+        self.hidden_to_tray = false;
+        self.daemon.set_studio_window_visible(true);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        #[cfg(windows)]
+        if let Some(hwnd) = self.dpi_guard.hwnd_bits()
+            && let Err(error) = win32_window::ensure_window_on_screen(hwnd)
+        {
+            tracing::warn!(%error, "Could not ensure restored Studio window is on screen");
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
     fn handle_tray_and_minimize(&mut self, ctx: &Context) {
+        if self.daemon.take_focus_window_request() {
+            self.show_window(ctx);
+        }
         for command in self.tray.poll() {
             match command {
                 TrayCommand::ShowWindow => {
-                    self.hidden_to_tray = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    #[cfg(windows)]
-                    if let Some(hwnd) = self.dpi_guard.hwnd_bits()
-                        && let Err(error) = win32_window::ensure_window_on_screen(hwnd)
-                    {
-                        tracing::warn!(%error, "Could not ensure restored Studio window is on screen");
-                    }
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.show_window(ctx);
                 }
                 TrayCommand::Exit => {
+                    self.force_exit = true;
                     self.session.stop();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
         }
-        #[cfg(windows)]
+        if !self.force_exit
+            && ctx.input(|input| input.viewport().close_requested())
+            && self.daemon.evaluate_window_close_policy() == WindowCloseDecision::KeepResidentInTray
         {
-            self.hidden_to_tray = self.dpi_guard.hidden_to_tray();
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.session.stop();
+            self.hidden_for_resident_daemon = true;
+            self.hidden_to_tray = true;
+            self.daemon.set_studio_window_visible(false);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            tracing::info!(
+                "Studio window hidden to tray while resident daemon serves active external sessions or backlog"
+            );
         }
+        #[cfg(windows)]
+        self.sync_windows_tray_visibility();
+        self.daemon.set_studio_window_visible(!self.hidden_to_tray);
+    }
+
+    #[cfg(windows)]
+    fn sync_windows_tray_visibility(&mut self) {
+        self.hidden_to_tray = self.hidden_for_resident_daemon || self.dpi_guard.hidden_to_tray();
     }
     fn model_idle_timeout(&self) -> Option<Duration> {
         let minutes = self.settings.model_idle_unload_minutes;
@@ -697,8 +761,14 @@ impl StudioApp {
                 }
             }
         }
+        if self.settings.model_idle_unload_minutes != self.last_daemon_idle_minutes {
+            self.last_daemon_idle_minutes = self.settings.model_idle_unload_minutes;
+            self.daemon
+                .set_idle_timeout_minutes(self.last_daemon_idle_minutes);
+        }
         self.sync_window_placement(now);
-        if self.cancellation.is_cancelled() {
+        if self.cancellation.is_cancelled() || self.daemon.idle_shutdown_triggered() {
+            self.force_exit = true;
             self.session.stop();
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -756,6 +826,9 @@ impl eframe::App for StudioApp {
         }
         if !self.session.is_running() && self.session.models_loaded() {
             ctx.request_repaint_after(Duration::from_secs(15));
+        }
+        if self.hidden_for_resident_daemon {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
@@ -880,6 +953,7 @@ impl eframe::App for StudioApp {
         self.hotkeys.shutdown();
         self.tray.shutdown();
         self.session.shutdown(Duration::from_secs(2));
+        self.daemon.shutdown();
         self.player.shutdown();
     }
 }

@@ -11,7 +11,7 @@ use windows::Win32::Media::Audio::eMultimedia;
 #[cfg(windows)]
 use windows::Win32::Media::Audio::eRender;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LiveAudioSource {
     Microphone,
     Playback,

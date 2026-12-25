@@ -1,5 +1,6 @@
 //! Persistent view states owned by the studio across page switches.
 
+use super::backlog_view_state::BacklogViewState;
 use super::diagnostics;
 use super::event_log;
 use super::hotkeys;
@@ -21,6 +22,7 @@ pub struct StudioViews {
     pub recordings: recordings::RecordingsViewState,
     pub hotkeys: hotkeys::HotkeysViewState,
     pub diagnostics: diagnostics::DiagnosticsViewState,
+    pub backlog: BacklogViewState,
 }
 
 impl StudioViews {

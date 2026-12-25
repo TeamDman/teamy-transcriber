@@ -39,11 +39,12 @@ pub enum Icon {
     Recordings,
     Hotkeys,
     Diagnostics,
+    Backlog,
 }
 
 impl Icon {
     /// Every defined vector icon, used by smoke tests.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::MoreHorizontal,
         Self::Refresh,
         Self::Play,
@@ -57,6 +58,7 @@ impl Icon {
         Self::Recordings,
         Self::Hotkeys,
         Self::Diagnostics,
+        Self::Backlog,
     ];
 }
 
@@ -82,6 +84,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Recordings => paint_recordings(painter, box_rect, stroke, color),
         Icon::Hotkeys => paint_hotkeys(painter, box_rect, stroke, color),
         Icon::Diagnostics => paint_diagnostics(painter, box_rect, stroke, color),
+        Icon::Backlog => paint_backlog(painter, box_rect, stroke, color),
     }
 }
 
@@ -408,6 +411,37 @@ fn paint_diagnostics(painter: &Painter, rect: Rect, stroke: Stroke, color: Color
         let kx = rect.left() + rect.width() * knob_frac;
         painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], stroke);
         painter.circle_filled(pos2(kx, y), knob_r, color);
+    }
+}
+
+fn paint_backlog(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {
+    // Priority arrow on the left + three stacked queue bars on the right.
+    let arrow_x = rect.left() + rect.width() * 0.18;
+    let top_y = rect.top() + rect.height() * 0.16;
+    let bot_y = rect.bottom() - rect.height() * 0.16;
+    let head = rect.width() * 0.14;
+    painter.line_segment([pos2(arrow_x, bot_y), pos2(arrow_x, top_y)], stroke);
+    painter.line_segment(
+        [pos2(arrow_x - head, top_y + head), pos2(arrow_x, top_y)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(arrow_x + head, top_y + head), pos2(arrow_x, top_y)],
+        stroke,
+    );
+    let bar_left = rect.left() + rect.width() * 0.44;
+    for (index, (y_frac, width_frac)) in [(0.24_f32, 1.0_f32), (0.50, 0.80), (0.76, 0.58)]
+        .into_iter()
+        .enumerate()
+    {
+        let y = rect.top() + rect.height() * y_frac;
+        let bar_right = bar_left + (rect.right() - bar_left) * width_frac;
+        let bar_stroke = if index == 0 {
+            Stroke::new(stroke.width * 1.15, color)
+        } else {
+            stroke
+        };
+        painter.line_segment([pos2(bar_left, y), pos2(bar_right, y)], bar_stroke);
     }
 }
 

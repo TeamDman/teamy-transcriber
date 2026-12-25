@@ -1,4 +1,4 @@
-mod batch;
+pub(crate) mod batch;
 mod recognized_audio;
 mod transcribe_cli;
 mod transcribe_file_output;

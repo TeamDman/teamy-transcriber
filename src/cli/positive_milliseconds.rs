@@ -10,6 +10,10 @@ use std::time::Duration;
 pub struct PositiveMilliseconds(NonZeroU64);
 
 impl PositiveMilliseconds {
+    pub(super) const fn get(self) -> u64 {
+        self.0.get()
+    }
+
     pub(super) fn duration(self) -> Duration {
         Duration::from_millis(self.0.get())
     }

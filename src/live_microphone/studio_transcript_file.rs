@@ -27,7 +27,7 @@ use std::path::Path;
 /// matching the capture gap threshold in `live_microphone::WindowRecorder`.
 const SILENCE_GAP_MIN_MS: i64 = 50;
 
-pub(super) struct StudioTranscriptFile {
+pub(crate) struct StudioTranscriptFile {
     labels: [String; 2],
     paths: StudioTranscriptPaths,
     plain_file: File,
@@ -38,7 +38,7 @@ pub(super) struct StudioTranscriptFile {
 }
 
 impl StudioTranscriptFile {
-    pub(super) fn create_in_dir(
+    pub(crate) fn create_in_dir(
         dir: &Path,
         started_at: DateTime<Utc>,
         labels: [String; 2],
@@ -81,7 +81,7 @@ impl StudioTranscriptFile {
         &self.paths
     }
 
-    pub(super) fn write_chunk(
+    pub(crate) fn write_chunk(
         &mut self,
         captured_at: DateTime<Utc>,
         duration_ms: u64,

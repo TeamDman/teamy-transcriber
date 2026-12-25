@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod cloud_terrastodon;
 pub(crate) mod cuda_whisper_options;
+pub mod daemon;
 pub mod decode_token_limit;
 pub mod doctor;
 pub mod document;
@@ -29,6 +30,7 @@ pub mod window;
 use crate::cli::cache::CacheArgs;
 use crate::cli::cloud_terrastodon::CloudTerrastodonArgs;
 use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
+use crate::cli::daemon::DaemonArgs;
 use crate::cli::doctor::DoctorArgs;
 use crate::cli::document::DocumentArgs;
 use crate::cli::global_args::GlobalArgs;
@@ -124,6 +126,8 @@ pub enum Command {
     Cache(CacheArgs),
     /// Cloud Terrastodon integration commands.
     CloudTerrastodon(CloudTerrastodonArgs),
+    /// Manage the resident shared-model daemon, mic leases, and priority backlog.
+    Daemon(DaemonArgs),
     /// Report local paths and transcription-runtime readiness.
     Doctor(DoctorArgs),
     /// Inspect saved transcript documents.
@@ -186,6 +190,7 @@ impl Command {
         match self {
             Command::Cache(args) => args.invoke(cache_home).await,
             Command::CloudTerrastodon(args) => args.invoke().await,
+            Command::Daemon(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Doctor(args) => args.invoke(app_home, cache_home).await,
             Command::Document(args) => args.invoke(app_home).await,
             Command::DotBridge(args) => args.invoke(app_home, cancellation).await,

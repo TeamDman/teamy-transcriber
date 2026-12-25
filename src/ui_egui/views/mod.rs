@@ -1,5 +1,8 @@
 //! Studio views and shared inline playback/formatting helpers.
 
+pub mod backlog;
+pub mod backlog_sort_column;
+pub mod backlog_view_state;
 pub mod diagnostics;
 pub mod event_log;
 pub mod hotkeys;

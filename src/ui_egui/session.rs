@@ -6,6 +6,10 @@
 use crate::capture::LiveAudioSource;
 use crate::capture::list_audio_input_devices;
 use crate::capture::list_audio_output_devices;
+use crate::daemon::DaemonHost;
+use crate::daemon::MicDeviceKey;
+use crate::daemon::MicSessionKind;
+use crate::daemon::SessionEvent;
 use crate::live_microphone::CaptureInput;
 use crate::live_microphone::LiveModelCache;
 use crate::live_microphone::LiveTelemetryEvent;
@@ -40,6 +44,7 @@ use crate::ui_egui::transcript_directory::TranscriptDirectory;
 use crate::ui_egui::utterance_dot_state::UtteranceDotState;
 use chrono::DateTime;
 use chrono::Local;
+use chrono::SecondsFormat;
 use chrono::TimeDelta;
 use chrono::Utc;
 use std::collections::VecDeque;
@@ -56,6 +61,7 @@ use teamy_cancellation::CancellationToken;
 use teamy_tracing::capture::LogBuffer;
 use teamy_tracing::capture::LogLevel;
 use teamy_tracing::capture::LogRecord;
+use tokio::sync::broadcast::Sender as BroadcastSender;
 
 /// Maximum timeline entries retained by the studio.
 pub const TIMELINE_CAPACITY: usize = 10_000;
@@ -1646,6 +1652,7 @@ pub struct SessionController {
     cuda: CudaWhisperOptions,
     model_cache: Arc<LiveModelCache>,
     last_activity_at: Option<Instant>,
+    daemon: Option<Arc<DaemonHost>>,
 }
 
 impl SessionController {
@@ -1672,6 +1679,26 @@ impl SessionController {
     /// Create a controller with no running session.
     #[must_use]
     pub fn new(app_home: AppHome, cache_home: CacheHome, cuda: CudaWhisperOptions) -> Self {
+        Self::new_inner(app_home, cache_home, cuda, None)
+    }
+
+    /// Create a controller whose microphone sessions share capture leases through `daemon`.
+    #[must_use]
+    pub fn with_daemon(
+        app_home: AppHome,
+        cache_home: CacheHome,
+        cuda: CudaWhisperOptions,
+        daemon: Arc<DaemonHost>,
+    ) -> Self {
+        Self::new_inner(app_home, cache_home, cuda, Some(daemon))
+    }
+
+    fn new_inner(
+        app_home: AppHome,
+        cache_home: CacheHome,
+        cuda: CudaWhisperOptions,
+        daemon: Option<Arc<DaemonHost>>,
+    ) -> Self {
         Self {
             capture_disabled: false,
             studio: Arc::new(Mutex::new(StudioData::default())),
@@ -1686,6 +1713,7 @@ impl SessionController {
             cuda,
             model_cache: Arc::new(LiveModelCache::new()),
             last_activity_at: None,
+            daemon,
         }
     }
 
@@ -1837,14 +1865,7 @@ impl SessionController {
             validate_prepared(&model).map_err(|error| format!("{error:#}"))?;
         }
         self.apply_playback(settings);
-        let captures = vec![
-            CaptureInput::device(
-                LiveAudioSource::Microphone,
-                settings.microphone.clone(),
-                None,
-            ),
-            CaptureInput::switchable_playback(Arc::clone(&self.playback)),
-        ];
+        let (captures, daemon_event_mirror) = self.build_capture_inputs(settings)?;
         let (home, directory) = settings.destination(&self.app_home);
         let labels = settings.labels();
         let studio_transcript_dir = ((settings.keep_transcripts || settings.keep_recording)
@@ -1899,10 +1920,46 @@ impl SessionController {
             recognition,
             recognition_name,
             captures,
+            daemon_event_mirror,
         })?;
         self.thread = Some(thread);
         self.last_activity_at = Some(Instant::now());
         Ok(())
+    }
+
+    fn build_capture_inputs(
+        &self,
+        settings: &SessionSettings,
+    ) -> Result<(Vec<CaptureInput<'static>>, Option<DaemonEventMirror>), String> {
+        let (mic_capture, daemon_event_mirror) = if let Some(daemon) = &self.daemon {
+            let lease = daemon
+                .multiplexer()
+                .acquire_session(
+                    MicDeviceKey::new(settings.microphone.clone()),
+                    MicSessionKind::Studio,
+                    "Studio",
+                    settings.mode.label(),
+                )
+                .map_err(|error| format!("{error:#}"))?;
+            let mirror = (lease.session_id().to_string(), lease.event_sender());
+            (CaptureInput::from_multiplexed_lease(lease), Some(mirror))
+        } else {
+            (
+                CaptureInput::device(
+                    LiveAudioSource::Microphone,
+                    settings.microphone.clone(),
+                    None,
+                ),
+                None,
+            )
+        };
+        Ok((
+            vec![
+                mic_capture,
+                CaptureInput::switchable_playback(Arc::clone(&self.playback)),
+            ],
+            daemon_event_mirror,
+        ))
     }
 
     /// Request a graceful stop; queued windows still drain on the worker.
@@ -1976,6 +2033,8 @@ impl Drop for SessionController {
     }
 }
 
+type DaemonEventMirror = (String, BroadcastSender<SessionEvent>);
+
 struct LiveSessionThreadConfig {
     token: CancellationToken,
     studio: Arc<Mutex<StudioData>>,
@@ -1992,6 +2051,7 @@ struct LiveSessionThreadConfig {
     recognition: Recognition,
     recognition_name: &'static str,
     captures: Vec<CaptureInput<'static>>,
+    daemon_event_mirror: Option<DaemonEventMirror>,
 }
 
 fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHandle<()>, String> {
@@ -1999,8 +2059,41 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
         .name("studio-live-session".to_owned())
         .spawn(move || {
             let telemetry_studio = Arc::clone(&config.studio);
-            let telemetry: LiveTelemetrySink =
-                Arc::new(move |event| apply_event(&telemetry_studio, event));
+            let event_mirror = config.daemon_event_mirror;
+            let telemetry: LiveTelemetrySink = Arc::new(move |event| {
+                if let Some((session_id, sender)) = &event_mirror
+                    && let LiveTelemetryEvent::WindowTranscribed {
+                        source,
+                        started_at,
+                        words,
+                        phonemes,
+                        ..
+                    } = &event
+                {
+                    let text = words
+                        .iter()
+                        .map(|(_, line)| line.trim())
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let ipa = phonemes
+                        .iter()
+                        .map(|(_, line)| line.trim())
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !text.is_empty() || !ipa.is_empty() {
+                        let _ = sender.send(SessionEvent::Utterance {
+                            session_id: session_id.clone(),
+                            timestamp: started_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                            text,
+                            phonemes: (!ipa.is_empty()).then_some(ipa),
+                            is_playback: *source == LiveAudioSource::Playback,
+                        });
+                    }
+                }
+                apply_event(&telemetry_studio, event);
+            });
             let options = LiveTranscriptionOptions {
                 cuda: config.cuda,
                 chunk_ms: config.chunk_ms,
