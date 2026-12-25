@@ -74,6 +74,7 @@ impl BacklogViewState {
             };
             directed
                 .then_with(|| right.priority.cmp(&left.priority))
+                .then_with(|| state_rank(left.state).cmp(&state_rank(right.state)))
                 .then_with(|| left.id.cmp(&right.id))
         });
     }
@@ -222,5 +223,26 @@ mod tests {
         state.sort_entries(&mut rows);
         let ids_asc: Vec<u64> = rows.iter().map(|row| row.id).collect();
         assert_eq!(ids_asc, vec![1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn priority_sort_surfaces_running_and_queued_above_completed_history() {
+        let state = BacklogViewState::default();
+        let mut completed = entry(1, InferencePriority::Batch, "old-done.wav");
+        completed.state = BacklogJobState::Completed;
+        let mut cancelled = entry(2, InferencePriority::Batch, "cancelled.wav");
+        cancelled.state = BacklogJobState::Cancelled;
+        let mut failed = entry(3, InferencePriority::Batch, "failed.wav");
+        failed.state = BacklogJobState::Failed;
+        let queued = entry(4, InferencePriority::Batch, "queued.wav");
+        let mut running = entry(5, InferencePriority::Batch, "running.wav");
+        running.state = BacklogJobState::Running;
+        let mut live_queued = entry(6, InferencePriority::Live, "mic-live");
+        live_queued.state = BacklogJobState::Queued;
+
+        let mut rows = vec![completed, cancelled, failed, queued, running, live_queued];
+        state.sort_entries(&mut rows);
+        let order: Vec<u64> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(order, vec![6, 5, 4, 3, 2, 1]);
     }
 }

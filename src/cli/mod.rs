@@ -206,7 +206,7 @@ impl Command {
             Command::Transcript(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Utterances(args) => args.invoke(app_home).await,
             Command::Verify(args) => args.invoke(app_home, cache_home).await,
-            Command::Window(args) => args.invoke().await,
+            Command::Window(args) => args.invoke(app_home, cancellation).await,
             Command::Phones(args) => args.invoke(app_home, cancellation),
         }
     }

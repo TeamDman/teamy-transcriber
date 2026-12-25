@@ -10,21 +10,28 @@ use super::daemon_transport::write_json_line;
 use super::detached_process::spawn_detached_daemon;
 use super::idle_shutdown_tracker::DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES;
 use super::session_event::SessionEvent;
+use super::studio_capture_region::StudioCaptureRegion;
+use super::studio_window_command::StudioWindowCommand;
+use super::studio_window_reply::StudioWindowReply;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::transcribe::TranscribeOutput;
 use crate::paths::APP_HOME_ENV_VAR;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
+use crate::ui_egui::nav::PageKind;
 use eyre::Result;
 use eyre::bail;
 use eyre::eyre;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
+use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use tokio::io::BufReader;
 use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot::Receiver as OneshotReceiver;
 
 /// Environment variable that forces direct standalone execution without contacting a daemon.
 pub const NO_DAEMON_ENV_VAR: &str = "TEAMY_TRANSCRIBER_NO_DAEMON";
@@ -229,6 +236,139 @@ impl DaemonClient {
             other => Err(eyre!(
                 "unexpected daemon unregister-window response: {other:?}"
             )),
+        }
+    }
+
+    /// Ask an attached Studio window to switch to `page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure, cancellation, or if no matching Studio window responds.
+    pub async fn select_studio_page(
+        &mut self,
+        hwnd: Option<isize>,
+        page: PageKind,
+        cancellation: &CancellationScope,
+    ) -> Result<StudioWindowReply> {
+        write_json_line(
+            &mut self.writer,
+            &DaemonRequest::SelectStudioPage { hwnd, page },
+        )
+        .await?;
+        let response = tokio::select! {
+            () = cancellation.cancelled() => return Err(eyre!("window page command cancelled")),
+            frame = read_json_line::<_, DaemonResponse>(&mut self.reader) => frame?,
+        };
+        match response {
+            Some(DaemonResponse::StudioWindowControl { reply }) => Ok(reply),
+            Some(DaemonResponse::Error { message }) => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon window-page response: {other:?}")),
+        }
+    }
+
+    /// Ask an attached Studio window to capture its current rendered frame as PNG bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure, cancellation, or if no matching Studio window responds.
+    pub async fn capture_studio_window(
+        &mut self,
+        hwnd: Option<isize>,
+        region: Option<StudioCaptureRegion>,
+        cancellation: &CancellationScope,
+    ) -> Result<StudioWindowReply> {
+        write_json_line(
+            &mut self.writer,
+            &DaemonRequest::CaptureStudioWindow { hwnd, region },
+        )
+        .await?;
+        let response = tokio::select! {
+            () = cancellation.cancelled() => return Err(eyre!("window capture cancelled")),
+            frame = read_json_line::<_, DaemonResponse>(&mut self.reader) => frame?,
+        };
+        match response {
+            Some(DaemonResponse::StudioWindowControl { reply }) => Ok(reply),
+            Some(DaemonResponse::Error { message }) => Err(eyre!("{message}")),
+            other => Err(eyre!(
+                "unexpected daemon window-capture response: {other:?}"
+            )),
+        }
+    }
+
+    /// Attach an external Studio window as a bidirectional control target for the daemon.
+    ///
+    /// Calls `on_command` for every incoming [`StudioWindowCommand`] and forwards replies back
+    /// until `stop` returns `true`, the daemon cancels, or the stream closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the control stream handshake or transport fails.
+    pub async fn serve_studio_control<F, S>(
+        mut self,
+        hwnd: Option<isize>,
+        should_stop: S,
+        mut on_command: F,
+    ) -> Result<()>
+    where
+        S: Fn() -> bool,
+        F: FnMut(StudioWindowCommand) -> OneshotReceiver<StudioWindowReply>,
+    {
+        write_json_line(
+            &mut self.writer,
+            &DaemonRequest::AttachStudioControl { hwnd },
+        )
+        .await?;
+        match read_json_line::<_, DaemonResponse>(&mut self.reader).await? {
+            Some(DaemonResponse::StudioControlAttached { .. }) => {}
+            Some(DaemonResponse::Error { message }) => return Err(eyre!("{message}")),
+            other => {
+                return Err(eyre!(
+                    "unexpected daemon attach-studio-control response: {other:?}"
+                ));
+            }
+        }
+        let (reply_tx, mut reply_rx) = unbounded_channel::<(u64, StudioWindowReply)>();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if should_stop() {
+                        return Ok(());
+                    }
+                }
+                next_reply = reply_rx.recv() => {
+                    if let Some((request_id, reply)) = next_reply {
+                        write_json_line(
+                            &mut self.writer,
+                            &DaemonRequest::StudioControlReply { request_id, reply },
+                        )
+                        .await?;
+                    }
+                }
+                incoming = read_json_line::<_, DaemonResponse>(&mut self.reader) => {
+                    match incoming? {
+                        Some(DaemonResponse::StudioControlRequest { request_id, command }) => {
+                            let rx = on_command(command);
+                            let tx = reply_tx.clone();
+                            tokio::spawn(async move {
+                                let reply = rx.await.unwrap_or_else(|_dropped| {
+                                    StudioWindowReply::Error {
+                                        message: "Studio window dropped control request".to_owned(),
+                                    }
+                                });
+                                let _ = tx.send((request_id, reply));
+                            });
+                        }
+                        Some(DaemonResponse::Error { message }) => return Err(eyre!("{message}")),
+                        Some(other) => {
+                            return Err(eyre!(
+                                "unexpected daemon control stream frame: {other:?}"
+                            ));
+                        }
+                        None => return Ok(()),
+                    }
+                }
+            }
         }
     }
 

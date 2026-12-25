@@ -1,6 +1,8 @@
 //! `eframe` application: clean single-view navigation, live session wiring, and views.
 
 use crate::daemon::DaemonClient;
+use crate::daemon::StudioWindowCommand;
+use crate::daemon::StudioWindowReply;
 use crate::daemon::WindowCloseDecision;
 use crate::dot_share_request;
 use crate::native_whisper::cuda::CudaWhisperOptions;
@@ -44,6 +46,7 @@ use crate::ui_egui::views::timeline;
 use crate::ui_egui::views::waveforms;
 use crate::ui_egui::win32_window;
 use crate::ui_egui::win32_window::WindowDpiGuard;
+use crate::ui_egui::window_capture::WindowCapture;
 use crate::ui_egui::window_icon;
 use crate::ui_egui::window_placement::WindowPlacement;
 use eframe::egui::CentralPanel;
@@ -52,6 +55,8 @@ use eframe::egui::Frame;
 use eframe::egui::Key;
 use eframe::egui::Margin;
 use eframe::egui::Modifiers;
+use eframe::egui::RawInput;
+use eframe::egui::Stroke;
 use eframe::egui::Ui;
 use eframe::egui::ViewportBuilder;
 use eframe::egui::ViewportCommand;
@@ -64,6 +69,7 @@ use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_tracing::capture::LogBuffer;
+use tokio::sync::oneshot;
 
 /// Default opening inner window size in logical points.
 const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1200.0, 780.0];
@@ -164,6 +170,7 @@ struct StudioApp {
     rail_state: NavRailState,
     views: StudioViews,
     daemon: StudioDaemonBridge,
+    pending_page_replies: Vec<(PageKind, oneshot::Sender<StudioWindowReply>)>,
     session: SessionController,
     hotkeys: HotkeyManager,
     tray: StudioTray,
@@ -255,6 +262,7 @@ impl StudioApp {
             &app_home,
             &cache_home,
             settings.model_idle_unload_minutes,
+            dpi_guard.hwnd_bits(),
             cc.egui_ctx.clone(),
             false,
         );
@@ -298,6 +306,7 @@ impl StudioApp {
             rail_state: NavRailState::default(),
             views: StudioViews::default(),
             daemon,
+            pending_page_replies: Vec::new(),
             session,
             hotkeys,
             tray,
@@ -629,6 +638,35 @@ impl StudioApp {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
+    fn poll_window_control(&mut self, ctx: &Context) {
+        let hwnd = self.dpi_guard.hwnd_bits();
+        if let Some(hwnd_bits) = hwnd {
+            self.daemon.update_window_hwnd(hwnd_bits);
+        }
+        for request in self.daemon.poll_window_commands() {
+            if request.reply.is_closed() {
+                continue;
+            }
+            match request.command {
+                StudioWindowCommand::SelectPage { page } => {
+                    self.active_page = page;
+                    ctx.request_repaint();
+                    self.pending_page_replies.push((page, request.reply));
+                }
+                StudioWindowCommand::Capture { region } => {
+                    WindowCapture::request(ctx, hwnd, region, request.reply);
+                }
+            }
+        }
+    }
+
+    fn flush_page_replies(&mut self) {
+        let hwnd = self.dpi_guard.hwnd_bits();
+        for (page, reply) in self.pending_page_replies.drain(..) {
+            let _ = reply.send(StudioWindowReply::PageSelected { page, hwnd });
+        }
+    }
+
     fn handle_tray_and_minimize(&mut self, ctx: &Context) {
         if self.daemon.take_focus_window_request() {
             self.show_window(ctx);
@@ -801,16 +839,25 @@ fn spawn_dot_request_watcher(
 }
 
 fn studio_header(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    Frame::new()
+    let inner = Frame::new()
         .fill(StudioTheme::PANEL)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             contents(ui);
         });
-    ui.separator();
+    let rect = inner.response.rect;
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, StudioTheme::BORDER),
+    );
 }
 impl eframe::App for StudioApp {
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+        WindowCapture::on_input(input);
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.tick_background(ctx);
         if self.dot_delivery.is_active() {
@@ -836,6 +883,7 @@ impl eframe::App for StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
         self.sync_window_min_size_for_dpi(&ctx);
+        self.poll_window_control(&ctx);
         self.tick_background(&ctx);
         if self.active_page != PageKind::Hotkeys && self.views.hotkeys.is_capturing() {
             self.views.hotkeys.cancel_capture();
@@ -849,7 +897,10 @@ impl eframe::App for StudioApp {
 
         // The top Panel clips to its previously stored size during resize. A
         // regular frame measures the wrapped controls before the page takes space.
+        let prev_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         studio_header(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
             let dot_armed = self.dot_delivery.is_armed();
             let dot_delivery = &mut self.dot_delivery;
             let mut dot_action = None;
@@ -901,6 +952,7 @@ impl eframe::App for StudioApp {
             drop(data);
         });
         let rail_rect = nav_rail::reserve_rail_strip(ui, self.active_page);
+        ui.spacing_mut().item_spacing.y = prev_spacing_y;
 
         CentralPanel::default()
             .frame(
@@ -909,8 +961,10 @@ impl eframe::App for StudioApp {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = prev_spacing_y;
                 self.show_active_view(ui);
             });
+        self.flush_page_replies();
 
         nav_rail::show_drawer(ui, rail_rect, &mut self.active_page, &mut self.rail_state);
 

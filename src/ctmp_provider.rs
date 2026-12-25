@@ -15,9 +15,11 @@ use crate::cli::recording::stop::RecordingStopArgs;
 use crate::cli::recording::toggle::RecordingToggleArgs;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::utterances::UtterancesArgs;
+use crate::cli::window::capture::WindowCaptureArgs;
 use crate::cli::window::focus::WindowFocusArgs;
 use crate::cli::window::hide::WindowHideArgs;
 use crate::cli::window::list::WindowListArgs;
+use crate::cli::window::page::WindowPageArgs;
 use crate::cli::window::show::WindowShowArgs;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -226,6 +228,12 @@ async fn invoke(
         ["teamy-transcriber", "window", "list"] => {
             invoke_op::<WindowListArgs>(json, &(), &token, &events).await?;
         }
+        ["teamy-transcriber", "window", "page"] => {
+            invoke_op::<WindowPageArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "window", "capture"] => {
+            invoke_op::<WindowCaptureArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
         ["teamy-transcriber", "window", "show"] => {
             invoke_op::<WindowShowArgs>(json, &(), &token, &events).await?;
         }
@@ -347,6 +355,8 @@ mod tests {
             "daemon backlog",
             "daemon stop",
             "window list",
+            "window page",
+            "window capture",
             "window show",
             "window focus",
             "window hide",

@@ -1,6 +1,9 @@
 use super::mic_session_kind::MicSessionKind;
+use super::studio_capture_region::StudioCaptureRegion;
+use super::studio_window_reply::StudioWindowReply;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
 use crate::cli::transcribe::TranscribeArgs;
+use crate::ui_egui::nav::PageKind;
 use facet::Facet;
 
 /// Local IPC request sent from CLI, CTMP, or Studio clients to the resident [`super::DaemonHost`].
@@ -14,6 +17,21 @@ pub enum DaemonRequest {
     OpenOrFocusStudio,
     RegisterStudioWindow,
     UnregisterStudioWindow,
+    SelectStudioPage {
+        hwnd: Option<isize>,
+        page: PageKind,
+    },
+    CaptureStudioWindow {
+        hwnd: Option<isize>,
+        region: Option<StudioCaptureRegion>,
+    },
+    AttachStudioControl {
+        hwnd: Option<isize>,
+    },
+    StudioControlReply {
+        request_id: u64,
+        reply: StudioWindowReply,
+    },
     UpdateIdleTimeout {
         minutes: u32,
     },

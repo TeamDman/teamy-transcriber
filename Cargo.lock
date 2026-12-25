@@ -4891,6 +4891,7 @@ dependencies = [
  "eyre",
  "fontdue",
  "hound",
+ "image",
  "memmap2",
  "open",
  "raw-window-handle",

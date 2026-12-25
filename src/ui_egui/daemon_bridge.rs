@@ -8,8 +8,10 @@ use crate::daemon::DaemonClient;
 use crate::daemon::DaemonHost;
 use crate::daemon::DaemonRuntimeHandle;
 use crate::daemon::DaemonStatusReport;
+use crate::daemon::LocalWindowRequest;
 use crate::daemon::SessionEvent;
 use crate::daemon::SessionId;
+use crate::daemon::StudioWindowGuard;
 use crate::daemon::WindowCloseDecision;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -24,14 +26,19 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use teamy_cancellation::CancellationToken;
 use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 /// Bridge between `StudioApp` and the resident shared-model daemon.
 pub struct StudioDaemonBridge {
     in_process: Option<DaemonRuntimeHandle>,
+    in_process_window_guard: Option<StudioWindowGuard>,
+    control_rx: mpsc::UnboundedReceiver<LocalWindowRequest>,
     external_status: Arc<Mutex<DaemonStatusReport>>,
     external_backlog: Arc<Mutex<Vec<BacklogEntry>>>,
     external_stop: Arc<AtomicBool>,
     external_poller: Option<JoinHandle<()>>,
+    external_control: Option<JoinHandle<()>>,
     external_app_home: Option<AppHome>,
 }
 
@@ -56,17 +63,22 @@ impl StudioDaemonBridge {
         app_home: &AppHome,
         cache_home: &CacheHome,
         idle_timeout_minutes: u32,
+        hwnd: Option<isize>,
         ctx: Context,
         headless: bool,
     ) -> Self {
         let idle_default = DaemonStatusReport::not_running(idle_timeout_minutes);
         if headless || DaemonClient::is_daemon_disabled() {
+            let (_tx, control_rx) = mpsc::unbounded_channel();
             return Self {
                 in_process: None,
+                in_process_window_guard: None,
+                control_rx,
                 external_status: Arc::new(Mutex::new(idle_default)),
                 external_backlog: Arc::new(Mutex::new(Vec::new())),
                 external_stop: Arc::new(AtomicBool::new(true)),
                 external_poller: None,
+                external_control: None,
                 external_app_home: None,
             };
         }
@@ -78,10 +90,17 @@ impl StudioDaemonBridge {
             CancellationToken::new(),
         ) {
             Ok(runtime) => {
-                let focus_ctx = ctx;
+                let focus_ctx = ctx.clone();
                 runtime.host().set_focus_callback(Arc::new(move || {
                     focus_ctx.request_repaint();
                 }));
+                let wake_ctx = ctx;
+                let (window_guard, control_rx) = runtime.host().window_hub().register_in_process(
+                    hwnd,
+                    Arc::new(move || {
+                        wake_ctx.request_repaint();
+                    }),
+                );
                 runtime.host().register_studio_window();
                 tracing::info!(
                     endpoint = %runtime.host().endpoint().address,
@@ -89,10 +108,13 @@ impl StudioDaemonBridge {
                 );
                 Self {
                     in_process: Some(runtime),
+                    in_process_window_guard: Some(window_guard),
+                    control_rx,
                     external_status: Arc::new(Mutex::new(idle_default)),
                     external_backlog: Arc::new(Mutex::new(Vec::new())),
                     external_stop: Arc::new(AtomicBool::new(true)),
                     external_poller: None,
+                    external_control: None,
                     external_app_home: None,
                 }
             }
@@ -104,23 +126,50 @@ impl StudioDaemonBridge {
                 let external_status = Arc::new(Mutex::new(idle_default));
                 let external_backlog = Arc::new(Mutex::new(Vec::new()));
                 let external_stop = Arc::new(AtomicBool::new(false));
+                let (control_tx, control_rx) = mpsc::unbounded_channel();
                 let poller = spawn_external_poller(
                     app_home.clone(),
                     Arc::clone(&external_status),
                     Arc::clone(&external_backlog),
                     Arc::clone(&external_stop),
+                    ctx.clone(),
+                );
+                let control = spawn_external_control_loop(
+                    app_home.clone(),
+                    hwnd,
+                    control_tx,
+                    Arc::clone(&external_stop),
                     ctx,
                 );
                 Self {
                     in_process: None,
+                    in_process_window_guard: None,
+                    control_rx,
                     external_status,
                     external_backlog,
                     external_stop,
                     external_poller: poller,
+                    external_control: control,
                     external_app_home: Some(app_home.clone()),
                 }
             }
         }
+    }
+
+    /// Update the registered Win32 HWND when it becomes available after startup.
+    pub fn update_window_hwnd(&self, hwnd: isize) {
+        if let Some(guard) = &self.in_process_window_guard {
+            guard.set_hwnd(hwnd);
+        }
+    }
+
+    /// Drain pending `window page` / `window capture` commands without blocking the render thread.
+    pub fn poll_window_commands(&mut self) -> Vec<LocalWindowRequest> {
+        let mut requests = Vec::new();
+        while let Ok(request) = self.control_rx.try_recv() {
+            requests.push(request);
+        }
+        requests
     }
 
     /// Reference to the in-process [`DaemonHost`] when Studio owns the daemon.
@@ -222,6 +271,10 @@ impl StudioDaemonBridge {
         if let Some(poller) = self.external_poller.take() {
             let _ = poller.join();
         }
+        if let Some(control) = self.external_control.take() {
+            let _ = control.join();
+        }
+        drop(self.in_process_window_guard.take());
         if let Some(app_home) = self.external_app_home.take() {
             let _ = DaemonClient::block_on(async move {
                 if let Some(mut client) = DaemonClient::connect_if_running(&app_home).await? {
@@ -234,6 +287,57 @@ impl StudioDaemonBridge {
             runtime.shutdown("Studio window exiting");
         }
     }
+}
+
+fn spawn_external_control_loop(
+    app_home: AppHome,
+    hwnd: Option<isize>,
+    control_tx: mpsc::UnboundedSender<LocalWindowRequest>,
+    stop: Arc<AtomicBool>,
+    ctx: Context,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("studio-daemon-control".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let result = DaemonClient::block_on({
+                    let home = app_home.clone();
+                    let stop = Arc::clone(&stop);
+                    let tx = control_tx.clone();
+                    let wake = ctx.clone();
+                    async move {
+                        let Some(client) = DaemonClient::connect_if_running(&home).await? else {
+                            return Ok(());
+                        };
+                        client
+                            .serve_studio_control(
+                                hwnd,
+                                || stop.load(Ordering::Acquire),
+                                |command| {
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    let _ = tx.send(LocalWindowRequest {
+                                        command,
+                                        reply: reply_tx,
+                                    });
+                                    wake.request_repaint();
+                                    reply_rx
+                                },
+                            )
+                            .await
+                    }
+                });
+                if let Err(error) = result {
+                    tracing::debug!(%error, "External daemon studio control stream ended");
+                }
+                for _ in 0..5 {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })
+        .ok()
 }
 
 fn spawn_external_poller(
@@ -303,14 +407,20 @@ mod tests {
         let ctx = Context::default();
 
         // Headless virtual-viewport mode must stay inert and never bind a daemon lock.
-        let headless_bridge =
-            StudioDaemonBridge::start_or_attach(&app_home, &cache_home, 15, ctx.clone(), true);
+        let headless_bridge = StudioDaemonBridge::start_or_attach(
+            &app_home,
+            &cache_home,
+            15,
+            None,
+            ctx.clone(),
+            true,
+        );
         assert!(headless_bridge.in_process_host().is_none());
         assert!(!headless_bridge.status_snapshot().running);
 
         // Windowed mode (including `gui --no-capture`) hosts the resident daemon with studio_windows == 1.
         let mut windowed_bridge =
-            StudioDaemonBridge::start_or_attach(&app_home, &cache_home, 15, ctx, false);
+            StudioDaemonBridge::start_or_attach(&app_home, &cache_home, 15, None, ctx, false);
         assert!(windowed_bridge.in_process_host().is_some());
         let status = windowed_bridge.status_snapshot();
         assert!(status.running);

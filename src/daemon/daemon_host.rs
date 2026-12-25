@@ -19,6 +19,8 @@ use super::priority_inference_scheduler::PriorityInferenceScheduler;
 use super::session_event::SessionEvent;
 use super::session_id::SessionId;
 use super::shared_model_host::SharedModelHost;
+use super::studio_window_command::StudioWindowCommand;
+use super::studio_window_hub::StudioWindowHub;
 use super::window_close_decision::WindowCloseDecision;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::window::control_studio_window;
@@ -54,6 +56,7 @@ pub struct DaemonHost {
     multiplexer: Arc<MicrophoneMultiplexer>,
     idle_tracker: Mutex<IdleShutdownTracker>,
     studio_windows: AtomicUsize,
+    window_hub: Arc<StudioWindowHub>,
     focus_window_requested: AtomicBool,
     focus_callback: Mutex<Option<StudioFocusCallback>>,
     cancellation: CancellationToken,
@@ -151,6 +154,7 @@ impl DaemonHost {
             multiplexer,
             idle_tracker: Mutex::new(IdleShutdownTracker::new(idle_timeout_minutes)),
             studio_windows: AtomicUsize::new(0),
+            window_hub: Arc::new(StudioWindowHub::default()),
             focus_window_requested: AtomicBool::new(false),
             focus_callback: Mutex::new(None),
             cancellation,
@@ -183,6 +187,12 @@ impl DaemonHost {
     #[must_use]
     pub const fn scheduler(&self) -> &Arc<PriorityInferenceScheduler<SharedModelHost>> {
         &self.scheduler
+    }
+
+    /// Registry routing `window page` and `window capture` commands to attached Studio windows.
+    #[must_use]
+    pub const fn window_hub(&self) -> &Arc<StudioWindowHub> {
+        &self.window_hub
     }
 
     /// Cooperative cancellation token governing the daemon's lifetime.
@@ -326,6 +336,22 @@ impl DaemonHost {
                     }
                 },
             };
+            if matches!(request, DaemonRequest::AttachStudioControl { .. }) {
+                if let DaemonRequest::AttachStudioControl { hwnd } = request
+                    && let Err(error) = self
+                        .handle_attach_studio_control(hwnd, &mut reader, &mut write_half)
+                        .await
+                {
+                    let _ = write_json_line(
+                        &mut write_half,
+                        &DaemonResponse::Error {
+                            message: format!("{error:#}"),
+                        },
+                    )
+                    .await;
+                }
+                return;
+            }
             let is_terminal = matches!(
                 request,
                 DaemonRequest::Stop
@@ -348,6 +374,10 @@ impl DaemonHost {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat IPC router dispatching each DaemonRequest variant explicitly"
+    )]
     async fn dispatch_request<W>(&self, request: DaemonRequest, writer: &mut W) -> Result<()>
     where
         W: AsyncWrite + Unpin,
@@ -388,6 +418,37 @@ impl DaemonHost {
             DaemonRequest::UnregisterStudioWindow => {
                 let decision = self.unregister_studio_window();
                 write_json_line(writer, &DaemonResponse::WindowClosePolicy { decision }).await?;
+            }
+            DaemonRequest::SelectStudioPage { hwnd, page } => {
+                self.handle_window_control_command(
+                    hwnd,
+                    StudioWindowCommand::SelectPage { page },
+                    Duration::from_secs(10),
+                    writer,
+                )
+                .await?;
+            }
+            DaemonRequest::CaptureStudioWindow { hwnd, region } => {
+                self.handle_window_control_command(
+                    hwnd,
+                    StudioWindowCommand::Capture { region },
+                    Duration::from_secs(15),
+                    writer,
+                )
+                .await?;
+            }
+            DaemonRequest::AttachStudioControl { .. } => {
+                eyre::bail!("AttachStudioControl must be handled as a bidirectional stream");
+            }
+            DaemonRequest::StudioControlReply { request_id, reply } => {
+                self.window_hub.complete_external_reply(request_id, reply);
+                write_json_line(
+                    writer,
+                    &DaemonResponse::Ack {
+                        message: "Window control reply recorded.".to_owned(),
+                    },
+                )
+                .await?;
             }
             DaemonRequest::UpdateIdleTimeout { minutes } => {
                 self.set_idle_timeout_minutes(minutes);
@@ -557,6 +618,80 @@ impl DaemonHost {
             }
         }
         let _ = write_json_line(writer, &DaemonResponse::StreamCompleted).await;
+        Ok(())
+    }
+
+    async fn handle_window_control_command<W>(
+        &self,
+        hwnd: Option<isize>,
+        command: StudioWindowCommand,
+        timeout: Duration,
+        writer: &mut W,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let reply = self.window_hub.dispatch(hwnd, command, timeout).await?;
+        write_json_line(writer, &DaemonResponse::StudioWindowControl { reply }).await
+    }
+
+    async fn handle_attach_studio_control<R, W>(
+        &self,
+        hwnd: Option<isize>,
+        reader: &mut BufReader<R>,
+        writer: &mut W,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (guard, mut command_rx) = self.window_hub.register_external(hwnd);
+        write_json_line(
+            writer,
+            &DaemonResponse::StudioControlAttached {
+                registration_id: guard.registration_id(),
+            },
+        )
+        .await?;
+        loop {
+            tokio::select! {
+                () = self.cancellation.cancelled() => break,
+                outbound = command_rx.recv() => {
+                    let Some((request_id, command)) = outbound else {
+                        break;
+                    };
+                    if write_json_line(
+                        writer,
+                        &DaemonResponse::StudioControlRequest {
+                            request_id,
+                            command,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                incoming = read_json_line::<_, DaemonRequest>(reader) => match incoming {
+                    Ok(Some(DaemonRequest::StudioControlReply { request_id, reply })) => {
+                        self.window_hub.complete_external_reply(request_id, reply);
+                    }
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(other)) => {
+                        let _ = write_json_line(
+                            writer,
+                            &DaemonResponse::Error {
+                                message: format!("unexpected frame on studio control stream: {other:?}"),
+                            },
+                        )
+                        .await;
+                        break;
+                    }
+                },
+            }
+        }
+        drop(guard);
         Ok(())
     }
 
@@ -807,6 +942,109 @@ mod tests {
         assert!(ack.contains("shutdown"));
         host.wait_for_shutdown().await;
         assert!(cancel.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daemon_ipc_routes_external_studio_control_page_and_capture() -> Result<()> {
+        use crate::daemon::studio_capture_region::StudioCaptureRegion;
+        use crate::daemon::studio_window_reply::StudioWindowReply;
+        use crate::ui_egui::nav::PageKind;
+        use tokio::sync::oneshot;
+
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().join("app"));
+        let cache_home = CacheHome(root.path().join("cache"));
+        let cancel = CancellationToken::new();
+        let host = DaemonHost::start_with_driver(
+            app_home.clone(),
+            cache_home,
+            15,
+            cancel.clone(),
+            Arc::new(SilentTestDriver),
+        )
+        .await?;
+
+        let stop_control = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_control);
+        let control_home = app_home.clone();
+        let control_task = tokio::spawn(async move {
+            let client = DaemonClient::connect_if_running(&control_home)
+                .await?
+                .expect("daemon reachable for studio control");
+            client
+                .serve_studio_control(
+                    Some(777),
+                    || stop_flag.load(Ordering::Acquire),
+                    |command| {
+                        let (tx, rx) = oneshot::channel();
+                        let reply = match command {
+                            StudioWindowCommand::SelectPage { page } => {
+                                StudioWindowReply::PageSelected {
+                                    page,
+                                    hwnd: Some(777),
+                                }
+                            }
+                            StudioWindowCommand::Capture { region } => {
+                                let (width, height) =
+                                    region.map_or((64, 32), |r| (r.width, r.height));
+                                StudioWindowReply::Captured {
+                                    png_bytes: vec![137, 80, 78, 71],
+                                    width,
+                                    height,
+                                    hwnd: Some(777),
+                                }
+                            }
+                        };
+                        let _ = tx.send(reply);
+                        rx
+                    },
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let caller_token = CancellationToken::new();
+        let mut caller = DaemonClient::connect_if_running(&app_home)
+            .await?
+            .expect("daemon reachable for caller");
+        let page_reply = caller_token
+            .with_async_scope(async |scope| {
+                caller
+                    .select_studio_page(Some(777), PageKind::Backlog, &scope)
+                    .await
+            })
+            .await?;
+        assert_eq!(
+            page_reply,
+            StudioWindowReply::PageSelected {
+                page: PageKind::Backlog,
+                hwnd: Some(777),
+            }
+        );
+
+        let region = StudioCaptureRegion::new(2, 3, 20, 10)?;
+        let capture_reply = caller_token
+            .with_async_scope(async |scope| {
+                caller
+                    .capture_studio_window(Some(777), Some(region), &scope)
+                    .await
+            })
+            .await?;
+        assert_eq!(
+            capture_reply,
+            StudioWindowReply::Captured {
+                png_bytes: vec![137, 80, 78, 71],
+                width: 20,
+                height: 10,
+                hwnd: Some(777),
+            }
+        );
+
+        stop_control.store(true, Ordering::Release);
+        control_task.await??;
+        host.request_shutdown("test complete");
+        host.wait_for_shutdown().await;
         Ok(())
     }
 }

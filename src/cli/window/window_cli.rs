@@ -1,12 +1,16 @@
 use crate::cli::output::CliOutput;
+use crate::cli::window::capture::WindowCaptureArgs;
 use crate::cli::window::focus::WindowFocusArgs;
 use crate::cli::window::hide::WindowHideArgs;
 use crate::cli::window::list::WindowListArgs;
+use crate::cli::window::page::WindowPageArgs;
 use crate::cli::window::show::WindowShowArgs;
+use crate::paths::AppHome;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
 use figue as args;
+use teamy_cancellation::CancellationScope;
 
 /// Inspect or control open Teamy Transcriber Studio windows.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -21,6 +25,10 @@ pub struct WindowArgs {
 pub enum WindowCommand {
     /// List open Teamy Transcriber windows.
     List(WindowListArgs),
+    /// Navigate an open Teamy Transcriber Studio window to a specific page.
+    Page(WindowPageArgs),
+    /// Capture an open Teamy Transcriber Studio window frame as a PNG file.
+    Capture(WindowCaptureArgs),
     /// Show or restore a Teamy Transcriber window.
     Show(WindowShowArgs),
     /// Focus and bring a Teamy Transcriber window to the foreground.
@@ -33,9 +41,15 @@ impl WindowArgs {
     /// # Errors
     ///
     /// Returns an error if the window subcommand fails.
-    pub async fn invoke(self) -> Result<CliOutput> {
+    pub async fn invoke(
+        self,
+        app_home: &AppHome,
+        cancellation: &CancellationScope,
+    ) -> Result<CliOutput> {
         match self.command {
             WindowCommand::List(args) => args.invoke().await,
+            WindowCommand::Page(args) => args.invoke(app_home, cancellation).await,
+            WindowCommand::Capture(args) => args.invoke(app_home, cancellation).await,
             WindowCommand::Show(args) => args.invoke().await,
             WindowCommand::Focus(args) => args.invoke().await,
             WindowCommand::Hide(args) => args.invoke().await,

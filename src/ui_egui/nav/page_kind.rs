@@ -1,9 +1,13 @@
 //! Studio navigation destinations shown in the left icon rail.
 
 use crate::ui_egui::icons::Icon;
+use arbitrary::Arbitrary;
+use facet::Facet;
 
 /// Top-level studio views selectable from the left navigation rail.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Facet, Arbitrary)]
+#[facet(rename_all = "kebab-case")]
+#[repr(u8)]
 pub enum PageKind {
     #[default]
     Live,
@@ -15,6 +19,8 @@ pub enum PageKind {
     Diagnostics,
     Backlog,
 }
+
+cloud_terrastodon_registry::register_thing!(PageKind);
 
 impl PageKind {
     /// Every page kind in rail order.
@@ -28,6 +34,21 @@ impl PageKind {
         Self::Diagnostics,
         Self::Backlog,
     ];
+
+    /// Stable kebab-case slug matching CLI and IPC spellings.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Timeline => "timeline",
+            Self::Waveforms => "waveforms",
+            Self::EventLog => "event-log",
+            Self::Recordings => "recordings",
+            Self::Hotkeys => "hotkeys",
+            Self::Diagnostics => "diagnostics",
+            Self::Backlog => "backlog",
+        }
+    }
 
     /// Human-readable page name.
     #[must_use]
