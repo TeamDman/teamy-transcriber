@@ -66,6 +66,12 @@ impl ProviderOperation for ListenArgs {
 }
 
 impl ListenArgs {
+    /// Whether `--save` was requested to persist paired Studio transcripts.
+    #[must_use]
+    pub const fn save(&self) -> bool {
+        self.live.save
+    }
+
     #[cfg(feature = "ctmp-provider")]
     pub(crate) fn stream(
         self,

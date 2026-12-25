@@ -16,6 +16,8 @@ use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
 use crate::storage::RecordingStore;
+use crate::ui_egui::studio_settings::StudioSettings;
+use crate::ui_egui::transcript_directory::TranscriptDirectory;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use eyre::bail;
@@ -53,6 +55,10 @@ pub(crate) struct LiveTranscribeArgs {
     /// Also write timestamped transcript entries to a new JSON Lines file.
     #[facet(args::named)]
     transcript_file: Option<String>,
+    /// Save paired plain/detailed transcripts into the Studio transcript directory (ignored when `--transcript-file` is set).
+    #[facet(args::named, default)]
+    #[arbitrary(default)]
+    pub save: bool,
 }
 
 impl LiveTranscribeArgs {
@@ -132,6 +138,8 @@ impl LiveTranscribeArgs {
                 source_names
             );
         }
+        let studio_transcript_dir =
+            resolve_save_transcript_dir(self.save, self.transcript_file.as_deref(), app_home)?;
         let captures = devices
             .into_iter()
             .map(|(source, id)| CaptureInput::device(source, id, duration))
@@ -150,7 +158,7 @@ impl LiveTranscribeArgs {
                 keep_recording: self.keep_recording,
                 inactivity,
                 transcript_file: self.transcript_file.map(PathBuf::from),
-                studio_transcript_dir: None,
+                studio_transcript_dir,
                 telemetry: None,
                 flush_signal: None,
                 rotate_signal: None,
@@ -162,5 +170,91 @@ impl LiveTranscribeArgs {
         )?;
         tracing::info!("Capture stopped; all queued transcription drained.");
         Ok(CliOutput::none(elapsed_duration_warn_threshold))
+    }
+}
+
+fn clean_speaker_label(raw: &str, default: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_control) {
+        default.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn resolve_save_transcript_dir(
+    save: bool,
+    transcript_file: Option<&str>,
+    app_home: &AppHome,
+) -> Result<Option<(PathBuf, [String; 2])>> {
+    if !save || transcript_file.is_some() {
+        return Ok(None);
+    }
+    let settings = StudioSettings::load(app_home)?;
+    let (home, directory) = if settings.private {
+        (
+            AppHome(app_home.join("private")),
+            TranscriptDirectory::Default,
+        )
+    } else {
+        (app_home.clone(), settings.transcript_directory.clone())
+    };
+    let dir = directory.ensure_available(&home)?;
+    let labels = [
+        clean_speaker_label(&settings.mic_label, "Mic"),
+        clean_speaker_label(&settings.system_label, "System"),
+    ];
+    Ok(Some((dir, labels)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_opt_in_only_resolves_studio_transcript_dir_when_requested_without_transcript_file()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().to_path_buf());
+
+        // Default (`save = false`) must never resolve or create a transcript directory.
+        assert_eq!(resolve_save_transcript_dir(false, None, &app_home)?, None);
+        assert!(!root.path().join("transcripts").exists());
+
+        // Explicit `--transcript-file` suppresses Studio transcript auto-saving even if `--save` is set.
+        assert_eq!(
+            resolve_save_transcript_dir(true, Some("explicit.jsonl"), &app_home)?,
+            None
+        );
+        assert!(!root.path().join("transcripts").exists());
+
+        // `--save` without `--transcript-file` resolves and creates the Studio transcript directory.
+        let resolved = resolve_save_transcript_dir(true, None, &app_home)?
+            .expect("expected resolved Studio transcript directory");
+        assert_eq!(resolved.0, root.path().join("transcripts"));
+        assert!(resolved.0.is_dir());
+        assert_eq!(resolved.1, ["Mic".to_owned(), "System".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn save_opt_in_honors_custom_studio_directory_and_speaker_labels() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let custom_dir = root.path().join("custom-transcripts");
+        std::fs::create_dir_all(&custom_dir)?;
+        let app_home = AppHome(root.path().join("app"));
+        let settings = StudioSettings {
+            mic_label: "Host".into(),
+            system_label: "Guest".into(),
+            transcript_directory: TranscriptDirectory::Custom(custom_dir.clone()),
+            ..StudioSettings::default()
+        };
+        settings.save(&app_home)?;
+
+        let resolved = resolve_save_transcript_dir(true, None, &app_home)?
+            .expect("expected custom Studio transcript directory");
+        assert_eq!(resolved.0, custom_dir);
+        assert_eq!(resolved.1, ["Host".to_owned(), "Guest".to_owned()]);
+        Ok(())
     }
 }

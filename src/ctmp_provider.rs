@@ -10,6 +10,7 @@ use crate::cli::recording::show::RecordingShowArgs;
 use crate::cli::recording::start::RecordingStartArgs;
 use crate::cli::recording::stop::RecordingStopArgs;
 use crate::cli::recording::toggle::RecordingToggleArgs;
+use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::utterances::UtterancesArgs;
 use crate::cli::window::focus::WindowFocusArgs;
 use crate::cli::window::hide::WindowHideArgs;
@@ -242,6 +243,10 @@ async fn invoke(
             let service = (AppHome::resolve()?, CacheHome::resolve()?);
             invoke_op::<ModelShowArgs>(json, &service, &token, &events).await?;
         }
+        ["teamy-transcriber", "transcribe"] => {
+            let service = (AppHome::resolve()?, CacheHome::resolve()?);
+            invoke_op::<TranscribeArgs>(json, &service, &token, &events).await?;
+        }
         _ => return Err(eyre!("unsupported operation for this CTMP provider")),
     }
     on_disconnect.0 = None;
@@ -325,6 +330,7 @@ mod tests {
             "document show",
             "utterances",
             "listen",
+            "transcribe",
             "window list",
             "window show",
             "window focus",
@@ -377,6 +383,67 @@ mod tests {
         let status = bridge.child("status").unwrap().contract.as_ref().unwrap();
         assert!(matches!(status.output, Output::Value(_)));
         assert_eq!(status.effects, [Effect::Read]);
+
+        let transcribe = root.child("transcribe").unwrap().contract.as_ref().unwrap();
+        assert!(matches!(transcribe.output, Output::Value(_)));
+        assert_eq!(transcribe.effects, [Effect::Read, Effect::Write]);
+        Ok(())
+    }
+
+    #[test]
+    fn transcribe_contract_exports_structured_value_and_validates_payloads() -> Result<()> {
+        use crate::cli::transcribe::TranscribeFileOutput;
+        use crate::cli::transcribe::TranscribeOutput;
+        use crate::cli::transcribe::TranscribeSegment;
+        use cloud_terrastodon_ctmp::validate_ctmp_payload;
+        use std::path::PathBuf;
+
+        let manifest = registration()?;
+        let decoded = Manifest::decode(manifest.encode()?.as_bytes())?;
+        let descriptor = &decoded.mods[0];
+        let root = &descriptor.commands[0];
+        let transcribe = root.child("transcribe").expect("missing transcribe node");
+        let contract = transcribe
+            .contract
+            .as_ref()
+            .expect("missing transcribe contract");
+        let Output::Value(output_type_id) = &contract.output else {
+            panic!(
+                "expected Output::Value for transcribe, got {:?}",
+                contract.output
+            );
+        };
+
+        let request = CtmpCallRequest {
+            command_path: vec!["teamy-transcriber".into(), "transcribe".into()],
+            arguments_json: r#"{"sources":["clip.wav"],"phonemes":true}"#.into(),
+            pipeline_input_json: None,
+            streaming: false,
+        };
+        request.validate(descriptor)?;
+        let decoded_args: TranscribeArgs = facet_json::from_str(&request.arguments_json)?;
+        assert_eq!(decoded_args.sources, vec!["clip.wav".to_owned()]);
+        assert!(decoded_args.phonemes);
+        assert_eq!(decoded_args.output, None);
+
+        let sample_output = TranscribeOutput::from_files(
+            vec![TranscribeFileOutput {
+                source: Some("clip.wav".into()),
+                recording_id: "00000000-0000-0000-0000-000000000001".into(),
+                text: "həloʊ".into(),
+                phonemes: Some("həloʊ".into()),
+                no_speech: false,
+                segments: vec![TranscribeSegment {
+                    start_ms: 0,
+                    end_ms: 600,
+                    text: "həloʊ".into(),
+                }],
+                output_path: Some(PathBuf::from("out.txt")),
+            }],
+            true,
+        );
+        let output_json = facet_json::to_string(&sample_output)?;
+        validate_ctmp_payload(descriptor, output_type_id, &output_json)?;
         Ok(())
     }
 
@@ -393,6 +460,23 @@ mod tests {
         request.validate(descriptor)?;
         let decoded: ListenArgs = facet_json::from_str(&request.arguments_json)?;
         assert_eq!(decoded.device_id, None);
+        assert!(!decoded.save());
+        Ok(())
+    }
+
+    #[test]
+    fn listen_args_save_flag_validates_and_defaults_to_false() -> Result<()> {
+        let manifest = registration()?;
+        let descriptor = &manifest.mods[0];
+        let request = CtmpCallRequest {
+            command_path: vec!["teamy-transcriber".into(), "listen".into()],
+            arguments_json: r#"{"save":true,"duration_ms":5000}"#.into(),
+            pipeline_input_json: None,
+            streaming: true,
+        };
+        request.validate(descriptor)?;
+        let decoded: ListenArgs = facet_json::from_str(&request.arguments_json)?;
+        assert!(decoded.save());
         Ok(())
     }
 
@@ -426,6 +510,7 @@ mod tests {
         request.validate(descriptor)?;
         let decoded: ListenArgs = facet_json::from_str(&request.arguments_json)?;
         assert_eq!(decoded.device_id, None);
+        assert!(!decoded.save());
         Ok(())
     }
 
@@ -546,6 +631,7 @@ mod tests {
             false,
         )?;
         check_empty::<ModelShowArgs>(descriptor, &["teamy-transcriber", "model", "show"], false)?;
+        check_empty::<TranscribeArgs>(descriptor, &["teamy-transcriber", "transcribe"], false)?;
 
         let playback: PlaybackTranscribeArgs = facet_json::from_str("{}")?;
         assert_eq!(playback.device_id, None);

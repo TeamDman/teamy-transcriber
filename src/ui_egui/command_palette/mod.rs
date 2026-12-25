@@ -281,7 +281,7 @@ mod tests {
         );
 
         palette.set_query("no-such-command-xyz", &context);
-        assert!(palette.filtered_commands(&context).is_empty());
+        assert_eq!(palette.filtered_commands(&context), Vec::new());
     }
 
     #[test]

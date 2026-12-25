@@ -2139,6 +2139,10 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end disconnect and replay scenario verifies durable cursor progression"
+    )]
     fn drop_tracks_unsent_utterances_and_explicit_replay_persists_durable_ndjson_cursors() {
         use crate::live_microphone::LiveTelemetryEvent;
         use crate::live_microphone::StudioTranscriptPaths;

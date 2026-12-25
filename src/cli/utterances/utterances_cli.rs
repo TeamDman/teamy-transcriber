@@ -576,6 +576,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end NDJSON fixture verifies parsing, deduplication, and cutoffs in one scenario"
+    )]
     fn detailed_ndjson_parses_exact_millis_and_deduplicates_sibling_plain_txt() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("transcriber-ndjson-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir)?;

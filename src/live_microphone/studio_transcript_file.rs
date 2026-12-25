@@ -299,6 +299,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end dual transcript fixture verifies plain and detailed output together"
+    )]
     fn plain_and_detailed_files_follow_exact_formats_and_collision_suffixes() -> Result<()> {
         let dir = env::temp_dir().join(format!("studio-dual-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir)?;

@@ -1,4 +1,9 @@
 use super::batch;
+use super::recognized_audio::RecognizedAudio;
+use super::transcribe_file_output::TranscribeFileOutput;
+use super::transcribe_output::TranscribeOutput;
+use super::transcribe_segment::TranscribeSegment;
+use super::transcribe_subspace::TranscribeSubspace;
 use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::decode_token_limit::DecodeTokenLimit;
 use crate::cli::output::CliOutput;
@@ -27,6 +32,10 @@ use crate::workflow::asset_kind_for_path;
 use crate::workflow::audio_path_for_profile;
 use crate::workflow::prepare_recording;
 use arbitrary::Arbitrary;
+use cloud_terrastodon_registry::ActionSubspaceSpec;
+use cloud_terrastodon_registry::Effect;
+use cloud_terrastodon_registry::ExecutionFuture;
+use cloud_terrastodon_registry::ProviderOperation;
 use eyre::Context;
 use eyre::Result;
 use eyre::ensure;
@@ -37,6 +46,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 use teamy_whisper_native::CudaDeviceIndex;
+use tokio::task::spawn_blocking;
 
 /// Import, prepare and transcribe media; remove intermediate work after successful output.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -74,6 +84,52 @@ pub struct TranscribeArgs {
     /// Maximum generated tokens per clip (default 448).
     #[facet(args::named)]
     pub max_decode_tokens: Option<DecodeTokenLimit>,
+}
+
+cloud_terrastodon_registry::register_thing!(TranscribeArgs);
+cloud_terrastodon_registry::register_operation!(TranscribeArgs, provider);
+
+impl ProviderOperation for TranscribeArgs {
+    type Service = (AppHome, CacheHome);
+    type Output = TranscribeOutput;
+    type Error = eyre::Report;
+    type Subspace = TranscribeSubspace;
+
+    fn subspace(&self) -> Self::Subspace {
+        if self.output.is_some() || self.keep_recording {
+            TranscribeSubspace::WriteOutput
+        } else {
+            TranscribeSubspace::ReadOnly
+        }
+    }
+
+    fn subspace_spec(subspace: Self::Subspace) -> ActionSubspaceSpec {
+        match subspace {
+            TranscribeSubspace::ReadOnly => ActionSubspaceSpec::leaf(&[Effect::Read]),
+            TranscribeSubspace::WriteOutput => {
+                ActionSubspaceSpec::leaf(&[Effect::Read, Effect::Write])
+            }
+        }
+    }
+
+    fn invoke<'a>(
+        self,
+        service: &'a Self::Service,
+        scope: &'a CancellationScope,
+    ) -> ExecutionFuture<'a, Self::Output> {
+        Box::pin(async move {
+            let app_home = service.0.clone();
+            let cache_home = service.1.clone();
+            let scope = scope.clone();
+            spawn_blocking(move || {
+                scope.with_scope(|blocking_scope| {
+                    self.transcribe_for_ctmp(&app_home, &cache_home, &blocking_scope)
+                })
+            })
+            .await
+            .map_err(|error| eyre::eyre!("transcription task panicked: {error}"))?
+        })
+    }
 }
 
 #[derive(Debug, Facet)]
@@ -130,14 +186,7 @@ impl Recovery {
 }
 
 impl TranscribeArgs {
-    /// # Errors
-    /// Returns a stage-specific error, retaining created recordings for --resume.
-    pub fn invoke(
-        self,
-        app_home: &AppHome,
-        cache_home: &CacheHome,
-        cancellation: &CancellationScope,
-    ) -> Result<CliOutput> {
+    fn validate_options(&self) -> Result<()> {
         ensure!(
             self.sources.is_empty() == self.resume.is_some(),
             "supply one or more media files OR --resume <recording-id>"
@@ -158,6 +207,97 @@ impl TranscribeArgs {
             !self.phonemes || (!self.no_vad && self.max_decode_tokens.is_none()),
             "--no-vad and --max-decode-tokens only apply to Whisper text mode"
         );
+        Ok(())
+    }
+
+    /// Execute transcription for CTMP, returning structured results without writing
+    /// implicit sidecar files when `--output` is omitted.
+    ///
+    /// # Errors
+    /// Returns a stage-specific error, retaining created recordings for `--resume`.
+    pub(crate) fn transcribe_for_ctmp(
+        self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        cancellation: &CancellationScope,
+    ) -> Result<TranscribeOutput> {
+        self.validate_options()?;
+        if self.sources.len() > 1 {
+            ensure!(
+                self.output.is_none(),
+                "--output only accepts one input or --resume; batch outputs are named automatically"
+            );
+            // CTMP never writes implicit sidecars beside inputs: return every
+            // transcript directly so the host shell owns all file writes.
+            let sources = self
+                .sources
+                .iter()
+                .map(|source| batch::canonical_source(source))
+                .collect::<Result<Vec<_>>>()?;
+            let mut model = None;
+            let mut completed = Vec::with_capacity(sources.len());
+            for source in sources {
+                cancellation.bail_if_cancelled().wrap_err_with(|| {
+                    format!("batch stopped after {} completed file(s)", completed.len())
+                })?;
+                let output = self
+                    .run_one(
+                        app_home,
+                        cache_home,
+                        Some(source.clone()),
+                        None,
+                        cancellation,
+                        &mut model,
+                    )
+                    .wrap_err_with(|| {
+                        format!(
+                            "batch stopped on {}; {} earlier file(s) completed; later inputs were not processed",
+                            source.display(),
+                            completed.len(),
+                        )
+                    })?;
+                let file_output = output.file_output.clone();
+                output.after_emit().wrap_err_with(|| {
+                    format!(
+                        "batch stopped during cleanup after transcribing {} ({} file(s) completed; later inputs were not processed)",
+                        source.display(),
+                        completed.len(),
+                    )
+                })?;
+                completed.push(file_output);
+            }
+            return Ok(TranscribeOutput::from_files(completed, self.phonemes));
+        }
+        let source = self
+            .sources
+            .first()
+            .map(|source| batch::canonical_source(source))
+            .transpose()?;
+        let output = self.run_one(
+            app_home,
+            cache_home,
+            source,
+            self.output.as_deref().map(Path::new),
+            cancellation,
+            &mut None,
+        )?;
+        let file_output = output.file_output.clone();
+        output.after_emit()?;
+        Ok(TranscribeOutput::from_files(
+            vec![file_output],
+            self.phonemes,
+        ))
+    }
+
+    /// # Errors
+    /// Returns a stage-specific error, retaining created recordings for --resume.
+    pub fn invoke(
+        self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        cancellation: &CancellationScope,
+    ) -> Result<CliOutput> {
+        self.validate_options()?;
         if self.sources.len() > 1 {
             ensure!(
                 self.output.is_none(),
@@ -233,7 +373,7 @@ impl TranscribeArgs {
         output_path: Option<&Path>,
         cancellation: &CancellationScope,
         model: &mut Option<ResidentModel>,
-    ) -> Result<TranscribeOutput> {
+    ) -> Result<TranscribeCliOutput> {
         cancellation.bail_if_cancelled()?;
         let recovery = Recovery {
             store: RecordingStore::new(app_home.as_ref()),
@@ -241,7 +381,8 @@ impl TranscribeArgs {
             phonemes: self.phonemes,
         };
         let id = recovery.id;
-        if let Some(path) = source {
+        let resolved_source = if let Some(path) = source {
+            let source_text = path.display().to_string();
             let kind = self
                 .kind
                 .map_or_else(|| asset_kind_for_path(&path), RecordingKind::asset_kind);
@@ -259,24 +400,28 @@ impl TranscribeArgs {
             operation.map_err(|error| {
                 recovery.error("recording creation (state may be partial)", error)
             })?;
+            Some(source_text)
         } else {
-            recovery
+            let recording = recovery
                 .store
                 .load_recording(id)
                 .map_err(|error| recovery.error("resume", error.into()))?;
-        }
-        let report = self
+            Some(recording.source.path)
+        };
+        let (report, file_output) = self
             .run(
                 app_home,
                 cache_home,
                 &recovery,
+                resolved_source,
                 output_path,
                 cancellation,
                 model,
             )
             .map_err(|error| recovery.error("transcription workflow", error))?;
-        Ok(TranscribeOutput {
+        Ok(TranscribeCliOutput {
             report,
+            file_output,
             recovery,
             cancellation: cancellation.clone(),
         })
@@ -310,15 +455,20 @@ impl TranscribeArgs {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-file transcription keeps homes, recovery, source label, output path, cancellation, and resident model explicit"
+    )]
     fn run(
         &self,
         app_home: &AppHome,
         cache_home: &CacheHome,
         recovery: &Recovery,
+        source: Option<String>,
         output_path: Option<&Path>,
         cancellation: &CancellationScope,
         model: &mut Option<ResidentModel>,
-    ) -> Result<TranscribeReport> {
+    ) -> Result<(TranscribeReport, TranscribeFileOutput)> {
         cancellation.bail_if_cancelled()?;
         let model = match model {
             Some(existing) => existing,
@@ -326,11 +476,66 @@ impl TranscribeArgs {
         };
         let audio = Self::prepare_audio(recovery)?;
         cancellation.bail_if_cancelled()?;
-        let (text, no_speech, chunk_count) = match model {
+        let recognized = self.recognize_audio(model, recovery, &audio, cancellation)?;
+        if !self.keep_recording {
+            recovery.checked_directory()?;
+        }
+        let written_output_path = if let Some(path) = output_path {
+            let parent = batch::canonical_parent(path)?;
+            ensure!(
+                !parent.starts_with(recovery.store.recording_dir(recovery.id).canonicalize()?),
+                "output must be outside the recording directory"
+            );
+            let filename = path
+                .file_name()
+                .ok_or_else(|| eyre::eyre!("missing output filename"))?;
+            let destination = parent.join(filename);
+            batch::publish_new(&destination, &recognized.text, cancellation)?;
+            Some(destination)
+        } else {
+            None
+        };
+        let recording_id = recovery.id.to_string();
+        let file_output = TranscribeFileOutput {
+            source,
+            recording_id: recording_id.clone(),
+            text: recognized.text.clone(),
+            phonemes: recognized.phonemes,
+            no_speech: recognized.no_speech,
+            segments: recognized.segments,
+            output_path: written_output_path,
+        };
+        let report = TranscribeReport {
+            recording_id,
+            text: recognized.text,
+            no_speech: recognized.no_speech,
+            chunk_count: recognized.chunk_count,
+            cleanup_requested: !self.keep_recording,
+            output_path: output_path.map(|path| path.display().to_string()),
+        };
+        Ok((report, file_output))
+    }
+
+    fn recognize_audio(
+        &self,
+        model: &mut ResidentModel,
+        recovery: &Recovery,
+        audio: &Path,
+        cancellation: &CancellationScope,
+    ) -> Result<RecognizedAudio> {
+        match model {
             ResidentModel::Phones(model) => {
-                let chunks = crate::phone_runtime::recognize_wav(model, &audio, Some(cancellation))
+                let chunks = crate::phone_runtime::recognize_wav(model, audio, Some(cancellation))
                     .wrap_err("phone recognition")?;
                 cancellation.bail_if_cancelled()?;
+                let segments = chunks
+                    .iter()
+                    .map(|chunk| TranscribeSegment {
+                        start_ms: chunk.start_ms,
+                        end_ms: chunk.start_ms.saturating_add(chunk.duration_ms),
+                        text: chunk.ipa.clone(),
+                    })
+                    .collect::<Vec<_>>();
                 let text = chunks
                     .iter()
                     .map(|chunk| chunk.ipa.as_str())
@@ -350,7 +555,14 @@ impl TranscribeArgs {
                     })?,
                 )
                 .wrap_err("saving phone results")?;
-                (text, no_speech, chunk_count)
+                let phonemes = Some(text.clone());
+                Ok(RecognizedAudio {
+                    text,
+                    phonemes,
+                    segments,
+                    no_speech,
+                    chunk_count,
+                })
             }
             ResidentModel::Whisper { session, options } => {
                 let report = if self.resume.is_some() {
@@ -374,37 +586,30 @@ impl TranscribeArgs {
                     !report.cancelled && !cancellation.is_cancelled(),
                     "transcription cancelled"
                 );
+                let segments = report
+                    .chunks
+                    .iter()
+                    .map(|chunk| TranscribeSegment {
+                        start_ms: chunk.source_range.start_us / 1_000,
+                        end_ms: chunk.source_range.end_us / 1_000,
+                        text: chunk.text.trim().to_owned(),
+                    })
+                    .collect::<Vec<_>>();
                 let text = report
                     .chunks
                     .iter()
                     .map(|chunk| chunk.text.trim())
                     .collect::<Vec<_>>()
                     .join("\n");
-                (text, report.no_speech, report.chunks.len())
+                Ok(RecognizedAudio {
+                    text,
+                    phonemes: None,
+                    segments,
+                    no_speech: report.no_speech,
+                    chunk_count: report.chunks.len(),
+                })
             }
-        };
-        if !self.keep_recording {
-            recovery.checked_directory()?;
         }
-        if let Some(path) = output_path {
-            let parent = batch::canonical_parent(path)?;
-            ensure!(
-                !parent.starts_with(recovery.store.recording_dir(recovery.id).canonicalize()?),
-                "output must be outside the recording directory"
-            );
-            let filename = path
-                .file_name()
-                .ok_or_else(|| eyre::eyre!("missing output filename"))?;
-            batch::publish_new(&parent.join(filename), &text, cancellation)?;
-        }
-        Ok(TranscribeReport {
-            recording_id: recovery.id.to_string(),
-            text,
-            no_speech,
-            chunk_count,
-            cleanup_requested: !self.keep_recording,
-            output_path: output_path.map(|path| path.display().to_string()),
-        })
     }
 
     fn prepare_audio(recovery: &Recovery) -> Result<PathBuf> {
@@ -480,13 +685,14 @@ impl CliOutputValue for BatchOutput {
 }
 
 #[derive(Debug)]
-struct TranscribeOutput {
+struct TranscribeCliOutput {
     report: TranscribeReport,
+    file_output: TranscribeFileOutput,
     recovery: Recovery,
     cancellation: CancellationScope,
 }
 
-impl CliOutputValue for TranscribeOutput {
+impl CliOutputValue for TranscribeCliOutput {
     fn write_to(
         &self,
         format: OutputFormat,
@@ -569,9 +775,19 @@ mod tests {
             cleanup_requested: true,
             output_path: None,
         };
+        let file_output = TranscribeFileOutput {
+            source: Some(source.display().to_string()),
+            recording_id: id.to_string(),
+            text: "transcribed text".into(),
+            phonemes: None,
+            no_speech: false,
+            segments: Vec::new(),
+            output_path: None,
+        };
         let output = CliOutput::custom(
-            TranscribeOutput {
+            TranscribeCliOutput {
                 report,
+                file_output,
                 recovery: Recovery {
                     store,
                     id,
@@ -700,5 +916,97 @@ mod tests {
         assert!(error.to_string().contains("original source is inside"));
         assert_eq!(std::fs::read(source).unwrap(), b"original");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ctmp_multi_source_does_not_plan_or_touch_sidecar_files() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let a = root.join("clip_a.wav");
+        let b = root.join("clip_b.wav");
+        std::fs::write(&a, b"a")?;
+        std::fs::write(&b, b"b")?;
+        // Pre-creating a sibling sidecar causes standalone CLI batch preflight to
+        // fail with "transcript already exists", whereas CTMP must never inspect or
+        // write implicit sidecar files when `--output` is omitted.
+        let sidecar = root.join("clip_b.wav.transcript.txt");
+        std::fs::write(&sidecar, b"existing-user-file")?;
+
+        let app_home = AppHome(root.join("app"));
+        let cache_home = CacheHome(root.join("cache"));
+        let args = TranscribeArgs {
+            sources: vec![a.display().to_string(), b.display().to_string()],
+            resume: None,
+            kind: None,
+            model_dir: Some(root.join("missing-model").display().to_string()),
+            phonemes: false,
+            phone_model_dir: None,
+            output: None,
+            keep_recording: false,
+            no_vad: false,
+            max_decode_tokens: None,
+        };
+        assert_eq!(args.subspace(), TranscribeSubspace::ReadOnly);
+
+        let error = CancellationToken::new()
+            .with_scope(|scope| args.transcribe_for_ctmp(&app_home, &cache_home, &scope))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("transcript already exists"),
+            "CTMP must not preflight or write sidecars: {message}"
+        );
+        assert!(
+            message.contains("model validation"),
+            "expected model validation failure after skipping sidecar planning: {message}"
+        );
+        assert_eq!(std::fs::read(&sidecar)?, b"existing-user-file");
+        assert!(!root.join("clip_a.wav.transcript.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn transcribe_output_aggregates_single_and_multi_file_results() {
+        let single = TranscribeFileOutput {
+            source: Some("clip.wav".into()),
+            recording_id: "rec-1".into(),
+            text: "hello world".into(),
+            phonemes: None,
+            no_speech: false,
+            segments: vec![TranscribeSegment {
+                start_ms: 0,
+                end_ms: 1_200,
+                text: "hello world".into(),
+            }],
+            output_path: None,
+        };
+        let aggregate_single = TranscribeOutput::from_files(vec![single.clone()], false);
+        assert_eq!(aggregate_single.source.as_deref(), Some("clip.wav"));
+        assert_eq!(aggregate_single.recording_id.as_deref(), Some("rec-1"));
+        assert_eq!(aggregate_single.text, "hello world");
+        assert_eq!(aggregate_single.phonemes, None);
+        assert_eq!(aggregate_single.segments.len(), 1);
+        assert_eq!(aggregate_single.files.len(), 1);
+
+        let second = TranscribeFileOutput {
+            source: Some("clip2.wav".into()),
+            recording_id: "rec-2".into(),
+            text: "second clip".into(),
+            phonemes: None,
+            no_speech: false,
+            segments: vec![TranscribeSegment {
+                start_ms: 100,
+                end_ms: 900,
+                text: "second clip".into(),
+            }],
+            output_path: None,
+        };
+        let aggregate_multi = TranscribeOutput::from_files(vec![single, second], false);
+        assert_eq!(aggregate_multi.source, None);
+        assert_eq!(aggregate_multi.recording_id, None);
+        assert_eq!(aggregate_multi.text, "hello world\n\nsecond clip");
+        assert_eq!(aggregate_multi.segments.len(), 2);
+        assert_eq!(aggregate_multi.files.len(), 2);
+        assert_eq!(aggregate_multi.output_path, None);
     }
 }
