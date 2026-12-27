@@ -13,6 +13,7 @@ use crate::cli::recording::show::RecordingShowArgs;
 use crate::cli::recording::start::RecordingStartArgs;
 use crate::cli::recording::stop::RecordingStopArgs;
 use crate::cli::recording::toggle::RecordingToggleArgs;
+use crate::cli::status::StatusArgs;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::utterances::UtterancesArgs;
 use crate::cli::window::capture::WindowCaptureArgs;
@@ -169,6 +170,10 @@ where
     emit_value(events, &value).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "CTMP dispatch table matches each supported command path explicitly"
+)]
 async fn invoke(
     request: CtmpCallRequest,
     events: Sender<CtmpStreamEvent>,
@@ -260,6 +265,9 @@ async fn invoke(
         }
         ["teamy-transcriber", "daemon", "status"] => {
             invoke_op::<DaemonStatusArgs>(json, &AppHome::resolve()?, &token, &events).await?;
+        }
+        ["teamy-transcriber", "status"] => {
+            invoke_op::<StatusArgs>(json, &AppHome::resolve()?, &token, &events).await?;
         }
         ["teamy-transcriber", "daemon", "backlog"] => {
             invoke_op::<DaemonBacklogArgs>(json, &AppHome::resolve()?, &token, &events).await?;
@@ -354,6 +362,7 @@ mod tests {
             "daemon status",
             "daemon backlog",
             "daemon stop",
+            "status",
             "window list",
             "window page",
             "window capture",
@@ -672,6 +681,7 @@ mod tests {
             false,
         )?;
         check_empty::<DaemonStopArgs>(descriptor, &["teamy-transcriber", "daemon", "stop"], false)?;
+        check_empty::<StatusArgs>(descriptor, &["teamy-transcriber", "status"], false)?;
 
         let playback: PlaybackTranscribeArgs = facet_json::from_str("{}")?;
         assert_eq!(playback.device_id, None);

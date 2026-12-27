@@ -61,7 +61,7 @@ impl DaemonStatusArgs {
     }
 }
 
-async fn query_daemon_status(app_home: &AppHome) -> Result<DaemonStatusReport> {
+pub(crate) async fn query_daemon_status(app_home: &AppHome) -> Result<DaemonStatusReport> {
     let Some(mut client) = DaemonClient::connect_if_running(app_home).await? else {
         return Ok(DaemonStatusReport::not_running(
             DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES,

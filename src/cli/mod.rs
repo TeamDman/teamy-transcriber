@@ -21,6 +21,7 @@ pub mod playback;
 pub mod positive_milliseconds;
 pub mod recording;
 pub mod recording_chunk_milliseconds;
+pub mod status;
 pub mod studio_preferences;
 pub mod transcribe;
 pub mod transcript;
@@ -42,6 +43,7 @@ use crate::cli::model::ModelArgs;
 use crate::cli::output::CliOutput;
 use crate::cli::playback::PlaybackArgs;
 use crate::cli::recording::RecordingArgs;
+use crate::cli::status::StatusArgs;
 use crate::cli::utterances::UtterancesArgs;
 use crate::cli::verify::VerifyArgs;
 use crate::cli::window::WindowArgs;
@@ -148,6 +150,8 @@ pub enum Command {
     Playback(PlaybackArgs),
     /// Recording and clip commands.
     Recording(RecordingArgs),
+    /// Inspect overall daemon, process, open Studio window, and RAM/VRAM status.
+    Status(StatusArgs),
     /// Inspect saved Studio preferences or change them while Studio is closed.
     StudioPreferences(studio_preferences::StudioPreferencesArgs),
     /// Transcribe one or more media files, printing text or writing sidecar files.
@@ -201,6 +205,7 @@ impl Command {
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Recording(args) => args.invoke(app_home, cache_home).await,
+            Command::Status(args) => args.invoke(app_home, cancellation).await,
             Command::StudioPreferences(args) => args.invoke(app_home),
             Command::Transcribe(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Transcript(args) => args.invoke(app_home, cache_home, cancellation),
