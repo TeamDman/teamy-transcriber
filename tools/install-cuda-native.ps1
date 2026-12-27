@@ -2,10 +2,20 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [string]$CudaRoot = $env:CUDA_PATH,
-    [switch]$Stop
+    [switch]$Stop,
+    [switch]$Sign,
+    [switch]$SignScripts
 )
 
 $ErrorActionPreference = 'Stop'
+
+$brokerCmd = $null
+if ($Sign -or $SignScripts) {
+    $brokerCmd = Get-Command teamy-broker -ErrorAction SilentlyContinue
+    if (-not $brokerCmd) {
+        throw 'teamy-broker was not found on PATH. Install teamy-broker or omit -Sign / -SignScripts for standalone unsigned builds.'
+    }
+}
 $repo = Split-Path $PSScriptRoot -Parent
 $installRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
 $destination = Join-Path $installRoot 'bin'
@@ -87,6 +97,17 @@ try {
         throw "Missing installed executable: $executable"
     }
     & 'D:/Repos/Azure/Cloud-Terrastodon/tools/package-ctmp.ps1' -Executable $executable -Dependencies @($dependencies.Name)
+    if ($Sign) {
+        & $brokerCmd.Source sign `
+            $executable `
+            --tier app-code-signing `
+            --target-app teamy-transcriber `
+            --purpose "Sign teamy-transcriber binary" `
+            --requesting-app teamy-transcriber-install
+        if ($LASTEXITCODE -ne 0) {
+            throw "teamy-broker sign exited with code $LASTEXITCODE"
+        }
+    }
     # Match the TTS installer's loader check: runtime DLLs must be usable
     # beside the executable, without compiler directories on PATH.
     $savedPath = $env:PATH
@@ -146,4 +167,16 @@ try {
     }
 } finally {
     Pop-Location
+}
+
+if ($SignScripts) {
+    & $brokerCmd.Source sign `
+        $PSCommandPath `
+        --tier app-code-signing `
+        --target-app teamy-transcriber-scripts `
+        --purpose "Sign teamy-transcriber PowerShell script" `
+        --requesting-app teamy-transcriber-install
+    if ($LASTEXITCODE -ne 0) {
+        throw "teamy-broker sign exited with code $LASTEXITCODE"
+    }
 }

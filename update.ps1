@@ -8,10 +8,15 @@ executable and verifies it can start without CUDA directories on PATH.
 Requires Rust, the Windows C++ build tools and a CUDA toolkit. Model weights
 and existing application settings are preserved; no weights are downloaded.
 With -Stop, an open Studio window is reopened after successful installation.
+Pass -Sign to Authenticode-sign the installed executable via teamy-broker
+(Tier 2 app-code-signing) before launching Studio, and/or -SignScripts to sign
+the update/install PowerShell scripts. Both flags are opt-in.
 .EXAMPLE
 ./update.ps1
 .EXAMPLE
 ./update.ps1 -Stop
+.EXAMPLE
+./update.ps1 -Stop -Sign
 .EXAMPLE
 ./update.ps1 -Root C:\path\to\isolated-install -CudaRoot C:\path\to\cuda
 #>
@@ -19,10 +24,21 @@ With -Stop, an open Studio window is reopened after successful installation.
 param(
     [string]$Root,
     [string]$CudaRoot = $env:CUDA_PATH,
-    [switch]$Stop
+    [switch]$Stop,
+    [switch]$Sign,
+    [switch]$SignScripts
 )
 
 $ErrorActionPreference = 'Stop'
+
+$brokerCmd = $null
+if ($Sign -or $SignScripts) {
+    $brokerCmd = Get-Command teamy-broker -ErrorAction SilentlyContinue
+    if (-not $brokerCmd) {
+        Write-Error "teamy-broker was not found on PATH. Install teamy-broker or omit -Sign / -SignScripts for standalone unsigned builds."
+        exit 1
+    }
+}
 if ([string]::IsNullOrWhiteSpace($Root)) {
     # Match Cargo's usual install location. An explicit root remains useful
     # for side-by-side installations and isolated verification.
@@ -56,7 +72,7 @@ try {
 
     # cc already gets the compiler family from MSVC for actual CUDA builds.
     # Suppress only the redundant NVCC family probe warnings, including cached ones.
-    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -Stop:$Stop 2>&1 |
+    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -Stop:$Stop -Sign:$Sign -SignScripts:$SignScripts 2>&1 |
         ForEach-Object {
             $message = $_.ToString()
             if ($message -match '^warning: teamy-whisper-native@[^:]+: Compiler family detection failed (?:since it does not define|due to error: (?:ToolFamilyMacroNotFound:|ToolExecError:.*"nvcc" "-E" .*detect_compiler_family\.c))') {
@@ -71,4 +87,16 @@ try {
         }
 } finally {
     $env:PATH = $savedPath
+}
+
+if ($SignScripts) {
+    & $brokerCmd.Source sign `
+        $PSCommandPath `
+        --tier app-code-signing `
+        --target-app teamy-transcriber-scripts `
+        --purpose "Sign teamy-transcriber PowerShell script" `
+        --requesting-app teamy-transcriber-install
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
 }
