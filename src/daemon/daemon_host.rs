@@ -428,6 +428,18 @@ impl DaemonHost {
                 )
                 .await?;
             }
+            DaemonRequest::TranscriptControl { hwnd, command } => {
+                eyre::ensure!(
+                    matches!(
+                        &command,
+                        StudioWindowCommand::Compose { .. }
+                            | StudioWindowCommand::SelectHistory { .. }
+                    ),
+                    "Invalid transcript command"
+                );
+                self.handle_window_control_command(hwnd, command, Duration::from_secs(10), writer)
+                    .await?;
+            }
             DaemonRequest::CaptureStudioWindow { hwnd, region } => {
                 self.handle_window_control_command(
                     hwnd,
@@ -983,6 +995,12 @@ mod tests {
                                 StudioWindowReply::PageSelected {
                                     page,
                                     hwnd: Some(777),
+                                }
+                            }
+                            StudioWindowCommand::Compose { .. }
+                            | StudioWindowCommand::SelectHistory { .. } => {
+                                StudioWindowReply::Error {
+                                    message: "Unsupported by capture fixture".into(),
                                 }
                             }
                             StudioWindowCommand::Capture { region } => {

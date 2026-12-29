@@ -26,6 +26,10 @@ pub struct GuiArgs {
     #[facet(args::named, default)]
     #[arbitrary(default)]
     pub headless: bool,
+
+    /// Write synthetic multi-scale PNGs to a folder. Requires --headless.
+    #[facet(args::named)]
+    pub screenshots: Option<String>,
 }
 
 impl GuiArgs {
@@ -46,11 +50,25 @@ impl GuiArgs {
     ) -> Result<CliOutput> {
         if self.headless {
             eyre::ensure!(!self.legacy_vulkan, "--headless requires the egui Studio");
+            if let Some(folder) = self.screenshots {
+                eyre::ensure!(
+                    !folder.trim().is_empty(),
+                    "Choose a screenshot output folder"
+                );
+                return Ok(CliOutput::facet(
+                    headless::screenshots(std::path::Path::new(&folder))?,
+                    None,
+                ));
+            }
             return Ok(CliOutput::facet(headless::run()?, None));
         }
         eyre::ensure!(
             !(self.no_capture && self.legacy_vulkan),
             "--no-capture requires Studio"
+        );
+        eyre::ensure!(
+            self.screenshots.is_none(),
+            "--screenshots requires --headless"
         );
         let cuda = resolve_cuda_whisper_options()?;
         if self.legacy_vulkan {

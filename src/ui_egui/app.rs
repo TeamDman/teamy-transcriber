@@ -429,6 +429,7 @@ impl StudioApp {
             (Key::Num6, 5),
             (Key::Num7, 6),
             (Key::Num8, 7),
+            (Key::Num9, 8),
         ] {
             if ctx.input_mut(|input| input.consume_key(ctrl, key))
                 && let Some(page) = PageKind::from_shortcut_index(index)
@@ -477,7 +478,11 @@ impl StudioApp {
             StudioCommand::CopyActiveTranscriptPlain => {
                 let text = {
                     let data = self.session.lock();
-                    live::format_plain_transcript(&data.active_document().utterances)
+                    let doc = data.active_document();
+                    crate::composition::compose(
+                        live::format_plain_transcript(&doc.utterances),
+                        &doc.appendix.text,
+                    )
                 };
                 if !text.is_empty() {
                     ctx.copy_text(text);
@@ -530,6 +535,9 @@ impl StudioApp {
             StudioCommand::ToggleLogConsole => {
                 self.tray.toggle_log_console();
             }
+            StudioCommand::BrowseHistory => {
+                self.active_page = PageKind::History;
+            }
             StudioCommand::StartNewDocument => {
                 self.session.lock().new_document();
             }
@@ -551,6 +559,9 @@ impl StudioApp {
                 ) {
                     let ctx = ui.ctx().clone();
                     match action {
+                        LiveViewAction::History => {
+                            self.active_page = PageKind::History;
+                        }
                         LiveViewAction::OpenPathInExplorer(path) => {
                             self.control_bar.open_in_explorer(path, ctx);
                         }
@@ -563,6 +574,12 @@ impl StudioApp {
                         }
                     }
                 }
+            }
+            PageKind::History => {
+                let active = self.session.lock().active_transcript.clone();
+                self.views
+                    .history
+                    .show(ui, &mut self.control_bar, active.as_deref());
             }
             PageKind::Timeline => {
                 timeline::show(
@@ -617,6 +634,35 @@ impl StudioApp {
         }
     }
 
+    fn show_overlay_editor(&mut self, ctx: &Context) {
+        let overlay = self.hotkeys.overlay_state();
+        let target = {
+            let data = self.session.lock();
+            (overlay.phase == OverlayPhase::Listening
+                && data.composer_folder.is_some()
+                && !data.is_private())
+            .then_some((overlay.open_generation, data.active_document().appendix.id))
+        };
+        if self.views.editor_target != target {
+            self.views.editor_target = None;
+            self.views.overlay_editor = super::views::appendix::Editor::default();
+        }
+        if let Some((generation, document)) = target {
+            if self.hotkeys.take_appendix_request(generation) {
+                // The overlay always belongs to the active document.
+                self.session.lock().return_to_live_document();
+                self.views.editor_target = target;
+                self.views.overlay_editor.visible = true;
+                self.views.overlay_editor.focus = true;
+            }
+            if self.views.overlay_editor.visible {
+                self.views
+                    .overlay_editor
+                    .popup(ctx, self.session.studio(), generation, document);
+            }
+        }
+    }
+
     fn has_visible_live_waveform(&self) -> bool {
         self.session.is_running()
             && self.session.lock().session == SessionStatus::Live
@@ -638,7 +684,24 @@ impl StudioApp {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
+    fn sync_transcript_folder(&mut self) {
+        let mut data = self.session.lock();
+        let folder = crate::history::TranscriptFolder::resolve(
+            &self.app_home,
+            &self.settings.transcript_directory,
+            self.settings.private || data.is_private(),
+        )
+        .ok();
+        data.composer_folder.clone_from(&folder);
+        drop(data);
+        self.views.history.set_folder(folder);
+        if self.active_page != PageKind::History {
+            self.views.history.leave();
+        }
+    }
+
     fn poll_window_control(&mut self, ctx: &Context) {
+        self.sync_transcript_folder();
         let hwnd = self.dpi_guard.hwnd_bits();
         if let Some(hwnd_bits) = hwnd {
             self.daemon.update_window_hwnd(hwnd_bits);
@@ -652,6 +715,41 @@ impl StudioApp {
                     self.active_page = page;
                     ctx.request_repaint();
                     self.pending_page_replies.push((page, request.reply));
+                }
+                StudioWindowCommand::SelectHistory { folder, id } => {
+                    if self
+                        .session
+                        .lock()
+                        .composer_folder
+                        .as_ref()
+                        .map(|f| &f.path)
+                        != Some(&folder)
+                    {
+                        let _ = request.reply.send(StudioWindowReply::Error {
+                            message: "Studio is private or its transcript folder changed".into(),
+                        });
+                        continue;
+                    }
+                    self.active_page = PageKind::History;
+                    self.views.history.select(ctx, id);
+                    self.pending_page_replies
+                        .push((PageKind::History, request.reply));
+                    ctx.request_repaint();
+                }
+                StudioWindowCommand::Compose { command } => {
+                    let result = if self.hotkeys.overlay_state().phase == OverlayPhase::Finishing {
+                        Err("Dictation is finishing. Refresh composer status.".into())
+                    } else {
+                        self.session
+                            .lock()
+                            .handle_composer(&self.app_home, &self.settings, command)
+                    };
+                    let reply = match result {
+                        Ok(status) => StudioWindowReply::Composer { status },
+                        Err(message) => StudioWindowReply::Error { message },
+                    };
+                    let _ = request.reply.send(reply);
+                    ctx.request_repaint();
                 }
                 StudioWindowCommand::Capture { region } => {
                     WindowCapture::request(ctx, hwnd, region, request.reply);
@@ -951,6 +1049,7 @@ impl eframe::App for StudioApp {
             }
             drop(data);
         });
+        self.sync_transcript_folder();
         let rail_rect = nav_rail::reserve_rail_strip(ui, self.active_page);
         ui.spacing_mut().item_spacing.y = prev_spacing_y;
 
@@ -965,6 +1064,7 @@ impl eframe::App for StudioApp {
                 self.show_active_view(ui);
             });
         self.flush_page_replies();
+        self.show_overlay_editor(&ctx);
 
         nav_rail::show_drawer(ui, rail_rect, &mut self.active_page, &mut self.rail_state);
 

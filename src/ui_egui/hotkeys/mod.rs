@@ -686,6 +686,9 @@ pub struct OverlayState {
     pub hotkey_label: String,
     pub open_generation: u64,
     pub request_start_session: bool,
+    pub(crate) request_appendix: bool,
+    pub(crate) appendix_available: bool,
+    pub(crate) has_appendix: bool,
     pub(crate) show_phonemes: bool,
     pub(crate) show_phonemes_override: Option<bool>,
     pub(crate) delivery: crate::transcript_batcher::DeliveryOptions,
@@ -703,6 +706,9 @@ impl Default for OverlayState {
             hotkey_label: String::new(),
             open_generation: 0,
             request_start_session: false,
+            request_appendix: false,
+            appendix_available: false,
+            has_appendix: false,
             show_phonemes: true,
             show_phonemes_override: None,
             delivery: crate::transcript_batcher::DeliveryOptions::default(),
@@ -783,6 +789,7 @@ pub(crate) fn open_dictation_overlay(
         state.overlay.hotkey_label = hotkey_label;
         state.overlay.open_generation = state.overlay.open_generation.wrapping_add(1);
         state.overlay.request_start_session = true;
+        state.overlay.request_appendix = false;
     }
 }
 
@@ -793,18 +800,24 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
     options: &TranscriptCopyOptions,
     write_clipboard: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Option<(usize, u64)>, String> {
-    let (mut transcript, line_count) = {
+    let (mut transcript, line_count, document, revision) = {
         let data = studio
             .lock()
             .map_err(|error| format!("studio state lock poisoned: {error}"))?;
-        let active_utterances = &data.active_document().utterances;
+        let doc = data.active_document();
+        let active_utterances = &doc.utterances;
         let line_count = active_utterances.len();
         let transcript = format_transcript(
             active_utterances,
             options.show_phonemes(),
             options.show_timestamps(),
         );
-        (transcript, line_count)
+        (
+            crate::composition::compose(transcript, &doc.appendix.text),
+            line_count,
+            doc.appendix.id,
+            doc.appendix.revision,
+        )
     };
     if transcript.is_empty() {
         return Ok(None);
@@ -817,6 +830,13 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
         let mut data = studio
             .lock()
             .map_err(|error| format!("studio state lock poisoned: {error}"))?;
+        let current = data.active_document();
+        if current.appendix.id != document
+            || current.appendix.revision != revision
+            || current.line_count() != line_count
+        {
+            return Err("Document changed during copy. Snapshot copied only. Review the current text before pasting.".into());
+        }
         data.new_document();
         data.active_document().sequence
     };
@@ -830,6 +850,10 @@ pub(crate) fn format_copy_paste_feedback(
     new_sequence: u64,
     pasted: bool,
 ) -> String {
+    if line_count == 0 {
+        let suffix = if pasted { " and pasted" } else { "" };
+        return format!("Copied typed appendix and started Doc {new_sequence}{suffix}");
+    }
     let mut out = String::new();
     let unit = if line_count == 1 { "line" } else { "lines" };
     if pasted {
@@ -964,6 +988,14 @@ impl HotkeyManager {
     pub fn take_overlay_start_request(&self) -> bool {
         self.shared.lock().is_ok_and(|mut state| {
             std::mem::replace(&mut state.overlay.request_start_session, false)
+        })
+    }
+
+    pub(crate) fn take_appendix_request(&self, generation: u64) -> bool {
+        self.shared.lock().is_ok_and(|mut s| {
+            s.overlay.phase == OverlayPhase::Listening
+                && s.overlay.open_generation == generation
+                && std::mem::take(&mut s.overlay.request_appendix)
         })
     }
 

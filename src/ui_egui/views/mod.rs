@@ -1,10 +1,12 @@
 //! Studio views and shared inline playback/formatting helpers.
 
+pub(crate) mod appendix;
 pub mod backlog;
 pub mod backlog_sort_column;
 pub mod backlog_view_state;
 pub mod diagnostics;
 pub mod event_log;
+pub(crate) mod history;
 pub mod hotkeys;
 pub mod live;
 pub mod live_view_action;

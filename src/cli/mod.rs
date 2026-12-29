@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod cloud_terrastodon;
+pub mod composer;
 pub(crate) mod cuda_whisper_options;
 pub mod daemon;
 pub mod decode_token_limit;
@@ -9,6 +10,7 @@ pub mod dot_bridge;
 pub mod facet_shape;
 pub mod global_args;
 pub mod gui;
+pub mod history;
 pub mod home;
 pub mod listen;
 pub(crate) mod live_transcribe_args;
@@ -132,6 +134,10 @@ pub enum Command {
     Daemon(DaemonArgs),
     /// Report local paths and transcription-runtime readiness.
     Doctor(DoctorArgs),
+    /// Inspect or edit the current local appendix in a running Studio.
+    Composer(composer::ComposerArgs),
+    /// Browse grouped sessions and local messages in the configured transcript folder.
+    History(history::HistoryArgs),
     /// Inspect saved transcript documents.
     Document(DocumentArgs),
     /// Inspect the local opt-in Send to Dot bridge.
@@ -196,6 +202,8 @@ impl Command {
             Command::CloudTerrastodon(args) => args.invoke().await,
             Command::Daemon(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Doctor(args) => args.invoke(app_home, cache_home).await,
+            Command::Composer(args) => args.invoke(app_home, cancellation).await,
+            Command::History(args) => args.invoke(app_home, cancellation).await,
             Command::Document(args) => args.invoke(app_home).await,
             Command::DotBridge(args) => args.invoke(app_home, cancellation).await,
             Command::Home(args) => args.invoke(app_home).await,

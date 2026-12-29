@@ -426,6 +426,9 @@ fn finish_overlay_and_paste(
     let (committed, dot_discarded) = studio.lock().map_or((false, false), |mut data| {
         let complete = !data.has_pending_transcription() && flush_signal.is_flushed(target_epoch);
         let discarded = data.finish_dot_popup(complete);
+        if !paste {
+            data.close_typed_document();
+        }
         (complete, discarded)
     });
     let mut feedback = if paste {

@@ -6,7 +6,7 @@
 //! the taskbar (`WS_EX_TOOLWINDOW`), and works identically even when the main app is
 //! minimized to the system tray.
 
-mod canvas;
+pub(crate) mod canvas;
 
 use crate::ui_egui::hotkeys::SharedHotkeyState;
 use crate::ui_egui::hotkeys::TranscriptCopyOptions;
@@ -104,11 +104,14 @@ mod platform {
     use crate::ui_egui::hotkeys::SharedHotkeyState;
     use crate::ui_egui::hotkeys::TranscriptCopyOptions;
     use crate::ui_egui::hotkeys::toggle_overlay_ipa;
+    use crate::ui_egui::session::SessionStatus;
     use crate::ui_egui::session::StudioData;
     use crate::ui_egui::theme::StudioTheme;
     use crate::ui_egui::views::live::format_transcript;
+    use crate::ui_egui::win32_window::is_valid_suggested_rect;
     use eframe::egui::Color32;
     use eframe::egui::Context;
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::copy_nonoverlapping;
     use std::sync::Arc;
@@ -117,15 +120,18 @@ mod platform {
     use std::sync::mpsc::sync_channel;
     use std::thread;
     use std::thread::JoinHandle;
+    use std::time::Duration;
     use std::time::Instant;
     use tracing::info;
     use tracing::warn;
     use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Foundation::WPARAM;
     use windows::Win32::Graphics::Gdi::AC_SRC_ALPHA;
@@ -136,19 +142,32 @@ mod platform {
     use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
     use windows::Win32::Graphics::Gdi::CreateCompatibleDC;
     use windows::Win32::Graphics::Gdi::CreateDIBSection;
+    use windows::Win32::Graphics::Gdi::DEVMODEW;
     use windows::Win32::Graphics::Gdi::DIB_RGB_COLORS;
     use windows::Win32::Graphics::Gdi::DeleteDC;
     use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS;
+    use windows::Win32::Graphics::Gdi::EnumDisplaySettingsW;
     use windows::Win32::Graphics::Gdi::GetMonitorInfoW;
     use windows::Win32::Graphics::Gdi::HBITMAP;
     use windows::Win32::Graphics::Gdi::HDC;
     use windows::Win32::Graphics::Gdi::HGDIOBJ;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
     use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
     use windows::Win32::Graphics::Gdi::MONITORINFO;
+    use windows::Win32::Graphics::Gdi::MONITORINFOEXW;
     use windows::Win32::Graphics::Gdi::MonitorFromPoint;
+    use windows::Win32::Graphics::Gdi::MonitorFromWindow;
     use windows::Win32::Graphics::Gdi::SelectObject;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+    use windows::Win32::System::Threading::CancelWaitableTimer;
+    use windows::Win32::System::Threading::CreateWaitableTimerExW;
+    use windows::Win32::System::Threading::INFINITE;
+    use windows::Win32::System::Threading::SetWaitableTimer;
+    use windows::Win32::System::Threading::TIMER_ALL_ACCESS;
     use windows::Win32::UI::HiDpi::GetDpiForMonitor;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI;
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
@@ -167,8 +186,12 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::LoadCursorW;
     use windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::MSG;
+    use windows::Win32::UI::WindowsAndMessaging::MsgWaitForMultipleObjects;
+    use windows::Win32::UI::WindowsAndMessaging::PM_REMOVE;
+    use windows::Win32::UI::WindowsAndMessaging::PeekMessageW;
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+    use windows::Win32::UI::WindowsAndMessaging::QS_ALLINPUT;
     use windows::Win32::UI::WindowsAndMessaging::RegisterClassW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
@@ -185,14 +208,17 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::ULW_ALPHA;
     use windows::Win32::UI::WindowsAndMessaging::UpdateLayeredWindow;
     use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+    use windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED;
     use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
     use windows::Win32::UI::WindowsAndMessaging::WM_CREATE;
     use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
+    use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
     use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
     use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
     use windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE;
+    use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
     use windows::Win32::UI::WindowsAndMessaging::WM_TIMER;
     use windows::Win32::UI::WindowsAndMessaging::WNDCLASSW;
     use windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED;
@@ -200,11 +226,17 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
     use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
     use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+    use windows::core::Owned;
+    use windows::core::PCWSTR;
     use windows::core::w;
 
     const WM_APP_SYNC_OVERLAY: u32 = WM_APP + 10;
-    const FRAME_TIMER_ID: usize = 1;
-    const FRAME_INTERVAL_MS: u32 = 16;
+    const BASE_DPI: u32 = 96;
+    const FALLBACK_TIMER_ID: usize = 1;
+    const FALLBACK_TIMER_MS: u32 = 16;
+    const MAX_OVERLAY_HZ: u32 = 120;
+    const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+    const TIMER_DUE_EPSILON: Duration = Duration::from_micros(100);
 
     pub(super) fn post_sync(hwnd_bits: isize) {
         let hwnd = HWND(hwnd_bits as *mut c_void);
@@ -388,6 +420,10 @@ mod platform {
         }
     }
 
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "OverlayWindowState tracks independent visibility, hover, drag, timer, and DPI re-entrancy flags"
+    )]
     struct OverlayWindowState {
         shared: Arc<Mutex<SharedHotkeyState>>,
         studio: Arc<Mutex<StudioData>>,
@@ -402,11 +438,16 @@ mod platform {
         y: i32,
         accent_color: Color32,
         close_rect: PixelRect,
+        appendix_rect: PixelRect,
         buttons: [PixelRect; 5],
         close_hovered: bool,
         dragging: bool,
         drag_offset_x: i32,
         drag_offset_y: i32,
+        frame_interval: Duration,
+        next_frame_at: Option<Instant>,
+        use_fallback_timer: bool,
+        in_dpi_change: bool,
     }
 
     impl OverlayWindowState {
@@ -428,14 +469,23 @@ mod platform {
             let freshly_opened = !self.visible || generation != self.seen_generation;
             if freshly_opened {
                 self.seen_generation = generation;
-                let (x, y, scale) = compute_cursor_placement();
+                let (x, y, scale, frame_interval) = compute_cursor_placement();
                 self.x = x;
                 self.y = y;
                 self.scale = scale;
+                self.frame_interval = frame_interval;
                 self.accent_color =
                     StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT);
                 self.close_hovered = false;
-                info!(x, y, scale, "Showing native dictation overlay");
+                info!(
+                    x,
+                    y,
+                    scale,
+                    frame_interval_ms = frame_interval.as_secs_f32() * 1000.0,
+                    "Showing native dictation overlay"
+                );
+            } else {
+                self.reconcile_window_dpi(hwnd);
             }
 
             self.render_and_present(hwnd, phase, hotkey_label);
@@ -456,9 +506,126 @@ mod platform {
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                     )
                 };
-                // SAFETY: Starts 60fps refresh timer while the overlay is visible.
-                let _ = unsafe { SetTimer(Some(hwnd), FRAME_TIMER_ID, FRAME_INTERVAL_MS, None) };
+                if self.use_fallback_timer {
+                    // SAFETY: Fallback refresh timer when waitable timer creation was unavailable.
+                    let _ =
+                        unsafe { SetTimer(Some(hwnd), FALLBACK_TIMER_ID, FALLBACK_TIMER_MS, None) };
+                } else {
+                    self.next_frame_at = Some(Instant::now() + self.frame_interval);
+                }
             }
+        }
+
+        fn on_frame_tick(&mut self, hwnd: HWND, now: Instant) {
+            if !self.visible {
+                self.next_frame_at = None;
+                return;
+            }
+            let prev = self.next_frame_at.unwrap_or(now);
+            self.next_frame_at = Some(advance_frame_deadline(prev, now, self.frame_interval));
+            self.sync(hwnd);
+        }
+
+        fn reconcile_window_dpi(&mut self, hwnd: HWND) {
+            if self.in_dpi_change {
+                return;
+            }
+            // SAFETY: Querying effective DPI on our live visible overlay window handle.
+            let current_dpi = unsafe { GetDpiForWindow(hwnd) };
+            if current_dpi < 72 {
+                return;
+            }
+            let expected_scale = dpi_to_scale(current_dpi);
+            if (self.scale - expected_scale).abs() < 0.001 {
+                return;
+            }
+            let (old_w, old_h) = OverlayRenderer::surface_pixel_size(self.scale);
+            let (new_w, new_h) = OverlayRenderer::surface_pixel_size(expected_scale);
+            let (new_x, new_y) =
+                compute_dpi_change_origin((self.x, self.y), (old_w, old_h), (new_w, new_h), None);
+            self.scale = expected_scale;
+            self.x = new_x;
+            self.y = new_y;
+            if self.dragging {
+                let mut cursor = POINT::default();
+                // SAFETY: Re-anchors drag offset after DPI rescale so dragging stays continuous.
+                if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+                    self.drag_offset_x = cursor.x - self.x;
+                    self.drag_offset_y = cursor.y - self.y;
+                }
+            }
+            // SAFETY: Queries the monitor currently hosting the overlay window.
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            self.frame_interval = monitor_frame_interval(monitor);
+        }
+
+        fn on_dpi_changed(&mut self, hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
+            if !self.visible || self.in_dpi_change {
+                return;
+            }
+            let resolved_dpi = if new_dpi >= 72 {
+                new_dpi
+            } else {
+                // SAFETY: Querying effective DPI on our live overlay window handle.
+                let reported = unsafe { GetDpiForWindow(hwnd) };
+                if reported >= 72 { reported } else { BASE_DPI }
+            };
+            let new_scale = dpi_to_scale(resolved_dpi);
+            // SAFETY: Queries the monitor currently hosting the overlay window.
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            self.frame_interval = monitor_frame_interval(monitor);
+
+            if (self.scale - new_scale).abs() < 0.001 {
+                return;
+            }
+
+            let (old_w, old_h) = OverlayRenderer::surface_pixel_size(self.scale);
+            let (new_w, new_h) = OverlayRenderer::surface_pixel_size(new_scale);
+            let suggested_origin = suggested
+                .filter(|rect| {
+                    is_valid_suggested_rect(rect.left, rect.top, rect.right, rect.bottom)
+                })
+                .map(|rect| (rect.left, rect.top));
+            let (new_x, new_y) = compute_dpi_change_origin(
+                (self.x, self.y),
+                (old_w, old_h),
+                (new_w, new_h),
+                suggested_origin,
+            );
+
+            self.in_dpi_change = true;
+            self.scale = new_scale;
+            self.x = new_x;
+            self.y = new_y;
+            if self.dragging {
+                let mut cursor = POINT::default();
+                // SAFETY: Re-anchors drag offset after DPI resize so mouse tracking stays glued.
+                if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+                    self.drag_offset_x = cursor.x - self.x;
+                    self.drag_offset_y = cursor.y - self.y;
+                }
+            }
+            info!(
+                dpi = resolved_dpi,
+                scale = self.scale,
+                width = new_w,
+                height = new_h,
+                x = self.x,
+                y = self.y,
+                "Rescaled native dictation overlay for monitor DPI change"
+            );
+
+            let overlay_state = self
+                .shared
+                .lock()
+                .ok()
+                .map(|state| (state.overlay.phase, state.overlay.hotkey_label.clone()));
+            if let Some((phase, hotkey_label)) = overlay_state
+                && phase != OverlayPhase::Hidden
+            {
+                self.render_and_present(hwnd, phase, hotkey_label);
+            }
+            self.in_dpi_change = false;
         }
 
         fn hide(&mut self, hwnd: HWND) {
@@ -468,8 +635,11 @@ mod platform {
             self.visible = false;
             self.dragging = false;
             self.close_hovered = false;
-            // SAFETY: Stops the frame timer when hidden so idle CPU usage is zero.
-            let _ = unsafe { KillTimer(Some(hwnd), FRAME_TIMER_ID) };
+            self.next_frame_at = None;
+            if self.use_fallback_timer {
+                // SAFETY: Stops the fallback timer when hidden so idle CPU usage is zero.
+                let _ = unsafe { KillTimer(Some(hwnd), FALLBACK_TIMER_ID) };
+            }
             // SAFETY: Hides the overlay window cleanly.
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
@@ -478,6 +648,7 @@ mod platform {
             let input = self.collect_frame_input(phase, hotkey_label);
             let frame = self.renderer.render(&input, self.scale);
             self.close_rect = frame.close_rect;
+            self.appendix_rect = frame.appendix_rect;
             self.buttons = frame.buttons;
 
             let needs_new_dib = self
@@ -499,35 +670,51 @@ mod platform {
         ) -> OverlayFrameInput {
             let show_phonemes = self.copy_options.show_phonemes();
             let show_timestamps = self.copy_options.show_timestamps();
-            let (speech_active, vad_probability, waveform_bins, transcript) =
-                match self.studio.lock() {
-                    Ok(data) => {
-                        let transcript = format_transcript(
-                            &data.active_document().utterances,
-                            show_phonemes,
-                            show_timestamps,
-                        );
-                        (
-                            data.speech_active,
-                            data.vad_probability,
-                            data.waveform_bins.iter().copied().collect(),
+            let (
+                is_live,
+                speech_active,
+                vad_probability,
+                waveform_bins,
+                transcript,
+                available,
+                has_appendix,
+            ) = match self.studio.lock() {
+                Ok(data) => {
+                    let transcript = format_transcript(
+                        &data.active_document().utterances,
+                        show_phonemes,
+                        show_timestamps,
+                    );
+                    (
+                        data.session == SessionStatus::Live,
+                        data.speech_active,
+                        data.vad_probability,
+                        data.waveform_bins.iter().copied().collect(),
+                        crate::composition::overlay_preview(
                             transcript,
-                        )
-                    }
-                    Err(_) => (false, None, Vec::new(), String::new()),
-                };
+                            &data.active_document().appendix.text,
+                        ),
+                        data.composer_folder.is_some() && !data.is_private(),
+                        !data.active_document().appendix.text.is_empty(),
+                    )
+                }
+                Err(_) => (false, false, None, Vec::new(), String::new(), false, false),
+            };
 
             let mut controls = self
                 .shared
                 .lock()
                 .map_or_default(|state| state.overlay.clone());
             controls.show_phonemes = show_phonemes;
+            controls.appendix_available = available;
+            controls.has_appendix = has_appendix;
 
             OverlayFrameInput {
                 controls,
                 phase,
                 hotkey_label,
                 accent_color: self.accent_color,
+                is_live,
                 speech_active,
                 vad_probability,
                 waveform_bins,
@@ -538,12 +725,23 @@ mod platform {
         }
 
         fn on_mouse_down(&mut self, hwnd: HWND, client_x: i32, client_y: i32) {
+            if self.appendix_rect.contains(client_x, client_y) {
+                if let Ok(mut state) = self.shared.lock()
+                    && state.overlay.phase == OverlayPhase::Listening
+                    && state.overlay.open_generation == self.seen_generation
+                {
+                    state.overlay.request_appendix = true;
+                    self.ctx.request_repaint();
+                }
+                return;
+            }
             if self.close_rect.contains(client_x, client_y) {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.overlay.phase = OverlayPhase::Hidden;
                 }
                 if let Ok(mut data) = self.studio.lock() {
                     let _discarded = data.finish_dot_popup(false);
+                    data.close_typed_document();
                 }
                 self.hide(hwnd);
                 self.ctx.request_repaint();
@@ -607,29 +805,19 @@ mod platform {
             }
         }
 
-        fn on_mouse_move(&mut self, hwnd: HWND, client_x: i32, client_y: i32) {
+        fn on_mouse_move(&mut self, client_x: i32, client_y: i32) -> Option<(i32, i32)> {
             if self.dragging {
                 let mut cursor = POINT::default();
                 // SAFETY: Queries current cursor position while dragging.
                 if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
                     self.x = cursor.x - self.drag_offset_x;
                     self.y = cursor.y - self.drag_offset_y;
-                    // SAFETY: Moves the topmost overlay without activating or changing size.
-                    let _ = unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            self.x,
-                            self.y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                    };
+                    return Some((self.x, self.y));
                 }
-                return;
+                return None;
             }
             self.close_hovered = self.close_rect.contains(client_x, client_y);
+            None
         }
 
         fn on_mouse_up(&mut self) {
@@ -641,31 +829,145 @@ mod platform {
         }
     }
 
+    fn dpi_to_scale(dpi: u32) -> f32 {
+        if dpi >= 72 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Windows DPI values fit exactly in f32"
+            )]
+            let scale = (dpi as f32 / BASE_DPI as f32).clamp(0.75, 4.0);
+            scale
+        } else {
+            1.0
+        }
+    }
+
+    fn dpi_from_wparam(wparam: WPARAM) -> u32 {
+        u32::try_from(wparam.0 & 0xFFFF).unwrap_or(BASE_DPI)
+    }
+
+    fn compute_dpi_change_origin(
+        old_origin: (i32, i32),
+        old_size: (u32, u32),
+        new_size: (u32, u32),
+        suggested_origin: Option<(i32, i32)>,
+    ) -> (i32, i32) {
+        if let Some(origin) = suggested_origin {
+            return origin;
+        }
+        let dx = (old_size.0.cast_signed() - new_size.0.cast_signed()) / 2;
+        let dy = (old_size.1.cast_signed() - new_size.1.cast_signed()) / 2;
+        (old_origin.0 + dx, old_origin.1 + dy)
+    }
+
+    /// Derive a monitor-synced overlay frame interval capped at 120 Hz using an
+    /// exact integer divisor of high-refresh displays (e.g. 144 Hz -> 72 Hz,
+    /// 240 Hz -> 120 Hz) to eliminate 16 ms vsync beat judder.
+    fn overlay_frame_interval(monitor_hz: u32) -> Duration {
+        if monitor_hz < 30 {
+            return DEFAULT_FRAME_INTERVAL;
+        }
+        if monitor_hz == 59 {
+            // Windows reports 59 for 59.94 Hz (60000 / 1001) displays.
+            return Duration::from_nanos(16_683_333);
+        }
+        let clamped_hz = monitor_hz.min(1_000);
+        let divisor = clamped_hz.div_ceil(MAX_OVERLAY_HZ);
+        let nanos = (1_000_000_000_u64 * u64::from(divisor)) / u64::from(clamped_hz);
+        Duration::from_nanos(nanos)
+    }
+
+    /// Advance the next frame deadline without cumulative drift while resyncing
+    /// cleanly after a stall instead of bursting catch-up frames.
+    fn advance_frame_deadline(prev_deadline: Instant, now: Instant, interval: Duration) -> Instant {
+        let next = prev_deadline + interval;
+        if next > now { next } else { now + interval }
+    }
+
+    fn monitor_frame_interval(monitor: HMONITOR) -> Duration {
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(0),
+                ..MONITORINFO::default()
+            },
+            szDevice: [0; 32],
+        };
+        // SAFETY: `info.monitorInfo.cbSize` is initialized to `size_of::<MONITORINFOEXW>()`.
+        let got_info =
+            unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool();
+        if !got_info {
+            return DEFAULT_FRAME_INTERVAL;
+        }
+        let mut devmode = DEVMODEW {
+            dmSize: u16::try_from(size_of::<DEVMODEW>()).unwrap_or(0),
+            ..DEVMODEW::default()
+        };
+        // SAFETY: `szDevice` is NUL-terminated by `GetMonitorInfoW` and `devmode.dmSize` is set.
+        let got_mode = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &raw mut devmode,
+            )
+        }
+        .as_bool();
+        if got_mode {
+            overlay_frame_interval(devmode.dmDisplayFrequency)
+        } else {
+            DEFAULT_FRAME_INTERVAL
+        }
+    }
+
+    fn create_frame_timer() -> Option<Owned<HANDLE>> {
+        // SAFETY: Creates an unnamed high-resolution synchronization waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .or_else(|_| {
+            // SAFETY: Falls back to a standard waitable timer on older Windows builds.
+            unsafe { CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0) }
+        })
+        .ok()?;
+        // SAFETY: `handle` is a newly created valid kernel timer owned exclusively here.
+        Some(unsafe { Owned::new(handle) })
+    }
+
+    fn arm_waitable_timer(timer: HANDLE, delay: Duration) {
+        let ticks_100ns = i64::try_from((delay.as_nanos() / 100).max(1)).unwrap_or(i64::MAX);
+        let due_time = -ticks_100ns;
+        // SAFETY: `timer` is a live waitable timer handle and `due_time` is a valid stack pointer.
+        let _ = unsafe { SetWaitableTimer(timer, &raw const due_time, 0, None, None, false) };
+    }
+
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "screen coordinates and DPI scales fit comfortably in f32/i32"
     )]
-    fn compute_cursor_placement() -> (i32, i32, f32) {
+    fn compute_cursor_placement() -> (i32, i32, f32, Duration) {
         let mut cursor = POINT::default();
         // SAFETY: `cursor` is a valid writable stack `POINT`.
         let got_cursor = unsafe { GetCursorPos(&raw mut cursor) }.is_ok();
         if !got_cursor {
-            return (100, 100, 1.0);
+            return (100, 100, 1.0, DEFAULT_FRAME_INTERVAL);
         }
 
         // SAFETY: Finds the monitor containing or nearest to the mouse cursor.
         let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
-        let mut dpi_x = 96_u32;
-        let mut dpi_y = 96_u32;
+        let frame_interval = monitor_frame_interval(monitor);
+        let mut dpi_x = BASE_DPI;
+        let mut dpi_y = BASE_DPI;
         // SAFETY: Queries the effective DPI of the monitor under the cursor.
         let scale = if unsafe {
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y)
         }
         .is_ok()
-            && dpi_x >= 72
         {
-            (dpi_x as f32 / 96.0).clamp(0.75, 4.0)
+            dpi_to_scale(dpi_x)
         } else {
             1.0
         };
@@ -701,7 +1003,7 @@ mod platform {
             y = y.clamp(min_y, max_y);
         }
 
-        (x, y, scale)
+        (x, y, scale, frame_interval)
     }
 
     fn run_overlay_loop(
@@ -711,6 +1013,7 @@ mod platform {
         ctx: Context,
         ready_tx: &SyncSender<Result<isize, String>>,
     ) -> Result<(), String> {
+        let frame_timer = create_frame_timer();
         // SAFETY: Querying the current module handle has no preconditions.
         let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
         // SAFETY: Loading the standard system arrow cursor.
@@ -726,7 +1029,7 @@ mod platform {
         // SAFETY: Registers our overlay window class with valid static name and WNDPROC.
         let _atom = unsafe { RegisterClassW(&raw const wnd_class) };
 
-        let state = Box::new(OverlayWindowState {
+        let state = Box::new(RefCell::new(OverlayWindowState {
             shared,
             studio,
             copy_options,
@@ -740,12 +1043,17 @@ mod platform {
             y: 100,
             accent_color: StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT),
             close_rect: PixelRect::default(),
+            appendix_rect: PixelRect::default(),
             buttons: [PixelRect::default(); 5],
             close_hovered: false,
             dragging: false,
             drag_offset_x: 0,
             drag_offset_y: 0,
-        });
+            frame_interval: DEFAULT_FRAME_INTERVAL,
+            next_frame_at: None,
+            use_fallback_timer: frame_timer.is_none(),
+            in_dpi_change: false,
+        }));
         let state_ptr = Box::into_raw(state);
 
         let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -775,10 +1083,57 @@ mod platform {
         };
 
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
+        pump_overlay_messages(hwnd, frame_timer.as_ref());
+        Ok(())
+    }
 
+    fn pump_overlay_messages(hwnd: HWND, frame_timer: Option<&Owned<HANDLE>>) {
         let mut msg = MSG::default();
         loop {
-            // SAFETY: Standard Win32 message loop for the overlay window.
+            let mut quit = false;
+            loop {
+                // SAFETY: Drains pending Win32 messages without blocking the frame timer.
+                let has_msg =
+                    unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
+                if !has_msg {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    quit = true;
+                    break;
+                }
+                // SAFETY: Translates messages for the overlay window.
+                let _ = unsafe { TranslateMessage(&raw const msg) };
+                // SAFETY: Dispatches messages to `overlay_wndproc`.
+                let _ = unsafe { DispatchMessageW(&raw const msg) };
+            }
+            if quit {
+                break;
+            }
+
+            let next_deadline = with_state(hwnd, |state| state.next_frame_at).flatten();
+            if let Some(deadline) = next_deadline {
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining <= TIMER_DUE_EPSILON {
+                    let _ = with_state(hwnd, |state| state.on_frame_tick(hwnd, now));
+                    continue;
+                }
+                if let Some(timer) = frame_timer {
+                    arm_waitable_timer(**timer, remaining);
+                    let handles = [**timer];
+                    // SAFETY: Sleeps until the high-resolution frame timer or any Win32 message arrives.
+                    let _ = unsafe {
+                        MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT)
+                    };
+                    continue;
+                }
+            } else if let Some(timer) = frame_timer {
+                // SAFETY: Cancels the frame timer while hidden so idle CPU usage stays zero.
+                let _ = unsafe { CancelWaitableTimer(**timer) };
+            }
+
+            // SAFETY: Blocks cleanly with zero CPU usage while hidden or using fallback `WM_TIMER`.
             let status = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
             if status.0 <= 0 {
                 break;
@@ -788,18 +1143,18 @@ mod platform {
             // SAFETY: Dispatches messages to `overlay_wndproc`.
             let _ = unsafe { DispatchMessageW(&raw const msg) };
         }
-        Ok(())
     }
 
-    fn with_state(hwnd: HWND, f: impl FnOnce(&mut OverlayWindowState)) {
-        // SAFETY: Reads our `OverlayWindowState` pointer from `GWLP_USERDATA`.
+    fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut OverlayWindowState) -> R) -> Option<R> {
+        // SAFETY: Reads our `RefCell<OverlayWindowState>` pointer from `GWLP_USERDATA`.
         let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
         if pointer == 0 {
-            return;
+            return None;
         }
-        // SAFETY: `pointer` is a live `Box<OverlayWindowState>` owned until `WM_DESTROY`.
-        let state = unsafe { &mut *(pointer as *mut OverlayWindowState) };
-        f(state);
+        // SAFETY: `pointer` is a live `Box<RefCell<OverlayWindowState>>` owned until `WM_DESTROY`.
+        let cell = unsafe { &*(pointer as *const RefCell<OverlayWindowState>) };
+        let mut state = cell.try_borrow_mut().ok()?;
+        Some(f(&mut state))
     }
 
     #[expect(
@@ -834,21 +1189,53 @@ mod platform {
                 LRESULT(code)
             }
             WM_APP_SYNC_OVERLAY | WM_TIMER => {
-                with_state(hwnd, |state| state.sync(hwnd));
+                let _ = with_state(hwnd, |state| state.sync(hwnd));
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let new_dpi = dpi_from_wparam(wparam);
+                let suggested = if lparam.0 == 0 {
+                    None
+                } else {
+                    let rect_ptr = lparam.0 as *const RECT;
+                    // SAFETY: Windows guarantees `lparam` in `WM_DPICHANGED` points to a valid `RECT`.
+                    Some(unsafe { *rect_ptr })
+                };
+                let _ = with_state(hwnd, |state| state.on_dpi_changed(hwnd, new_dpi, suggested));
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = unpack_lparam_coords(lparam);
-                with_state(hwnd, |state| state.on_mouse_down(hwnd, x, y));
+                let _ = with_state(hwnd, |state| state.on_mouse_down(hwnd, x, y));
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = unpack_lparam_coords(lparam);
-                with_state(hwnd, |state| state.on_mouse_move(hwnd, x, y));
+                // Release the `RefCell` borrow before `SetWindowPos` because crossing a
+                // monitor boundary dispatches `WM_DPICHANGED` synchronously on this thread.
+                let move_target = with_state(hwnd, |state| state.on_mouse_move(x, y)).flatten();
+                if let Some((new_x, new_y)) = move_target {
+                    // SAFETY: Moves the topmost overlay without activating or changing size.
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            new_x,
+                            new_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                with_state(hwnd, OverlayWindowState::on_mouse_up);
+                let _ = with_state(hwnd, OverlayWindowState::on_mouse_up);
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                let _ = with_state(hwnd, |state| state.dragging = false);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -857,13 +1244,13 @@ mod platform {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                // SAFETY: Stops the frame timer before tearing down state.
-                let _ = unsafe { KillTimer(Some(hwnd), FRAME_TIMER_ID) };
+                // SAFETY: Stops any fallback timer before tearing down state.
+                let _ = unsafe { KillTimer(Some(hwnd), FALLBACK_TIMER_ID) };
                 // SAFETY: Clears `GWLP_USERDATA` and returns the owned state pointer.
                 let pointer = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 if pointer != 0 {
-                    // SAFETY: Drops `Box<OverlayWindowState>` (including `DibSurface` GDI objects).
-                    drop(unsafe { Box::from_raw(pointer as *mut OverlayWindowState) });
+                    // SAFETY: Drops `Box<RefCell<OverlayWindowState>>` (including `DibSurface` GDI objects).
+                    drop(unsafe { Box::from_raw(pointer as *mut RefCell<OverlayWindowState>) });
                 }
                 // SAFETY: Exits the overlay message loop cleanly.
                 unsafe { PostQuitMessage(0) };
@@ -873,6 +1260,73 @@ mod platform {
                 // SAFETY: Delegates unhandled messages to the default window procedure.
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn overlay_frame_interval_matches_monitor_refresh_or_clean_integer_divisor() {
+            assert_eq!(overlay_frame_interval(0), DEFAULT_FRAME_INTERVAL);
+            assert_eq!(overlay_frame_interval(1), DEFAULT_FRAME_INTERVAL);
+            assert_eq!(overlay_frame_interval(59), Duration::from_nanos(16_683_333));
+            assert_eq!(overlay_frame_interval(60), Duration::from_nanos(16_666_666));
+            assert_eq!(overlay_frame_interval(120), Duration::from_nanos(8_333_333));
+            // 144 Hz -> 72 Hz (exact 1:2 divisor), 240 Hz -> 120 Hz (exact 1:2 divisor).
+            assert_eq!(
+                overlay_frame_interval(144),
+                Duration::from_nanos(13_888_888)
+            );
+            assert_eq!(overlay_frame_interval(240), Duration::from_nanos(8_333_333));
+            assert_eq!(overlay_frame_interval(360), Duration::from_nanos(8_333_333));
+        }
+
+        #[test]
+        fn advance_frame_deadline_avoids_drift_and_resyncs_after_stalls() {
+            let t0 = Instant::now();
+            let interval = Duration::from_micros(16_667);
+            // Normal frame finishing 1 ms after deadline keeps exact deadline + interval cadence.
+            let next = advance_frame_deadline(t0, t0 + Duration::from_millis(1), interval);
+            assert_eq!(next, t0 + interval);
+            // After a 50 ms stall, resync cleanly to now + interval without bursting.
+            let stalled_now = t0 + Duration::from_millis(50);
+            let resynced = advance_frame_deadline(t0, stalled_now, interval);
+            assert_eq!(resynced, stalled_now + interval);
+        }
+
+        #[test]
+        fn dpi_scale_and_surface_size_rescale_cleanly_across_monitor_dpis() {
+            assert!((dpi_to_scale(96) - 1.0).abs() < f32::EPSILON);
+            assert!((dpi_to_scale(120) - 1.25).abs() < f32::EPSILON);
+            assert!((dpi_to_scale(144) - 1.5).abs() < f32::EPSILON);
+            assert!((dpi_to_scale(192) - 2.0).abs() < f32::EPSILON);
+            assert!((dpi_to_scale(0) - 1.0).abs() < f32::EPSILON);
+
+            let (w1, h1) = OverlayRenderer::surface_pixel_size(dpi_to_scale(96));
+            let (w15, h15) = OverlayRenderer::surface_pixel_size(dpi_to_scale(144));
+            let (w2, h2) = OverlayRenderer::surface_pixel_size(dpi_to_scale(192));
+            assert_eq!(w2, w1 * 2);
+            assert_eq!(h2, h1 * 2);
+            assert!(w15 > w1 && w15 < w2);
+            assert!(h15 > h1 && h15 < h2);
+
+            // Uses Windows suggested origin when available.
+            assert_eq!(
+                compute_dpi_change_origin((100, 200), (w1, h1), (w15, h15), Some((1_920, 120))),
+                (1_920, 120)
+            );
+            // Falls back to preserving window center when no suggested rect is given.
+            let fallback = compute_dpi_change_origin((100, 200), (w1, h1), (w2, h2), None);
+            assert_eq!(
+                fallback.0 + w2.cast_signed() / 2,
+                100 + w1.cast_signed() / 2
+            );
+            assert_eq!(
+                fallback.1 + h2.cast_signed() / 2,
+                200 + h1.cast_signed() / 2
+            );
         }
     }
 }

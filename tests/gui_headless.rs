@@ -64,6 +64,44 @@ fn virtual_studio_exercises_live_and_keeps_sharing_disabled() {
 }
 
 #[test]
+fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> eyre::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("frames");
+    let args = ["--screenshots", folder.to_str().unwrap()];
+    let result = check(&args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout)?;
+    for (scale, expected) in [("1x", (1200, 745)), ("1.5x", (1065, 825))] {
+        for label in [
+            "live",
+            "appendix",
+            "history",
+            "session",
+            "editor",
+            "dictation",
+        ] {
+            let name = format!("{label}-{scale}.png");
+            assert!(report.contains(&name));
+            let size = image::image_dimensions(folder.join(&name))?;
+            if matches!(label, "editor" | "dictation") {
+                assert!(size.0 > 300 && size.1 > 180);
+            } else {
+                assert_eq!(size, expected);
+            }
+        }
+    }
+    let first = folder.join("live-1x.png");
+    std::fs::write(&first, b"keep this file")?;
+    assert!(!check(&args).status.success());
+    assert_eq!(std::fs::read(first)?, b"keep this file");
+    Ok(())
+}
+
+#[test]
 fn headless_rejects_the_native_vulkan_backend() {
     let invalid = check(&["--legacy-vulkan"]);
     assert!(!invalid.status.success());

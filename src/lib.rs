@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod cli;
+mod composition;
 pub mod console_log_buffer;
 #[cfg(feature = "ctmp-provider")]
 mod ctmp_provider;
@@ -13,6 +14,7 @@ mod dot_message;
 mod dot_share_request;
 mod elapsed_duration;
 pub mod gui;
+mod history;
 pub mod live_microphone;
 pub mod logging_init;
 pub mod media;
@@ -211,6 +213,7 @@ mod tests {
                 legacy_vulkan: false,
                 no_capture: true,
                 headless: false,
+                screenshots: None,
             }))
         ));
     }
@@ -223,7 +226,8 @@ mod tests {
             Some(Command::Gui(GuiArgs {
                 legacy_vulkan: false,
                 no_capture: false,
-                headless: false
+                headless: false,
+                screenshots: None,
             }))
         );
         let cli: Cli = figue::from_slice(&["gui", "--legacy-vulkan"])
@@ -235,7 +239,8 @@ mod tests {
             Some(Command::Gui(GuiArgs {
                 legacy_vulkan: true,
                 no_capture: false,
-                headless: false
+                headless: false,
+                screenshots: None,
             }))
         );
     }

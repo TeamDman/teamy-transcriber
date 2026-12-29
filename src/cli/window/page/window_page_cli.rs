@@ -19,7 +19,7 @@ use teamy_cancellation::CancellationScope;
 /// Navigate an open Teamy Transcriber Studio window to a specific page.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct WindowPageArgs {
-    /// Destination Studio page (`live`, `timeline`, `waveforms`, `event-log`, `recordings`, `hotkeys`, `diagnostics`, or `backlog`).
+    /// Destination Studio page (`live`, `timeline`, `waveforms`, `event-log`, `recordings`, `hotkeys`, `diagnostics`, `backlog`, or `history`).
     #[facet(args::positional)]
     pub page: PageKind,
     /// Optional Win32 window handle from `window list`.
@@ -89,8 +89,8 @@ async fn select_page(
     match reply {
         StudioWindowReply::PageSelected { page, hwnd } => Ok(WindowPageReport { page, hwnd }),
         StudioWindowReply::Error { message } => Err(eyre::eyre!("{message}")),
-        other @ StudioWindowReply::Captured { .. } => Err(eyre::eyre!(
-            "unexpected Studio window page reply: {other:?}"
-        )),
+        other @ (StudioWindowReply::Captured { .. } | StudioWindowReply::Composer { .. }) => Err(
+            eyre::eyre!("unexpected Studio window page reply: {other:?}"),
+        ),
     }
 }

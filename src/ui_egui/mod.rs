@@ -25,6 +25,7 @@ pub mod transcript_directory;
 pub mod tray;
 pub mod utterance_dot_state;
 pub mod views;
+pub(crate) mod waveform;
 pub(crate) mod win32_window;
 pub(crate) mod window_capture;
 pub mod window_icon;

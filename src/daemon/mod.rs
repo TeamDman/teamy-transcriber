@@ -40,6 +40,8 @@ mod studio_window_hub;
 mod studio_window_reply;
 mod window_close_decision;
 
+pub use crate::composition::ComposerCommand;
+pub use crate::composition::ComposerStatus;
 pub use backlog_entry::BacklogEntry;
 pub use backlog_job_kind::BacklogJobKind;
 pub use backlog_job_state::BacklogJobState;

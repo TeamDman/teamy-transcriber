@@ -21,6 +21,10 @@ pub enum DaemonRequest {
         hwnd: Option<isize>,
         page: PageKind,
     },
+    TranscriptControl {
+        hwnd: Option<isize>,
+        command: super::StudioWindowCommand,
+    },
     CaptureStudioWindow {
         hwnd: Option<isize>,
         region: Option<StudioCaptureRegion>,

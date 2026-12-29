@@ -18,13 +18,14 @@ pub enum PageKind {
     Hotkeys,
     Diagnostics,
     Backlog,
+    History,
 }
 
 cloud_terrastodon_registry::register_thing!(PageKind);
 
 impl PageKind {
     /// Every page kind in rail order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Live,
         Self::Timeline,
         Self::Waveforms,
@@ -33,6 +34,7 @@ impl PageKind {
         Self::Hotkeys,
         Self::Diagnostics,
         Self::Backlog,
+        Self::History,
     ];
 
     /// Stable kebab-case slug matching CLI and IPC spellings.
@@ -47,6 +49,7 @@ impl PageKind {
             Self::Hotkeys => "hotkeys",
             Self::Diagnostics => "diagnostics",
             Self::Backlog => "backlog",
+            Self::History => "history",
         }
     }
 
@@ -62,6 +65,7 @@ impl PageKind {
             Self::Hotkeys => "Hotkeys",
             Self::Diagnostics => "Diagnostics",
             Self::Backlog => "Backlog",
+            Self::History => "History",
         }
     }
 
@@ -77,6 +81,7 @@ impl PageKind {
             Self::Hotkeys => Icon::Hotkeys,
             Self::Diagnostics => Icon::Diagnostics,
             Self::Backlog => Icon::Backlog,
+            Self::History => Icon::History,
         }
     }
 
@@ -106,10 +111,11 @@ impl PageKind {
             Self::Hotkeys => 5,
             Self::Diagnostics => 6,
             Self::Backlog => 7,
+            Self::History => 8,
         }
     }
 
-    /// Resolve a zero-based keyboard shortcut slot (`Ctrl+1..=Ctrl+8`).
+    /// Resolve a zero-based keyboard shortcut slot (`Ctrl+1..=Ctrl+9`).
     #[must_use]
     pub fn from_shortcut_index(index: usize) -> Option<Self> {
         Self::ALL.get(index).copied()
@@ -125,8 +131,8 @@ mod tests {
         assert_eq!(PageKind::default(), PageKind::Live);
         assert_eq!(PageKind::Live.next(), PageKind::Timeline);
         assert_eq!(PageKind::Diagnostics.next(), PageKind::Backlog);
-        assert_eq!(PageKind::Backlog.next(), PageKind::Live);
-        assert_eq!(PageKind::Live.prev(), PageKind::Backlog);
+        assert_eq!(PageKind::Backlog.next(), PageKind::History);
+        assert_eq!(PageKind::Live.prev(), PageKind::History);
         assert_eq!(PageKind::from_shortcut_index(0), Some(PageKind::Live));
         assert_eq!(PageKind::from_shortcut_index(5), Some(PageKind::Hotkeys));
         assert_eq!(
@@ -134,7 +140,8 @@ mod tests {
             Some(PageKind::Diagnostics)
         );
         assert_eq!(PageKind::from_shortcut_index(7), Some(PageKind::Backlog));
-        assert_eq!(PageKind::from_shortcut_index(8), None);
+        assert_eq!(PageKind::from_shortcut_index(8), Some(PageKind::History));
+        assert_eq!(PageKind::from_shortcut_index(9), None);
         for (index, page) in PageKind::ALL.iter().enumerate() {
             assert_eq!(page.index(), index);
             assert!(page.label().is_ascii());

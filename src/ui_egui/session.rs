@@ -391,6 +391,7 @@ pub struct TranscriptDocument {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub utterances: Vec<TranscriptUtterance>,
+    pub(crate) appendix: crate::composition::Appendix,
 }
 
 impl TranscriptDocument {
@@ -401,13 +402,14 @@ impl TranscriptDocument {
             created_at,
             updated_at: created_at,
             utterances: Vec::new(),
+            appendix: crate::composition::Appendix::default(),
         }
     }
 
-    /// Whether this document has any transcribed utterances.
+    /// Whether this document has any transcribed or typed content.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.utterances.is_empty()
+        self.utterances.is_empty() && self.appendix.text.is_empty()
     }
 
     /// Number of utterances in this document.
@@ -455,11 +457,15 @@ impl TranscriptDocument {
     #[must_use]
     pub fn history_label(&self, is_live: bool) -> String {
         let time = self.created_at.with_timezone(&Local).format("%H:%M");
-        let count_suffix = match self.utterances.len() {
+        let mut count_suffix = match self.utterances.len() {
+            0 if !self.appendix.text.is_empty() => "typed appendix".to_owned(),
             0 => "empty".to_owned(),
             1 => "1 line".to_owned(),
             count => format!("{count} lines"),
         };
+        if !self.utterances.is_empty() && !self.appendix.text.is_empty() {
+            count_suffix.push_str(" + appendix");
+        }
         match (is_live, self.preview_snippet(32)) {
             (true, Some(snippet)) => {
                 format!("Doc {} · Live · {snippet} ({count_suffix})", self.sequence)
@@ -480,6 +486,8 @@ impl TranscriptDocument {
 #[derive(Debug)]
 pub struct StudioData {
     pub(crate) active_transcript: Option<PathBuf>,
+    pub(crate) composer_folder: Option<crate::history::TranscriptFolder>,
+    appendix_writer: crate::composition::DraftWriter,
     pub(crate) active_detailed_transcript: Option<PathBuf>,
     pub(crate) playback_notice: Option<String>,
     pub(super) dot_batches: TranscriptBatcher,
@@ -516,6 +524,8 @@ impl Default for StudioData {
         let first_id = first.id;
         Self {
             active_transcript: None,
+            composer_folder: None,
+            appendix_writer: crate::composition::DraftWriter::default(),
             active_detailed_transcript: None,
             playback_notice: None,
             dot_batches: TranscriptBatcher::default(),
@@ -872,6 +882,128 @@ impl StudioData {
             })
     }
 
+    pub(crate) fn viewed_appendix_storage(&self) -> Option<&'static str> {
+        if self.private || self.composer_folder.is_none() {
+            return None;
+        }
+        Some(
+            self.appendix_writer
+                .status(self.viewing_document().appendix.id),
+        )
+    }
+
+    /// Apply a local command using the owner's current settings and capture privacy.
+    ///
+    /// # Errors
+    /// Rejects a private destination, stale edits, or invalid text. Never starts capture.
+    pub fn handle_composer(
+        &mut self,
+        home: &AppHome,
+        settings: &SessionSettings,
+        command: crate::composition::ComposerCommand,
+    ) -> Result<crate::composition::ComposerStatus, String> {
+        self.composer_folder = crate::history::TranscriptFolder::resolve(
+            home,
+            &settings.transcript_directory,
+            settings.private || self.private,
+        )
+        .ok();
+        self.composer(command)
+    }
+
+    /// Called with the same current, non-private folder as History. Never
+    /// silently transfer an existing appendix to a different destination.
+    pub(crate) fn composer(
+        &mut self,
+        command: crate::composition::ComposerCommand,
+    ) -> Result<crate::composition::ComposerStatus, String> {
+        use crate::composition::ComposerCommand;
+        use crate::composition::ComposerStatus;
+        use crate::composition::MAX_TYPED_BYTES;
+        if self.private || self.composer_folder.is_none() {
+            return Err(
+                "Appendices are unavailable in Private mode or without a transcript folder.".into(),
+            );
+        }
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.id == self.active_document_id)
+            .ok_or("No live document")?;
+        if self.viewing_document_id != self.active_document_id {
+            return Err("Return to the live document to use its appendix.".into());
+        }
+        if doc.appendix.folder.is_some() && doc.appendix.folder != self.composer_folder {
+            if !doc.appendix.text.is_empty() {
+                return Err(
+                    "Transcript folder changed. Start a new document to add text here.".into(),
+                );
+            }
+            // Finish the old deletion before reusing this document's ID in a new root.
+            if self.appendix_writer.status(doc.appendix.id) != "empty" {
+                return Err(
+                    "Previous appendix removal has not completed. Check the original folder."
+                        .into(),
+                );
+            }
+            doc.appendix.folder = None;
+        }
+        let append = matches!(command, ComposerCommand::Append { .. });
+        if let ComposerCommand::Append {
+            document,
+            revision,
+            text,
+        }
+        | ComposerCommand::Edit {
+            document,
+            revision,
+            text,
+        } = command
+        {
+            if document != doc.appendix.id || revision != doc.appendix.revision {
+                return Err(
+                    "Document or appendix changed. Refresh composer status before editing.".into(),
+                );
+            }
+            let mut updated = String::new();
+            if append {
+                updated.clone_from(&doc.appendix.text);
+                if !updated.is_empty() && !updated.ends_with('\n') && !text.is_empty() {
+                    updated.push('\n');
+                }
+            }
+            updated.push_str(&text);
+            if updated.len() > MAX_TYPED_BYTES || updated.contains('\0') {
+                return Err("Use up to 64 KiB of UTF-8 text without NUL characters.".into());
+            }
+            if updated.trim().is_empty() {
+                updated.clear();
+            }
+            doc.appendix.folder.clone_from(&self.composer_folder);
+            doc.appendix.text = updated;
+            doc.appendix.revision += 1;
+            doc.updated_at = Utc::now();
+            doc.appendix.edited_at = doc.updated_at;
+            self.appendix_writer.submit(doc);
+        }
+        let appendix = &doc.appendix;
+        Ok(ComposerStatus {
+            document: appendix.id,
+            revision: appendix.revision,
+            typed_bytes: appendix.text.len(),
+            storage: self.appendix_writer.status(appendix.id).into(),
+            history_id: (!appendix.text.is_empty()).then(|| format!("message:{}", appendix.id)),
+        })
+    }
+
+    /// A dismissed or paste-disabled overlay must not attach its typed note
+    /// to subsequent dictation. Retain it in Live history for explicit recovery.
+    pub(crate) fn close_typed_document(&mut self) {
+        if !self.active_document().appendix.text.is_empty() {
+            self.new_document();
+        }
+    }
+
     /// Start a fresh live transcript document while preserving earlier documents in history.
     ///
     /// If the current live document is already empty, focuses it instead of creating
@@ -947,6 +1079,12 @@ impl StudioData {
         if let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == active_id) {
             doc.updated_at = updated_at;
             doc.utterances.push(utterance);
+            if !self.private
+                && !doc.appendix.text.is_empty()
+                && doc.appendix.folder == self.composer_folder
+            {
+                self.appendix_writer.submit(doc);
+            }
         }
     }
 
@@ -2212,6 +2350,9 @@ impl DiagnosticsInfo {
         }
     }
 }
+
+#[cfg(test)]
+mod appendix_tests;
 
 /// Shared log buffer used by the studio event log and timeline.
 #[must_use]

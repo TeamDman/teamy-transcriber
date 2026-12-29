@@ -1,5 +1,7 @@
 //! A bounded, CPU-only exercise of Studio's Live view. This module owns no
 //! native services, GUI runtime, window, clipboard, capture or delivery lane.
+mod raster;
+mod screenshots;
 use super::dot_delivery::DotDelivery;
 use super::session::DiagnosticsInfo;
 use super::session::SessionSettings;
@@ -29,6 +31,7 @@ use eyre::Result;
 use eyre::ensure;
 use eyre::eyre;
 use facet::Facet;
+pub(crate) use screenshots::screenshots;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -90,6 +93,9 @@ impl Viewport {
         // Use the same styles and egui's bundled fonts, without OS font discovery.
         StudioTheme::apply_visuals(&ctx);
         let mut data = StudioData::default();
+        data.composer_folder = Some(crate::history::TranscriptFolder::fixture(
+            "Synthetic / Transcripts".into(),
+        ));
         data.apply(LiveTelemetryEvent::StudioTranscriptOpened {
             plain_path: PathBuf::from(PLAIN_PATH),
             detailed_path: PathBuf::from(DETAILED_PATH),
@@ -206,6 +212,9 @@ impl Viewport {
         self.frame(vec![])
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn run() -> Result<HeadlessReport> {
     let mut viewport = Viewport::fixture();

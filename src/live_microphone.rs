@@ -670,7 +670,9 @@ pub fn run_live_session_with_cache(
                     match StudioTranscriptFile::create_in_dir(dir, started_at, labels.clone()) {
                         Ok(rotated) => {
                             let paths = rotated.paths().clone();
-                            studio_transcript_file = Some(rotated);
+                            if let Some(previous) = studio_transcript_file.replace(rotated) {
+                                previous.finish_or_warn();
+                            }
                             telemetry::emit(
                                 telemetry,
                                 LiveTelemetryEvent::StudioTranscriptOpened {
@@ -798,6 +800,11 @@ pub fn run_live_session_with_cache(
             loaded_detector
         };
         cache.store(cache_key, models, detector);
+    }
+    if result.is_ok()
+        && let Some(journal) = studio_transcript_file
+    {
+        journal.finish_or_warn();
     }
     telemetry::emit(telemetry, LiveTelemetryEvent::SessionStopped);
     result

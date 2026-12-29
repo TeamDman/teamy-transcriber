@@ -40,11 +40,12 @@ pub enum Icon {
     Hotkeys,
     Diagnostics,
     Backlog,
+    History,
 }
 
 impl Icon {
     /// Every defined vector icon, used by smoke tests.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::MoreHorizontal,
         Self::Refresh,
         Self::Play,
@@ -59,6 +60,7 @@ impl Icon {
         Self::Hotkeys,
         Self::Diagnostics,
         Self::Backlog,
+        Self::History,
     ];
 }
 
@@ -85,6 +87,16 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Hotkeys => paint_hotkeys(painter, box_rect, stroke, color),
         Icon::Diagnostics => paint_diagnostics(painter, box_rect, stroke, color),
         Icon::Backlog => paint_backlog(painter, box_rect, stroke, color),
+        Icon::History => {
+            let center = box_rect.center();
+            let radius = box_rect.width().min(box_rect.height()) * 0.5;
+            painter.circle_stroke(center, radius, stroke);
+            painter.line_segment([center, center - vec2(0.0, radius * 0.60)], stroke);
+            painter.line_segment(
+                [center, center + vec2(radius * 0.45, radius * 0.25)],
+                stroke,
+            );
+        }
     }
 }
 

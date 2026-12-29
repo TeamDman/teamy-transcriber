@@ -72,7 +72,7 @@ teamy-transcriber.exe gui
 Open Studio or run an isolated headless check.
 
 USAGE:
-    teamy-transcriber.exe gui [--headless] [--no-capture] [--legacy-vulkan]
+    teamy-transcriber.exe gui [--headless] [--screenshots <folder>] [--no-capture] [--legacy-vulkan]
 ~~~
 
 ### Background GUI checks
@@ -87,7 +87,12 @@ recording, attempts the disabled sharing control, toggles Show IPA, resizes
 and clicks New document. It reports the observed display and document state,
 then exits. A failed check exits nonzero. No Studio settings, real recordings,
 native window, GPU context, clipboard, tray, hotkeys or Dot connection are used.
-This checks layout and actions without producing a pixel screenshot.
+The default check reports semantic state. For a visual comparison use
+`teamy-transcriber gui --headless --screenshots <new-folder>`. The CPU renderer
+writes synthetic Live, appendix, paired session, History, dictation and
+editor PNGs at 100% and 150% scale. Existing screenshots are never replaced.
+These are virtual layouts. Native window focus and hotkeys require a separate
+interactive check.
 
 Ordinary `gui` and `gui --no-capture` open a native window. Hiding a native
 window for a frame can still interrupt the foreground app. The legacy Vulkan
@@ -190,6 +195,91 @@ function td {
   The status probe reads the shared per-user routing selection. It never
   starts a daemon. The provider cannot connect, arm sharing or upload text.
 
+## Recover a session and add typed context
+
+Open **History** from Live, the clock in the left rail, or `Ctrl+9`.
+The list comes from the current transcript folder each time you enter the
+page or click **Refresh**. Filter by date, ID or state. Each selection opens
+a reusable tab. For a session, **Text**, **Timeline** and **NDJSON** show
+the readable transcript, timestamped events and raw journal when available.
+Use **Open** for VS Code, **Reveal** for the file manager, or **Copy path**
+beside either file. Copying the preview puts only the selected section on
+the clipboard. No History action edits the original session or queues a send.
+
+- **Closed** means a completion marker was found in the journal tail.
+  **Unconfirmed** can mean an older writer, a session still open, or a crash.
+  **Incomplete** flags missing counterparts and damaged journal tails.
+  Check **Timeline** for surviving events. If the journal and plain text
+  differ, **Journal text** lets you recover the last words separately.
+- Studio groups `<id>.plain.txt` and `<id>.detailed.ndjson` by exact stem.
+  Standalone text, Markdown and NDJSON files remain available as legacy entries.
+  Only direct files in the configured directory are indexed. Private mode
+  keeps using the separate Private library under **Recordings**.
+- Each plain or journal preview loads up to 2 MiB. Studio shows the first
+  64 KiB on screen and copies the full loaded section. It flags partial
+  previews and missing speech. Use **Open** to inspect the full file.
+
+### Compose with an appendix
+
+1. In the current Live document or the listening dictation overlay, choose
+   **Add appendix**. Type or paste notes and links. The overlay opens a
+   small editor only on request. Choose **Done** and return to the target
+   application before finishing dictation with your usual hotkey.
+2. **Copy all** and the existing paste-on-close action include the speech
+   followed by **Appendix (typed)**. The editor autosaves even when
+   paste-on-close is off. Clear the editor to remove the current appendix.
+   **New document** starts with no typed text.
+3. After a restart, open the **Appendix** entry in **History**. Review
+   **Message**, **Timeline** or **Typed only**. **Copy message** recovers
+   the composition. Recovery never puts an earlier note into a new dictation.
+
+The editor saves local plain text in `<document-uuid>.appendix.json` in the
+transcript folder, including when saving spoken transcripts is disabled.
+It records journal filenames and utterance sequence numbers for associated
+speech. It does not make another copy of the speech. A document can span
+several journals or use just part of one. Missing speech, ambiguous IDs or
+a read over the 64 MiB journal budget produce a warning. Wait for **Saved
+in History** when the last edit matters. After an interruption only the last
+completed atomic save is guaranteed. Removing a document from Live leaves its
+saved files in History. Start a new document after changing the save folder.
+
+Typed text stays outside automatic Dot sharing and replay. To send a combined
+message, explicitly paste the reviewed text into the existing one-off Dot
+draft and use **Share this message** and **Send to Dot**. The normal limits
+and destination verification still apply.
+
+### History and composer CLI
+
+```powershell
+teamy-transcriber history list
+teamy-transcriber history select <id>
+teamy-transcriber history select <id> --text
+teamy-transcriber history reveal <id> --detailed --path-only
+teamy-transcriber window page history
+teamy-transcriber history select <id> --hwnd <handle>
+```
+
+Use an ID returned by `history list`. Only `--text` prints content.
+Omit `--path-only` to open the file manager. Get an existing window handle
+from `window list` to select a tab in that window. Standalone reads work
+with Studio closed.
+
+```powershell
+$current = teamy-transcriber --output-format json composer status | ConvertFrom-Json
+'Reference link' | teamy-transcriber composer append --document $current.document --revision $current.revision
+$current = teamy-transcriber --output-format json composer status | ConvertFrom-Json
+'Replacement note' | teamy-transcriber composer edit --document $current.document --revision $current.revision
+teamy-transcriber composer status
+```
+
+Composer commands use the live Studio owner and accept an optional `--hwnd`.
+They never open Studio or start recording. Pipe UTF-8 on stdin, up to 64 KiB
+total. Empty or whitespace-only replacement clears the appendix. Stale IDs or
+revisions are rejected. Responses report a byte count and save progress
+(`empty`, `saving`, `saved`, `partial`, `failed`) without echoing text.
+`partial` means some speech lacked a saved journal reference. Check
+`history_id` with `history select` after the write finishes.
+
 ## Studio preferences
 
 **Minimize to tray** is on by default on Windows, including when upgrading.
@@ -250,7 +340,7 @@ private chat receipt. That mode cannot enable voice sharing.
    message of up to 2,048 UTF-8 bytes. No popup, timer or automatic retry
    is involved. Check the chat if a send is unconfirmed.
 
-The draft is in memory only. Sending, clearing, disconnecting, switching to
+The one-off Dot draft is in memory only. Sending, clearing, disconnecting, switching to
 automatic sharing or entering Private mode drops it. For a headless one-off
 message, close Studio and pipe bounded UTF-8 text to
 `teamy-transcriber dot-bridge send --share-this-message`. That command checks

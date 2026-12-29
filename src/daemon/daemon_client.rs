@@ -266,6 +266,32 @@ impl DaemonClient {
         }
     }
 
+    /// Never spawns or focuses Studio, retries a text edit or includes payloads in diagnostics.
+    pub(crate) async fn transcript_control(
+        &mut self,
+        hwnd: Option<isize>,
+        command: StudioWindowCommand,
+        cancellation: &CancellationScope,
+    ) -> Result<StudioWindowReply> {
+        cancellation.bail_if_cancelled()?;
+        write_json_line(
+            &mut self.writer,
+            &DaemonRequest::TranscriptControl { hwnd, command },
+        )
+        .await?;
+        let response = tokio::select! {
+            () = cancellation.cancelled() => return Err(eyre!("Transcript command cancelled. Check status before retrying.")),
+            frame = read_json_line::<_, DaemonResponse>(&mut self.reader) => frame?,
+        };
+        match response {
+            Some(DaemonResponse::StudioWindowControl { reply }) => Ok(reply),
+            Some(DaemonResponse::Error { message }) => Err(eyre!("{message}")),
+            _ => Err(eyre!(
+                "Unexpected transcript control response. Check status before retrying."
+            )),
+        }
+    }
+
     /// Ask an attached Studio window to capture its current rendered frame as PNG bytes.
     ///
     /// # Errors

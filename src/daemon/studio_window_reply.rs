@@ -15,6 +15,10 @@ pub enum StudioWindowReply {
         height: u32,
         hwnd: Option<isize>,
     },
+    /// Metadata about the active typed appendix, never its contents.
+    Composer {
+        status: crate::composition::ComposerStatus,
+    },
     /// Error message describing why the command could not be fulfilled.
     Error { message: String },
 }

@@ -91,6 +91,7 @@ pub struct LiveViewState {
     copied_plain_path_at: Option<Instant>,
     copied_detailed_path_at: Option<Instant>,
     pending_delete: Option<TranscriptDocumentId>,
+    pub(crate) appendix: super::appendix::Editor,
 }
 
 impl Default for LiveViewState {
@@ -102,6 +103,7 @@ impl Default for LiveViewState {
             copied_plain_path_at: None,
             copied_detailed_path_at: None,
             pending_delete: None,
+            appendix: super::appendix::Editor::default(),
         }
     }
 }
@@ -131,6 +133,7 @@ struct LiveSnapshot {
     active_detailed_transcript: Option<PathBuf>,
     dot_cursor: DotDeliveryCursor,
     is_private: bool,
+    appendix_storage: Option<&'static str>,
     listen_only_in_overlay: bool,
 }
 
@@ -171,7 +174,6 @@ pub fn show(
     dot_armed: bool,
 ) -> Option<LiveViewAction> {
     let mut action = DocumentAction::None;
-    let mut view_action = None;
     let snapshot = {
         let Ok(data) = studio.lock() else {
             ui.colored_label(StudioTheme::DANGER, "Studio state is unavailable.");
@@ -193,6 +195,7 @@ pub fn show(
             active_detailed_transcript: data.active_detailed_transcript.clone(),
             dot_cursor: data.dot_delivery_cursor(),
             is_private: data.is_private(),
+            appendix_storage: data.viewed_appendix_storage(),
             listen_only_in_overlay,
         }
     };
@@ -218,14 +221,14 @@ pub fn show(
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(6.0);
-    show_transcript_section(
+    let view_action = show_transcript_section(
         ui,
         &snapshot,
         state,
         dot_ready,
         dot_armed,
         &mut action,
-        &mut view_action,
+        studio,
     );
 
     if action != DocumentAction::None
@@ -319,8 +322,9 @@ fn show_transcript_section(
     dot_ready: bool,
     dot_armed: bool,
     action: &mut DocumentAction,
-    view_action: &mut Option<LiveViewAction>,
-) {
+    studio: &Arc<Mutex<StudioData>>,
+) -> Option<LiveViewAction> {
+    let mut view_action = None;
     let viewing_doc = snapshot.viewing_document();
     let transcript = format_transcript(
         &viewing_doc.utterances,
@@ -328,10 +332,53 @@ fn show_transcript_section(
         state.transcript.show_timestamps,
     );
 
-    show_transcript_toolbar(ui, snapshot, state, &transcript, action);
+    let speech_len = transcript.len();
+    let combined = crate::composition::compose(transcript, &viewing_doc.appendix.text);
+    show_transcript_toolbar(ui, snapshot, state, &combined, action);
     show_document_banner(ui, snapshot, state, action);
-    show_active_transcript_paths(ui, snapshot, state, view_action);
-    show_dot_delivery_cursor(ui, snapshot, dot_ready, dot_armed, view_action);
+    show_active_transcript_paths(ui, snapshot, state, &mut view_action);
+    show_dot_delivery_cursor(ui, snapshot, dot_ready, dot_armed, &mut view_action);
+    let editable = snapshot.is_viewing_active() && snapshot.appendix_storage.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("History")
+            .on_hover_text("Browse saved sessions and messages (Ctrl+9)")
+            .clicked()
+        {
+            view_action = Some(LiveViewAction::History);
+        }
+        let label = if state.appendix.visible && editable {
+            "Hide appendix"
+        } else if viewing_doc.appendix.text.is_empty() {
+            "Add appendix"
+        } else {
+            "Edit appendix"
+        };
+        if ui
+            .add_enabled(editable, Button::new(label))
+            .on_hover_text(
+                "Add typed text or links to this document. Saved locally, never queued for Dot.",
+            )
+            .clicked()
+        {
+            state.appendix.visible = !state.appendix.visible;
+            state.appendix.focus = state.appendix.visible;
+        }
+        if !state.appendix.visible || !editable {
+            if !viewing_doc.appendix.text.is_empty() {
+                ui.weak("Typed appendix included in Copy all");
+            }
+            if let Some(storage) = snapshot.appendix_storage {
+                super::appendix::report_storage(ui, storage);
+            }
+        }
+    });
+    let editing = state.appendix.visible && editable;
+    if editing {
+        state
+            .appendix
+            .show(ui, studio, viewing_doc.appendix.id, 78.0);
+    }
     ui.add_space(6.0);
     show_transcript_body(
         ui,
@@ -341,9 +388,14 @@ fn show_transcript_section(
         snapshot.models_loading,
         snapshot.queued_windows,
         snapshot.listen_only_in_overlay,
-        &transcript,
+        if editing {
+            &combined[..speech_len]
+        } else {
+            &combined
+        },
         state.transcript.auto_scroll,
     );
+    view_action
 }
 
 fn show_active_transcript_paths(
@@ -538,10 +590,14 @@ fn show_transcript_toolbar(
             |ui| {
                 if !viewing_doc.is_empty() {
                     ui.label(
-                        RichText::new(format_utterance_count(viewing_doc.line_count()))
-                            .monospace()
-                            .small()
-                            .color(StudioTheme::MUTED),
+                        RichText::new(if viewing_doc.utterances.is_empty() {
+                            "Typed".to_owned()
+                        } else {
+                            format_utterance_count(viewing_doc.line_count())
+                        })
+                        .monospace()
+                        .small()
+                        .color(StudioTheme::MUTED),
                     );
                 }
             },
@@ -561,6 +617,8 @@ fn show_transcript_toolbar(
             };
             let copy_tooltip = if transcript.is_empty() {
                 "Nothing to copy yet".to_owned()
+            } else if !viewing_doc.appendix.text.is_empty() {
+                "Copy the entire document with its typed appendix".to_owned()
             } else {
                 format!(
                     "Copy all {} from this document, including text scrolled off screen",
@@ -626,7 +684,7 @@ fn show_document_controls(
         vec2(NEW_DOCUMENT_BUTTON_WIDTH, 22.0),
         can_start_new,
     )
-    .on_hover_text("Start a fresh document. The current transcript stays saved in history.")
+    .on_hover_text("Start a fresh document. The current document stays in this session. Saved files are in History.")
     .clicked()
     {
         *action = DocumentAction::NewDocument;
@@ -668,7 +726,7 @@ fn show_document_banner(
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "Delete Doc {} ({}) permanently?",
+                    "Remove Doc {} ({}) from Live? Saved files remain in History.",
                     viewing_doc.sequence,
                     format_count(viewing_doc.line_count(), "line", "lines")
                 ))
@@ -1061,6 +1119,7 @@ mod tests {
             active_detailed_transcript: None,
             dot_cursor: DotDeliveryCursor::default(),
             is_private: false,
+            appendix_storage: None,
             listen_only_in_overlay: false,
         };
         assert_eq!(

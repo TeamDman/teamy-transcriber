@@ -114,6 +114,38 @@ impl ControlBarState {
         }
     }
 
+    /// Never follow a stale selection to a replaced link or outside the configured root.
+    pub(crate) fn open_history_file(
+        &mut self,
+        folder: crate::history::TranscriptFolder,
+        path: PathBuf,
+        reveal: bool,
+        ctx: Context,
+    ) {
+        self.error = None;
+        let tx = self.external_op_tx.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("studio-history-open".into())
+            .spawn(move || {
+                let result = folder
+                    .validate(false)
+                    .and_then(|()| crate::history::checked(&folder.path, &path))
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        if reveal {
+                            launch_in_explorer(&path)
+                        } else {
+                            launch_vs_code(&path)
+                        }
+                    });
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+        {
+            self.error = Some(format!("Could not start history action: {error}"));
+        }
+    }
+
     /// Launch VS Code for `path` on a background thread without blocking the render loop.
     pub fn open_in_vs_code(&mut self, path: PathBuf, ctx: Context) {
         self.error = None;
@@ -249,7 +281,7 @@ fn launch_vs_code(path: &Path) -> Result<(), String> {
     }
 }
 
-fn launch_in_explorer(path: &Path) -> Result<(), String> {
+pub(crate) fn launch_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

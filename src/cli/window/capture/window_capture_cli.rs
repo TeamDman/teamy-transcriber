@@ -117,7 +117,7 @@ async fn capture_window(
             hwnd,
         } => (png_bytes, width, height, hwnd),
         StudioWindowReply::Error { message } => return Err(eyre::eyre!("{message}")),
-        other @ StudioWindowReply::PageSelected { .. } => {
+        other @ (StudioWindowReply::PageSelected { .. } | StudioWindowReply::Composer { .. }) => {
             return Err(eyre::eyre!(
                 "unexpected Studio window capture reply: {other:?}"
             ));
@@ -134,7 +134,7 @@ async fn capture_window(
     })
 }
 
-fn write_png_atomic_no_clobber(path: &Path, png_bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_png_atomic_no_clobber(path: &Path, png_bytes: &[u8]) -> Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             fs::create_dir_all(parent)

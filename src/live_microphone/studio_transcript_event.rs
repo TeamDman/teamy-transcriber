@@ -13,6 +13,8 @@ pub enum StudioTranscriptEvent {
         mic_label: String,
         playback_label: String,
     },
+    /// All audio windows drained normally. Dot receipts can still follow.
+    SessionEnd { timestamp: String },
     /// Periodic elapsed-time anchor emitted hourly during long sessions.
     Anchor {
         timestamp: String,
@@ -82,6 +84,9 @@ mod tests {
                 is_playback: false,
                 words: vec!["thinking about the".into()],
                 phonemes: vec!["θɪ̃ŋkɪ̃ŋəbaʊtðiz".into()],
+            },
+            StudioTranscriptEvent::SessionEnd {
+                timestamp: "2026-12-23T07:11:18.000Z".into(),
             },
             StudioTranscriptEvent::DotDelivery {
                 acknowledged_at: "2026-12-23T07:11:18.040Z".into(),

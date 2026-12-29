@@ -81,6 +81,27 @@ impl StudioTranscriptFile {
         &self.paths
     }
 
+    /// Failure to write optional lifecycle metadata must not stop a later capture.
+    pub(crate) fn finish_or_warn(self) {
+        if self.finish().is_err() {
+            tracing::warn!(
+                "Could not mark this transcript as closed. Check the journal in History."
+            );
+        }
+    }
+
+    /// Consume the writer only on normal completion, never from Drop or unwind.
+    pub(crate) fn finish(mut self) -> Result<()> {
+        let mut line = String::new();
+        append_event(
+            &mut line,
+            &StudioTranscriptEvent::SessionEnd {
+                timestamp: format_rfc3339_millis(Utc::now()),
+            },
+        )?;
+        self.write_detailed(&line)
+    }
+
     pub(crate) fn write_chunk(
         &mut self,
         captured_at: DateTime<Utc>,

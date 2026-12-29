@@ -87,7 +87,7 @@ impl WindowCapture {
     }
 }
 
-fn encode_png(
+pub(crate) fn encode_png(
     image: &ColorImage,
     region: Option<StudioCaptureRegion>,
 ) -> Result<(Vec<u8>, u32, u32)> {

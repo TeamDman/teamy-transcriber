@@ -199,6 +199,9 @@ impl DaemonListenSession {
                 .await?;
         }
 
+        if let Some(journal) = studio_transcript_file {
+            journal.finish_or_warn();
+        }
         let _ = write_json_line(writer, &DaemonResponse::StreamCompleted).await;
         lease.release("session completed");
         Ok(())

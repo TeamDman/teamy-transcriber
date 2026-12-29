@@ -10,12 +10,12 @@ use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::hotkeys::OverlayState;
 use crate::ui_egui::session::WaveformBin;
 use crate::ui_egui::theme::StudioTheme;
+use crate::ui_egui::waveform::WaveformViewport;
 use eframe::egui::Color32;
 use fontdue::Font;
 use fontdue::FontSettings;
 use fontdue::Metrics;
 use std::collections::HashMap;
-use std::time::Duration;
 use std::time::Instant;
 
 /// Logical dimensions of the floating card itself (excluding outer drop-shadow margin).
@@ -28,6 +28,8 @@ pub(crate) const SURFACE_LOGICAL_WIDTH: f32 = CARD_LOGICAL_WIDTH + SHADOW_MARGIN
 pub(crate) const SURFACE_LOGICAL_HEIGHT: f32 = CARD_LOGICAL_HEIGHT + SHADOW_MARGIN_LOGICAL * 2.0;
 
 const WAVEFORM_WINDOW_SECS: f32 = 4.5;
+const WAVEFORM_FILL_ALPHA: u8 = 105;
+const WAVEFORM_OUTLINE_ALPHA: u8 = 230;
 const CARD_CORNER_RADIUS_DP: f32 = 11.0;
 const CARD_ALPHA: u8 = 232;
 const WELL_ALPHA: u8 = 224;
@@ -54,6 +56,7 @@ pub(crate) struct OverlayFrameInput {
     pub phase: OverlayPhase,
     pub hotkey_label: String,
     pub accent_color: Color32,
+    pub is_live: bool,
     pub speech_active: bool,
     pub vad_probability: Option<f32>,
     pub waveform_bins: Vec<WaveformBin>,
@@ -72,6 +75,7 @@ pub(crate) struct OverlayFrameOutput {
     pub bgra: Vec<u8>,
     /// Hit rectangle for the `×` dismiss button.
     pub close_rect: PixelRect,
+    pub appendix_rect: PixelRect,
     pub buttons: [PixelRect; 5],
 }
 
@@ -80,10 +84,12 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// Stateful font/glyph cache for 60fps overlay rendering.
+/// Stateful font/glyph and static card-backdrop cache for smooth overlay rendering.
 pub(crate) struct OverlayRenderer {
     font: Option<Font>,
     glyph_cache: HashMap<(char, u16), CachedGlyph>,
+    card_cache_key: Option<(u32, u32, u32, Color32)>,
+    card_cache_bgra: Vec<u8>,
 }
 
 impl std::fmt::Debug for OverlayRenderer {
@@ -91,6 +97,7 @@ impl std::fmt::Debug for OverlayRenderer {
         f.debug_struct("OverlayRenderer")
             .field("has_font", &self.font.is_some())
             .field("cached_glyphs", &self.glyph_cache.len())
+            .field("has_cached_card", &self.card_cache_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -104,7 +111,27 @@ impl OverlayRenderer {
         Self {
             font,
             glyph_cache: HashMap::new(),
+            card_cache_key: None,
+            card_cache_bgra: Vec::new(),
         }
+    }
+
+    /// Avoid host font discovery on the virtual screenshot path.
+    pub(crate) fn synthetic() -> eyre::Result<Self> {
+        let fonts = eframe::egui::FontDefinitions::default();
+        let bytes = &fonts
+            .font_data
+            .get("Ubuntu-Light")
+            .ok_or_else(|| eyre::eyre!("Missing bundled font"))?
+            .font;
+        let font = Font::from_bytes(bytes.as_ref(), FontSettings::default())
+            .map_err(|e| eyre::eyre!("{e}"))?;
+        Ok(Self {
+            font: Some(font),
+            glyph_cache: HashMap::new(),
+            card_cache_key: None,
+            card_cache_bgra: Vec::new(),
+        })
     }
 
     /// Compute the physical pixel dimensions for a given DPI scale (`dpi / 96.0`).
@@ -126,7 +153,6 @@ impl OverlayRenderer {
         let scale = sanitize_scale(scale);
         let (width, height) = Self::surface_pixel_size(scale);
         let byte_len = (width as usize) * (height as usize) * 4;
-        let mut bgra = vec![0_u8; byte_len];
 
         let margin = SHADOW_MARGIN_LOGICAL * scale;
         let card_x = margin;
@@ -154,25 +180,37 @@ impl OverlayRenderer {
             }
         };
 
+        let cache_key = (width, height, scale.to_bits(), border_color);
+        if self.card_cache_key != Some(cache_key) || self.card_cache_bgra.len() != byte_len {
+            self.card_cache_bgra.clear();
+            self.card_cache_bgra.resize(byte_len, 0);
+            let mut backdrop = PremulSurface {
+                width,
+                height,
+                bgra: &mut self.card_cache_bgra,
+            };
+            draw_shadowed_card(
+                &mut backdrop,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                CARD_CORNER_RADIUS_DP * scale,
+                StudioTheme::PANEL,
+                CARD_ALPHA,
+                border_color,
+                1.4 * scale,
+                margin,
+            );
+            self.card_cache_key = Some(cache_key);
+        }
+        let mut bgra = self.card_cache_bgra.clone();
+
         let mut surface = PremulSurface {
             width,
             height,
             bgra: &mut bgra,
         };
-
-        draw_shadowed_card(
-            &mut surface,
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            CARD_CORNER_RADIUS_DP * scale,
-            StudioTheme::PANEL,
-            CARD_ALPHA,
-            border_color,
-            1.4 * scale,
-            margin,
-        );
 
         let pad_x = 12.0 * scale;
         let pad_y = 9.0 * scale;
@@ -190,6 +228,9 @@ impl OverlayRenderer {
             header_h,
             scale,
         );
+
+        let appendix_rect =
+            self.draw_appendix(&mut surface, input, inner_x, header_y, header_h, scale);
 
         let wave_y = header_y + header_h + 6.0 * scale;
         let wave_h = 44.0 * scale;
@@ -213,7 +254,62 @@ impl OverlayRenderer {
             height,
             bgra,
             close_rect,
+            appendix_rect,
             buttons,
+        }
+    }
+
+    fn draw_appendix(
+        &mut self,
+        surface: &mut PremulSurface<'_>,
+        input: &OverlayFrameInput,
+        inner_x: f32,
+        header_y: f32,
+        header_h: f32,
+        scale: f32,
+    ) -> PixelRect {
+        if input.phase == OverlayPhase::Listening && input.controls.appendix_available {
+            let x = inner_x + 88.0 * scale;
+            let width = 94.0 * scale;
+            let label = if input.controls.has_appendix {
+                "Edit appendix"
+            } else {
+                "Add appendix"
+            };
+            surface.fill_rounded_rect(
+                x,
+                header_y,
+                width,
+                header_h,
+                5.0 * scale,
+                StudioTheme::PANEL_ALT,
+                245,
+            );
+            let size = 11.5 * scale;
+            let offset = (width - self.measure_text(label, size)) * 0.5;
+            self.draw_text(
+                surface,
+                label,
+                x + offset,
+                header_y + header_h * 0.5 + size * 0.34,
+                size,
+                StudioTheme::lift_for_dark_surface(input.accent_color, 0.22),
+                255,
+            );
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded overlay hit region in physical pixels"
+            )]
+            {
+                PixelRect {
+                    x: x.round() as i32,
+                    y: header_y.round() as i32,
+                    width: width.round() as i32,
+                    height: header_h.round() as i32,
+                }
+            }
+        } else {
+            PixelRect::default()
         }
     }
 
@@ -250,7 +346,9 @@ impl OverlayRenderer {
         {
             let enabled = input.phase == OverlayPhase::Listening && (i <= 1 || dot_available);
             let w = width * scale;
-            let fill = if selected {
+            let fill = if !enabled {
+                StudioTheme::PANEL_ALT
+            } else if selected {
                 if i == 2 {
                     StudioTheme::WARNING
                 } else {
@@ -393,8 +491,13 @@ impl OverlayRenderer {
         );
 
         if input.phase == OverlayPhase::Listening && !input.hotkey_label.is_empty() {
-            let hint = format!("{} to finish", input.hotkey_label);
+            let mut hint = format!("{} to finish", input.hotkey_label);
             let hint_size = 11.0 * scale;
+            if input.controls.appendix_available
+                && self.measure_text(&hint, hint_size) > width - 218.0 * scale
+            {
+                hint = "Hotkey to finish".into();
+            }
             let hint_w = self.measure_text(&hint, hint_size);
             let hint_x = (close_x - 8.0 * scale - hint_w).max(text_x + 74.0 * scale);
             self.draw_text(
@@ -455,17 +558,21 @@ impl OverlayRenderer {
         let words_size = 13.5 * scale;
         let ipa_size = 11.5 * scale;
         let mut visual_lines: Vec<(String, f32, Color32, f32)> = Vec::new();
-        for raw_line in input.transcript.lines() {
+        let mut lines = input.transcript.lines().peekable();
+        while let Some(raw_line) = lines.next() {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let is_ipa = raw_line.starts_with("  /") && trimmed.ends_with('/');
-            let (font_size, color, line_step) = if is_ipa {
-                (ipa_size, StudioTheme::MUTED, ipa_size * 1.28)
-            } else {
-                (words_size, StudioTheme::TEXT, words_size * 1.32)
-            };
+            let (font_size, color, line_step) =
+                if input.controls.has_appendix && lines.peek().is_none() {
+                    (12.0 * scale, StudioTheme::ACCENT, 16.0 * scale)
+                } else if is_ipa {
+                    (ipa_size, StudioTheme::MUTED, ipa_size * 1.28)
+                } else {
+                    (words_size, StudioTheme::TEXT, words_size * 1.32)
+                };
             for wrapped in self.wrap_line(trimmed, font_size, width) {
                 visual_lines.push((wrapped, font_size, color, line_step));
             }
@@ -730,7 +837,6 @@ fn draw_waveform_well(
 ) {
     let radius = 6.0 * scale;
     surface.fill_rounded_rect(x, y, w, h, radius, StudioTheme::BG, WELL_ALPHA);
-    surface.stroke_rounded_rect(x, y, w, h, radius, 1.0 * scale, StudioTheme::BORDER, 180);
 
     let mid_y = y + h * 0.5;
     surface.draw_line(
@@ -743,78 +849,49 @@ fn draw_waveform_well(
         130,
     );
 
-    if input.waveform_bins.is_empty() {
-        return;
-    }
+    let clip_left = x + 3.0 * scale;
+    let clip_right = x + w - 3.0 * scale;
+    let clip_top = y + 2.0 * scale;
+    let clip_bottom = y + h - 2.0 * scale;
+    let span_px = (clip_right - clip_left).max(1.0);
+    let max_half_h = (h * 0.42).max(2.0);
 
-    let left_px = (x + 3.0 * scale).ceil();
-    let right_px = (x + w - 3.0 * scale).floor();
-    let span_px = (right_px - left_px).max(1.0);
-    let max_half_h = (h * 0.44).max(2.0);
-    let window = Duration::from_secs_f32(WAVEFORM_WINDOW_SECS);
-    let start_instant = input.now.checked_sub(window).unwrap_or(input.now);
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "bounded waveform pixel width fits in usize"
-    )]
-    let col_count = (span_px as usize).max(1);
-    let mut col_peaks = vec![0.0_f32; col_count];
-    let window_secs = WAVEFORM_WINDOW_SECS.max(0.01);
-
-    for bin in &input.waveform_bins {
-        if bin.at < start_instant || bin.at > input.now {
-            continue;
-        }
-        let elapsed = bin
-            .at
-            .saturating_duration_since(start_instant)
-            .as_secs_f32();
-        let frac = (elapsed / window_secs).clamp(0.0, 1.0);
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "normalized column index fits in col_count"
-        )]
-        let col =
-            ((frac * (col_count.saturating_sub(1)) as f32).round() as usize).min(col_count - 1);
-        let shaped = bin.peak.clamp(0.0, 1.0).powf(0.62);
-        if shaped > col_peaks[col] {
-            col_peaks[col] = shaped;
-        }
-    }
-
-    let wave_color = if input.speech_active {
-        StudioTheme::lift_for_dark_surface(input.accent_color, 0.24)
-    } else {
-        StudioTheme::lift_for_dark_surface(input.accent_color, 0.08)
-    };
-
-    for (index, &peak) in col_peaks.iter().enumerate() {
-        let half = (peak * max_half_h).max(if peak > 0.01 { 1.2 * scale } else { 0.0 });
-        if half <= 0.1 {
-            continue;
-        }
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "column pixel coordinate fits in i32"
-        )]
-        let px = (left_px + index as f32) as i32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "waveform y bounds fit in i32"
-        )]
-        let top = (mid_y - half).floor() as i32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "waveform y bounds fit in i32"
-        )]
-        let bottom = (mid_y + half).ceil() as i32;
-        for py in top..=bottom {
-            surface.blend_pixel(px, py, wave_color, 215);
+    if let Some(viewport) = WaveformViewport::from_clock(
+        clip_left,
+        span_px,
+        WAVEFORM_WINDOW_SECS,
+        &input.waveform_bins,
+        None,
+        input.is_live,
+        input.now,
+    ) {
+        let runs = viewport.envelope_runs(&input.waveform_bins, 40.0 * scale);
+        let wave_color = if input.speech_active {
+            StudioTheme::lift_for_dark_surface(input.accent_color, 0.24)
+        } else {
+            StudioTheme::lift_for_dark_surface(input.accent_color, 0.08)
+        };
+        let stroke_width = 1.25 * scale;
+        let mut shaped_run: Vec<(f32, f32)> = Vec::new();
+        for run in runs {
+            shaped_run.clear();
+            shaped_run.extend(run.into_iter().map(|point| {
+                let shaped = point.peak.clamp(0.0, 1.0).powf(0.62);
+                let amp = (shaped * max_half_h).clamp(0.0, max_half_h);
+                (point.x, amp)
+            }));
+            surface.draw_waveform_envelope(
+                &shaped_run,
+                mid_y,
+                clip_left,
+                clip_top,
+                clip_right,
+                clip_bottom,
+                stroke_width,
+                wave_color,
+                WAVEFORM_FILL_ALPHA,
+                WAVEFORM_OUTLINE_ALPHA,
+            );
         }
     }
 
@@ -834,6 +911,24 @@ fn draw_waveform_well(
             200,
         );
     }
+
+    surface.stroke_rounded_rect(x, y, w, h, radius, 1.0 * scale, StudioTheme::BORDER, 180);
+}
+
+fn point_to_segment_dist_sq(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0001 {
+        (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = x0 + dx * t;
+    let cy = y0 + dy * t;
+    let ex = px - cx;
+    let ey = py - cy;
+    ex * ex + ey * ey
 }
 
 fn rounded_box_sdf(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
@@ -1049,6 +1144,241 @@ impl PremulSurface<'_> {
         }
     }
 
+    /// Rasterize a continuous, strictly symmetric waveform envelope `(x, amp)`
+    /// with 4x horizontal subpixel × exact vertical fill coverage and single-pass
+    /// anti-aliased top/bottom contour outlines (zero vertex double-blending).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "waveform envelope rasterizer combines clip bounds, geometry, stroke, and dual alphas"
+    )]
+    fn draw_waveform_envelope(
+        &mut self,
+        run: &[(f32, f32)],
+        mid_y: f32,
+        clip_left: f32,
+        clip_top: f32,
+        clip_right: f32,
+        clip_bottom: f32,
+        stroke_width: f32,
+        color: Color32,
+        fill_alpha: u8,
+        outline_alpha: u8,
+    ) {
+        const SUBPIXEL_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+
+        if run.is_empty() || clip_right <= clip_left || clip_bottom <= clip_top {
+            return;
+        }
+        let surf_w = self.width.cast_signed();
+        let surf_h = self.height.cast_signed();
+
+        if run.len() == 1 {
+            let (x0, amp0) = run[0];
+            let half_t = (stroke_width * 0.6).max(0.6);
+            let reach = half_t + 0.5;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded surface pixel coordinates fit in i32"
+            )]
+            let col_start = ((x0 - reach).max(clip_left).floor() as i32).max(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded surface pixel coordinates fit in i32"
+            )]
+            let col_end = ((x0 + reach).min(clip_right).ceil() as i32).min(surf_w);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded surface pixel coordinates fit in i32"
+            )]
+            let row_start = ((mid_y - amp0 - reach).max(clip_top).floor() as i32).max(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded surface pixel coordinates fit in i32"
+            )]
+            let row_end = ((mid_y + amp0 + reach).min(clip_bottom).ceil() as i32).min(surf_h);
+            for py in row_start..row_end {
+                #[expect(clippy::cast_precision_loss, reason = "surface coord fits in f32")]
+                let row_f = py as f32;
+                let clip_cov_y =
+                    ((row_f + 1.0).min(clip_bottom) - row_f.max(clip_top)).clamp(0.0, 1.0);
+                if clip_cov_y <= 0.0 {
+                    continue;
+                }
+                let fy = row_f + 0.5;
+                for px in col_start..col_end {
+                    #[expect(clippy::cast_precision_loss, reason = "surface coord fits in f32")]
+                    let col_f = px as f32;
+                    let clip_cov_x =
+                        ((col_f + 1.0).min(clip_right) - col_f.max(clip_left)).clamp(0.0, 1.0);
+                    if clip_cov_x <= 0.0 {
+                        continue;
+                    }
+                    let fx = col_f + 0.5;
+                    let dist = point_to_segment_dist_sq(fx, fy, x0, mid_y - amp0, x0, mid_y + amp0)
+                        .sqrt()
+                        - half_t;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0) * clip_cov_x * clip_cov_y;
+                    if cov > 0.0 {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "clamped alpha fits in u8"
+                        )]
+                        let out_a =
+                            (cov * f32::from(outline_alpha)).round().clamp(0.0, 255.0) as u8;
+                        self.blend_pixel(px, py, color, out_a);
+                    }
+                }
+            }
+            return;
+        }
+
+        let half_stroke = (stroke_width * 0.5).max(0.5);
+        let stroke_reach = half_stroke + 0.5;
+        let run_first_x = run[0].0;
+        let run_last_x = run[run.len() - 1].0;
+        let px_min_f = (run_first_x - stroke_reach).max(clip_left);
+        let px_max_f = (run_last_x + stroke_reach).min(clip_right);
+        if px_max_f <= px_min_f {
+            return;
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bounded surface pixel coordinates fit in i32"
+        )]
+        let col_start = (px_min_f.floor() as i32).max(0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bounded surface pixel coordinates fit in i32"
+        )]
+        let col_end = (px_max_f.ceil() as i32).min(surf_w);
+
+        let seg_count = run.len() - 1;
+        let mut active_start = 0_usize;
+        let mut active_end = 0_usize;
+        let mut fill_cursor = 0_usize;
+        let fill_alpha_f = f32::from(fill_alpha) / 255.0;
+        let outline_alpha_f = f32::from(outline_alpha) / 255.0;
+
+        for px in col_start..col_end {
+            #[expect(clippy::cast_precision_loss, reason = "surface coord fits in f32")]
+            let col_f = px as f32;
+            let clip_cov_x = ((col_f + 1.0).min(clip_right) - col_f.max(clip_left)).clamp(0.0, 1.0);
+            if clip_cov_x <= 0.0 {
+                continue;
+            }
+            let fx = col_f + 0.5;
+
+            while active_start < seg_count && run[active_start + 1].0 + stroke_reach < fx {
+                active_start += 1;
+            }
+            if active_end < active_start {
+                active_end = active_start;
+            }
+            while active_end < seg_count && run[active_end].0 - stroke_reach <= fx {
+                active_end += 1;
+            }
+
+            let mut sub_amps = [None; 4];
+            let mut max_amp = 0.0_f32;
+            let mut any_fill = false;
+            for (slot, offset) in sub_amps.iter_mut().zip(SUBPIXEL_OFFSETS) {
+                let sx = col_f + offset;
+                if sx < clip_left || sx > clip_right || sx < run_first_x || sx > run_last_x {
+                    continue;
+                }
+                while fill_cursor + 1 < seg_count && run[fill_cursor + 1].0 < sx {
+                    fill_cursor += 1;
+                }
+                let (x0, a0) = run[fill_cursor];
+                let (x1, a1) = run[fill_cursor + 1];
+                let t = if x1 > x0 {
+                    ((sx - x0) / (x1 - x0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let amp = a0 + (a1 - a0) * t;
+                max_amp = max_amp.max(amp);
+                any_fill = true;
+                *slot = Some(amp);
+            }
+            for seg in active_start..active_end {
+                max_amp = max_amp.max(run[seg].1).max(run[seg + 1].1);
+            }
+            if !any_fill && active_start >= active_end {
+                continue;
+            }
+
+            let vertical_reach = max_amp + stroke_reach + 0.5;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded surface pixel coordinates fit in i32"
+            )]
+            let row_start = ((mid_y - vertical_reach).max(clip_top).floor() as i32).max(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded surface pixel coordinates fit in i32"
+            )]
+            let row_end = ((mid_y + vertical_reach).min(clip_bottom).ceil() as i32).min(surf_h);
+
+            for py in row_start..row_end {
+                #[expect(clippy::cast_precision_loss, reason = "surface coord fits in f32")]
+                let row_f = py as f32;
+                let clip_cov_y =
+                    ((row_f + 1.0).min(clip_bottom) - row_f.max(clip_top)).clamp(0.0, 1.0);
+                if clip_cov_y <= 0.0 {
+                    continue;
+                }
+                let fy = row_f + 0.5;
+                let fy_abs = (fy - mid_y).abs();
+
+                let mut fill_cov = 0.0_f32;
+                if any_fill {
+                    for amp in sub_amps.into_iter().flatten() {
+                        if amp > 0.0 {
+                            let top = (mid_y - amp).max(clip_top);
+                            let bottom = (mid_y + amp).min(clip_bottom);
+                            fill_cov +=
+                                ((row_f + 1.0).min(bottom) - row_f.max(top)).clamp(0.0, 1.0);
+                        }
+                    }
+                    fill_cov *= 0.25;
+                }
+
+                let mut outline_cov = 0.0_f32;
+                if active_start < active_end {
+                    let mut min_dist_sq = f32::INFINITY;
+                    for seg in active_start..active_end {
+                        let (x0, a0) = run[seg];
+                        let (x1, a1) = run[seg + 1];
+                        // Because the envelope is symmetric about `mid_y` with `amp >= 0`,
+                        // mirroring `fy` to `|fy - mid_y|` yields the exact minimum distance
+                        // to both top and bottom contours in one pass.
+                        let dist_sq = point_to_segment_dist_sq(fx, fy_abs, x0, a0, x1, a1);
+                        min_dist_sq = min_dist_sq.min(dist_sq);
+                    }
+                    let dist = min_dist_sq.sqrt() - half_stroke;
+                    outline_cov = (0.5 - dist).clamp(0.0, 1.0) * clip_cov_x * clip_cov_y;
+                }
+
+                let a_fill = fill_cov * fill_alpha_f;
+                let a_out = outline_cov * outline_alpha_f;
+                let a_combined = a_out + a_fill * (1.0 - a_out);
+                if a_combined > 0.0 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "clamped alpha fits in u8"
+                    )]
+                    let out_a = (a_combined * 255.0).round().clamp(0.0, 255.0) as u8;
+                    self.blend_pixel(px, py, color, out_a);
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "line segment primitive takes endpoints, stroke width, color, and alpha"
@@ -1109,6 +1439,8 @@ impl PremulSurface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
+    use std::time::Duration;
 
     #[test]
     fn connected_popup_controls_have_separate_targets_at_common_scales() {
@@ -1117,6 +1449,7 @@ mod tests {
             phase: OverlayPhase::Listening,
             hotkey_label: "F23".into(),
             accent_color: StudioTheme::ACCENT,
+            is_live: true,
             speech_active: false,
             vad_probability: None,
             waveform_bins: Vec::new(),
@@ -1191,12 +1524,53 @@ mod tests {
     }
 
     #[test]
+    fn appendix_target_is_distinct_from_cancel_and_delivery_and_only_active_while_listening() {
+        let mut renderer = OverlayRenderer::synthetic().unwrap();
+        let mut input = OverlayFrameInput {
+            phase: OverlayPhase::Listening,
+            hotkey_label: "Ctrl+Shift+Alt+F23".into(),
+            accent_color: StudioTheme::ACCENT,
+            is_live: true,
+            speech_active: false,
+            vad_probability: None,
+            waveform_bins: Vec::new(),
+            transcript: "Test".into(),
+            now: Instant::now(),
+            close_hovered: false,
+            controls: OverlayState {
+                appendix_available: true,
+                ..Default::default()
+            },
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let frame = renderer.render(&input, scale);
+            let hit = frame.appendix_rect;
+            assert!(hit.width > 0 && hit.height > 0);
+            assert!(hit.x + hit.width < frame.close_rect.x);
+            assert!(hit.y + hit.height < frame.buttons[0].y);
+            assert_eq!(frame.buttons[2], PixelRect::default());
+        }
+        input.phase = OverlayPhase::Finishing;
+        assert_eq!(
+            renderer.render(&input, 1.0).appendix_rect,
+            PixelRect::default()
+        );
+        input.phase = OverlayPhase::Listening;
+        input.controls.appendix_available = false;
+        assert_eq!(
+            renderer.render(&input, 1.0).appendix_rect,
+            PixelRect::default()
+        );
+    }
+
+    #[test]
     fn ipa_button_stays_enabled_when_dot_is_unavailable_during_listening() {
         let mut renderer = OverlayRenderer::new();
         let input = OverlayFrameInput {
             phase: OverlayPhase::Listening,
             hotkey_label: "F23".into(),
             accent_color: StudioTheme::ACCENT,
+            is_live: true,
             speech_active: false,
             vad_probability: None,
             waveform_bins: Vec::new(),
@@ -1235,6 +1609,7 @@ mod tests {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".to_owned(),
                 accent_color: StudioTheme::ACCENT,
+                is_live: true,
                 speech_active: true,
                 vad_probability: Some(0.92),
                 waveform_bins: bins,
@@ -1265,5 +1640,247 @@ mod tests {
         assert!(frame.buttons[0].width > 0 && frame.buttons[1].width > 0);
         assert_eq!(frame.buttons[2].width, 0);
         assert!(frame.buttons[1].x + frame.buttons[1].width < frame.width.cast_signed());
+    }
+
+    /// Measure the waveform ink energy and horizontal centroid of the difference
+    /// between a populated waveform frame and a baseline empty-waveform frame.
+    fn waveform_ink_centroid_and_mass(
+        frame: &OverlayFrameOutput,
+        baseline: &OverlayFrameOutput,
+        scale: f32,
+    ) -> (f64, f64) {
+        let margin = SHADOW_MARGIN_LOGICAL * scale;
+        let pad_x = 12.0 * scale;
+        let pad_y = 9.0 * scale;
+        let header_h = 20.0 * scale;
+        let wave_x = margin + pad_x;
+        let wave_y = margin + pad_y + header_h + 6.0 * scale;
+        let wave_w = (CARD_LOGICAL_WIDTH * scale - pad_x * 2.0).max(16.0);
+        let wave_h = 44.0 * scale;
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded waveform well pixel region fits in u32"
+        )]
+        let x0 = (wave_x + 3.0 * scale).ceil() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded waveform well pixel region fits in u32"
+        )]
+        let x1 = (wave_x + wave_w - 3.0 * scale).floor() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded waveform well pixel region fits in u32"
+        )]
+        let y0 = (wave_y + 2.0 * scale).ceil() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded waveform well pixel region fits in u32"
+        )]
+        let y1 = (wave_y + wave_h - 2.0 * scale).floor() as u32;
+
+        let width = frame.width as usize;
+        let mut weighted_x = 0.0_f64;
+        let mut total_mass = 0.0_f64;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let idx = (py as usize * width + px as usize) * 4;
+                let diff = (0..4)
+                    .map(|c| {
+                        (f64::from(frame.bgra[idx + c]) - f64::from(baseline.bgra[idx + c])).abs()
+                    })
+                    .sum::<f64>();
+                if diff > 0.0 {
+                    weighted_x += (f64::from(px) + 0.5) * diff;
+                    total_mass += diff;
+                }
+            }
+        }
+        (weighted_x / total_mass.max(1.0), total_mass)
+    }
+
+    #[test]
+    fn waveform_pixels_translate_smoothly_across_16ms_frames_without_column_jitter() {
+        let mut renderer = OverlayRenderer::synthetic().unwrap();
+        let base = Instant::now();
+        // Isolated speech burst surrounded by silence in the middle of the 4.5 s well,
+        // so its entire pixel mass stays cleanly inside the clip region across all frames.
+        let bins: Vec<WaveformBin> = (0..180_u64)
+            .map(|id| {
+                let peak = if (78..=86).contains(&id) { 0.88 } else { 0.0 };
+                WaveformBin {
+                    id,
+                    at: base + WAVEFORM_BIN_DURATION.saturating_mul(u32::try_from(id).unwrap()),
+                    peak,
+                }
+            })
+            .collect();
+
+        for scale in [1.0, 1.5] {
+            let empty_input = OverlayFrameInput {
+                phase: OverlayPhase::Listening,
+                hotkey_label: "F23".into(),
+                accent_color: StudioTheme::ACCENT,
+                is_live: true,
+                speech_active: true,
+                vad_probability: None,
+                waveform_bins: Vec::new(),
+                transcript: String::new(),
+                now: base + Duration::from_millis(2_400),
+                close_hovered: false,
+                controls: OverlayState::default(),
+            };
+            let baseline = renderer.render(&empty_input, scale);
+
+            let span_px = (CARD_LOGICAL_WIDTH * scale - 24.0 * scale - 6.0 * scale).max(1.0);
+            let expected_dx = 0.016 * f64::from(span_px / WAVEFORM_WINDOW_SECS);
+
+            let mut prev_centroid: Option<f64> = None;
+            let mut min_mass = f64::INFINITY;
+            let mut max_mass = 0.0_f64;
+
+            for frame_idx in 0..10_u64 {
+                let input = OverlayFrameInput {
+                    phase: OverlayPhase::Listening,
+                    hotkey_label: "F23".into(),
+                    accent_color: StudioTheme::ACCENT,
+                    is_live: true,
+                    speech_active: true,
+                    vad_probability: None,
+                    waveform_bins: bins.clone(),
+                    transcript: String::new(),
+                    now: base + Duration::from_millis(2_400 + frame_idx * 16),
+                    close_hovered: false,
+                    controls: OverlayState::default(),
+                };
+                let frame = renderer.render(&input, scale);
+                let (centroid, mass) = waveform_ink_centroid_and_mass(&frame, &baseline, scale);
+                assert!(mass > 500.0, "expected visible rendered waveform ink");
+                min_mass = min_mass.min(mass);
+                max_mass = max_mass.max(mass);
+                if let Some(prev) = prev_centroid {
+                    let dx = prev - centroid;
+                    assert!(
+                        (dx - expected_dx).abs() < 0.20,
+                        "scale {scale} frame {frame_idx}: expected smooth shift {expected_dx:.3} px, got {dx:.3} px"
+                    );
+                }
+                prev_centroid = Some(centroid);
+            }
+
+            // Total rendered waveform ink must stay steady (no bin re-bucketing flicker).
+            let mass_spread = (max_mass - min_mass) / max_mass.max(1.0);
+            assert!(
+                mass_spread < 0.03,
+                "scale {scale}: waveform ink shimmered by {:.1}% across frames",
+                mass_spread * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn waveform_applies_display_lag_and_freezes_when_not_live() {
+        let mut renderer = OverlayRenderer::synthetic().unwrap();
+        let base = Instant::now();
+        let bins: Vec<WaveformBin> = (0..100_u64)
+            .map(|id| WaveformBin {
+                id,
+                at: base + WAVEFORM_BIN_DURATION.saturating_mul(u32::try_from(id).unwrap()),
+                peak: 0.75,
+            })
+            .collect();
+
+        // While idle (`is_live: false`), advancing `now` must leave the frame bit-identical.
+        let idle_a = renderer.render(
+            &OverlayFrameInput {
+                phase: OverlayPhase::Listening,
+                hotkey_label: "F23".into(),
+                accent_color: StudioTheme::ACCENT,
+                is_live: false,
+                speech_active: false,
+                vad_probability: None,
+                waveform_bins: bins.clone(),
+                transcript: String::new(),
+                now: base + Duration::from_secs(2),
+                close_hovered: false,
+                controls: OverlayState::default(),
+            },
+            1.0,
+        );
+        let idle_b = renderer.render(
+            &OverlayFrameInput {
+                phase: OverlayPhase::Listening,
+                hotkey_label: "F23".into(),
+                accent_color: StudioTheme::ACCENT,
+                is_live: false,
+                speech_active: false,
+                vad_probability: None,
+                waveform_bins: bins.clone(),
+                transcript: String::new(),
+                now: base + Duration::from_secs(5),
+                close_hovered: false,
+                controls: OverlayState::default(),
+            },
+            1.0,
+        );
+        assert_eq!(idle_a.bgra, idle_b.bgra);
+
+        // While live, a frame at `last_bin_at + WAVEFORM_DISPLAY_LAG` matches the frozen
+        // frame at `last_bin_at` because both resolve to the exact same `display_now`.
+        let last_bin_at = bins.last().unwrap().at;
+        let live_at_lag = renderer.render(
+            &OverlayFrameInput {
+                phase: OverlayPhase::Listening,
+                hotkey_label: "F23".into(),
+                accent_color: StudioTheme::ACCENT,
+                is_live: true,
+                speech_active: false,
+                vad_probability: None,
+                waveform_bins: bins,
+                transcript: String::new(),
+                now: last_bin_at + WaveformViewport::DISPLAY_LAG,
+                close_hovered: false,
+                controls: OverlayState::default(),
+            },
+            1.0,
+        );
+        assert_eq!(live_at_lag.bgra, idle_a.bgra);
+    }
+
+    #[test]
+    fn cached_card_backdrop_matches_fresh_renderer_across_state_and_scale_changes() {
+        let mut cached = OverlayRenderer::synthetic().unwrap();
+        let now = Instant::now();
+        for (phase, speech_active, scale) in [
+            (OverlayPhase::Listening, false, 1.0),
+            (OverlayPhase::Listening, true, 1.0),
+            (OverlayPhase::Listening, true, 1.5),
+            (OverlayPhase::Finishing, false, 1.5),
+            (OverlayPhase::Listening, false, 2.0),
+        ] {
+            let input = OverlayFrameInput {
+                phase,
+                hotkey_label: "F23".into(),
+                accent_color: StudioTheme::ACCENT,
+                is_live: true,
+                speech_active,
+                vad_probability: None,
+                waveform_bins: Vec::new(),
+                transcript: "Cache equivalence check".into(),
+                now,
+                close_hovered: false,
+                controls: OverlayState::default(),
+            };
+            let mut fresh = OverlayRenderer::synthetic().unwrap();
+            assert_eq!(
+                cached.render(&input, scale).bgra,
+                fresh.render(&input, scale).bgra,
+                "cached backdrop diverged at phase={phase:?} speech={speech_active} scale={scale}"
+            );
+        }
     }
 }

@@ -19,11 +19,12 @@ pub enum StudioCommand {
     ToggleKeepTranscripts,
     ToggleLogConsole,
     StartNewDocument,
+    BrowseHistory,
 }
 
 impl StudioCommand {
     /// All palette commands in presentation order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ToggleRecording,
         Self::StartRecording,
         Self::StopRecording,
@@ -38,6 +39,7 @@ impl StudioCommand {
         Self::ToggleKeepTranscripts,
         Self::ToggleLogConsole,
         Self::StartNewDocument,
+        Self::BrowseHistory,
     ];
 
     /// Primary human-readable label displayed in the command palette.
@@ -62,6 +64,7 @@ impl StudioCommand {
             Self::ToggleKeepTranscripts => "Toggle Keep transcripts",
             Self::ToggleLogConsole => "Toggle Log console",
             Self::StartNewDocument => "Start new document",
+            Self::BrowseHistory => "Browse transcript history",
         }
     }
 
@@ -76,6 +79,7 @@ impl StudioCommand {
             | Self::OpenActivePlainTranscriptInVsCode
             | Self::OpenActiveDetailedTranscriptInVsCode
             | Self::OpenTranscriptFolder
+            | Self::BrowseHistory
             | Self::StartNewDocument => "Transcript",
             Self::ToggleSettingsDrawer
             | Self::ToggleKeepRecordings
@@ -102,6 +106,9 @@ impl StudioCommand {
             Self::ToggleKeepTranscripts => "save disk auto transcripts plain detailed",
             Self::ToggleLogConsole => "diagnostics terminal window logs console",
             Self::StartNewDocument => "new doc clear fresh document",
+            Self::BrowseHistory => {
+                "previous transcripts sessions recover saved texts appendix notes links"
+            }
         }
     }
 
@@ -150,9 +157,10 @@ impl StudioCommand {
                 context.has_active_detailed_transcript
             }
             Self::ToggleLogConsole => context.log_console_available,
-            Self::OpenTranscriptFolder | Self::ToggleSettingsDrawer | Self::StartNewDocument => {
-                true
-            }
+            Self::OpenTranscriptFolder
+            | Self::ToggleSettingsDrawer
+            | Self::BrowseHistory
+            | Self::StartNewDocument => true,
         }
     }
 
@@ -176,6 +184,7 @@ impl StudioCommand {
             | Self::ToggleRecording
             | Self::OpenTranscriptFolder
             | Self::ToggleSettingsDrawer
+            | Self::BrowseHistory
             | Self::StartNewDocument => "unavailable",
         })
     }

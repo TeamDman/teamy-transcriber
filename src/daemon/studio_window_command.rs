@@ -9,6 +9,15 @@ use facet::Facet;
 pub enum StudioWindowCommand {
     /// Switch the Studio window's active navigation page.
     SelectPage { page: PageKind },
+    /// Select a saved transcript only if this owner is using the requested folder.
+    SelectHistory {
+        folder: std::path::PathBuf,
+        id: String,
+    },
+    /// Read or edit typed additions without touching speech, sharing, or focus.
+    Compose {
+        command: crate::composition::ComposerCommand,
+    },
     /// Capture the Studio window's current rendered frame as PNG bytes.
     Capture { region: Option<StudioCaptureRegion> },
 }

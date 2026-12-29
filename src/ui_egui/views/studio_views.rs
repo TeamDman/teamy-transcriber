@@ -15,6 +15,9 @@ use crate::ui_egui::nav::PageKind;
 #[derive(Debug, Default)]
 pub struct StudioViews {
     pub live: live::LiveViewState,
+    pub(crate) history: super::history::HistoryView,
+    pub(crate) overlay_editor: super::appendix::Editor,
+    pub(crate) editor_target: Option<(u64, uuid::Uuid)>,
     pub timeline: timeline::TimelineViewState,
     pub waveforms: waveforms::WaveformsViewState,
     pub event_log: event_log::EventLogViewState,
