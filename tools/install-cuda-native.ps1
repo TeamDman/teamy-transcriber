@@ -9,6 +9,24 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Build the packager in Transcriber's locked graph. Its Cargo artifact identifies
+# both the executable and the exact Git source containing the staging script.
+function Resolve-CtmpPackager {
+    $artifacts = @(
+        & cargo build --locked --package cloud_terrastodon_ctmp --bin ctmp-package --message-format=json-render-diagnostics |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ctmp-package' -and $_.executable }
+    )
+    if ($LASTEXITCODE -ne 0 -or $artifacts.Count -ne 1 -or $artifacts[0].package_id -notlike 'git+*') {
+        throw 'Could not resolve ctmp-package from the pinned Cloud Terrastodon dependency.'
+    }
+    $artifact = $artifacts[0]
+    $crate = Split-Path -Parent $artifact.manifest_path
+    $script = Get-Item -LiteralPath (Join-Path $crate '../../tools/package-ctmp.ps1')
+    $packager = Get-Item -LiteralPath $artifact.executable
+    [pscustomobject]@{ Script = $script.FullName; Executable = $packager.FullName }
+}
+
 $brokerCmd = $null
 if ($Sign -or $SignScripts) {
     $brokerCmd = Get-Command teamy-broker -ErrorAction SilentlyContinue
@@ -31,6 +49,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the Cargo target directory.' }
     $metadata = $metadataJson | ConvertFrom-Json
     $release = Join-Path $metadata.target_directory 'release'
+    $ctmp = Resolve-CtmpPackager
     $dependencies = @()
     foreach ($pattern in @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll')) {
         $files = @(Get-ChildItem -LiteralPath $release -Filter $pattern -File)
@@ -96,7 +115,7 @@ try {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw "Missing installed executable: $executable"
     }
-    & 'D:/Repos/Azure/Cloud-Terrastodon/tools/package-ctmp.ps1' -Executable $executable -Dependencies @($dependencies.Name)
+    & $ctmp.Script -Packager $ctmp.Executable -Executable $executable -Dependencies @($dependencies.Name)
     if ($Sign) {
         & $brokerCmd.Source sign `
             $executable `

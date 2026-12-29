@@ -6,6 +6,8 @@ Local microphone and Windows playback transcription with Whisper words and Phone
 
 On Windows, you'll need PowerShell 7, an NVIDIA GPU, the CUDA Toolkit, Rust with the Visual Studio C++ Build Tools, and the Hugging Face CLI (`hf`).
 
+Cargo fetches the Cloud Terrastodon crates at one pinned Git revision. The installer uses that same revision for CTMP packaging, so you do not need a separate Cloud Terrastodon checkout. The Dot bridge protocol still comes from the sibling `../teamy-codex` checkout.
+
 Run these commands from this repository. The installer places one executable in Cargo's bin directory, which must be on `PATH`. PowerShell waits for CLI commands to finish. Double-click the same executable or run `teamy-transcriber gui` to open Studio; Studio releases a console created just for it at startup, though Windows may briefly show one on double-click.
 
 ~~~powershell

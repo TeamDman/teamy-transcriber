@@ -17,9 +17,9 @@ exclude = ["native", "tools/rust-whisperx-bench"]
 [dependencies]
 tempfile = "3.27.0"
 teamy-dot-bridge-protocol = { path = "../teamy-codex/crates/dot-bridge-protocol" }
-cloud_terrastodon_ctmp = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp", optional = true }
-cloud_terrastodon_ctmp_vox = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp_vox", optional = true }
-cloud_terrastodon_registry = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/registry" }
+cloud_terrastodon_ctmp = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049", optional = true }
+cloud_terrastodon_ctmp_vox = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049", optional = true }
+cloud_terrastodon_registry = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049" }
 teamy-whisper-native = { path = "native" }
 arbitrary = { version = "1.4.1", features = ["derive"] }
 arboard = { version = "3.6.1", default-features = false }
