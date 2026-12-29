@@ -105,8 +105,9 @@ native window, GPU context, clipboard, tray, hotkeys or Dot connection are used.
 The default check reports semantic state. For a visual comparison use
 `teamy-transcriber gui --headless --screenshots <new-folder>`. The CPU renderer
 writes synthetic Hotkeys, Event Log, Settings, Live, appendix, paired session, History,
-dictation and editor PNGs at 100% and 150% scale. Existing screenshots are
-never replaced. Add `--preview-theme system-light` or `--preview-theme system-dark`
+dictation and editor PNGs at 100% and 150% scale. An extra dictation PNG at
+125% covers fractional Windows scaling. Existing screenshots are never replaced.
+Add `--preview-theme system-light` or `--preview-theme system-dark`
 (the default) to simulate the OS appearance. Use `--preview-theme light` or
 `--preview-theme dark` to test an override against the opposite OS appearance.
 These options work only with headless screenshots and leave saved settings alone.

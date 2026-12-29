@@ -1,6 +1,7 @@
 //! Local model selection and offline discovery through the user's hf CLI.
 use super::model::WhisperModelArtifacts;
 use super::model::inspect_model_dir;
+use crate::background_process::captured_command;
 use crate::paths::WhisperModelDir;
 use eyre::Context;
 use eyre::Result;
@@ -8,7 +9,6 @@ use eyre::ensure;
 use facet::Facet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 
 pub const DEFAULT_REPOSITORY: &str = "TeamDman/teamy-transcriber-whisper-large-v3";
 pub const DEFAULT_REVISION: &str = "ca74fe211e39bcb869ae19204c39b7b4a2967107";
@@ -104,7 +104,7 @@ pub fn find_cached_model() -> Result<PathBuf> {
     find_cached_repository(DEFAULT_REPOSITORY, DEFAULT_REVISION)
 }
 pub(crate) fn find_cached_repository(repository: &str, revision: &str) -> Result<PathBuf> {
-    let output = Command::new("hf")
+    let output = captured_command("hf")
         .args(["cache", "list", "--revisions", "--format", "json"])
         .env("HF_HUB_OFFLINE", "1")
         .env("HF_HUB_DISABLE_UPDATE_CHECK", "1")

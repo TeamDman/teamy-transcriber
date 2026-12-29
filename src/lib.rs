@@ -1,6 +1,7 @@
 #![deny(clippy::disallowed_methods)]
 #![deny(clippy::disallowed_macros)]
 
+mod background_process;
 pub mod capture;
 pub mod cli;
 mod composition;

@@ -764,70 +764,42 @@ fn draw_shadowed_card(
     let half_w = width * 0.5;
     let half_h = height * 0.5;
     let corner_r = radius.min(half_w).min(half_h);
-    let shadow_offset_y = shadow_spread * 0.22;
+    let fill = fill.to_opaque().gamma_multiply_u8(fill_alpha);
+    let stroke = fill.blend(border.to_opaque().gamma_multiply_u8(215));
+    let shadow = Color32::from_black_alpha(88);
 
-    for py in 0..surface.height {
+    // The card is the first layer on a clear DIB. Use one signed distance
+    // for the stroke and its shadow. An offset shadow with its interior cut
+    // out leaves a transparent strip below the card and clips the far edge.
+    for (py, row) in surface
+        .bgra
+        .chunks_exact_mut(surface.width as usize * 4)
+        .enumerate()
+    {
         #[expect(clippy::cast_precision_loss, reason = "surface coordinates fit in f32")]
         let fy = py as f32 + 0.5;
-        for px in 0..surface.width {
+        for (px, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             #[expect(clippy::cast_precision_loss, reason = "surface coordinates fit in f32")]
             let fx = px as f32 + 0.5;
-
             let dist = rounded_box_sdf(fx - cx, fy - cy, half_w, half_h, corner_r);
-
-            // Outer drop shadow outside the card edge.
-            if dist > -0.5 {
-                let shadow_dist = rounded_box_sdf(
-                    fx - cx,
-                    fy - (cy + shadow_offset_y),
-                    half_w,
-                    half_h,
-                    corner_r,
-                );
-                if shadow_dist > 0.0 && shadow_dist < shadow_spread {
-                    let falloff = 1.0 - (shadow_dist / shadow_spread);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "clamped shadow alpha fits in u8"
-                    )]
-                    let shadow_a = (falloff * falloff * 88.0).clamp(0.0, 255.0) as u8;
-                    #[expect(
-                        clippy::cast_possible_wrap,
-                        reason = "surface pixel coords fit in i32"
-                    )]
-                    surface.blend_pixel(px as i32, py as i32, Color32::BLACK, shadow_a);
+            let color = if dist <= -border_width - 0.5 {
+                fill
+            } else {
+                // Interpolate premultiplied colors once at each boundary. In
+                // particular, half-covered pixels must not expose a light fill
+                // outside the accent stroke at fractional DPI.
+                let inner = (0.5 - dist - border_width).clamp(0.0, 1.0);
+                let card = stroke.lerp_to_gamma(fill, inner);
+                if dist <= -0.5 {
+                    card
+                } else {
+                    let falloff = 1.0 - (dist / shadow_spread).clamp(0.0, 1.0);
+                    shadow
+                        .gamma_multiply(falloff * falloff)
+                        .lerp_to_gamma(card, (0.5 - dist).max(0.0))
                 }
-            }
-
-            // Anti-aliased card fill + border ring.
-            let card_cov = (0.5 - dist).clamp(0.0, 1.0);
-            if card_cov > 0.0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped alpha fits in u8"
-                )]
-                let fill_a = (card_cov * f32::from(fill_alpha)).round().clamp(0.0, 255.0) as u8;
-                #[expect(clippy::cast_possible_wrap, reason = "surface pixel coords fit in i32")]
-                surface.blend_pixel(px as i32, py as i32, fill, fill_a);
-
-                let inner_cov = (0.5 - (dist + border_width)).clamp(0.0, 1.0);
-                let ring_cov = (card_cov - inner_cov).clamp(0.0, 1.0);
-                if ring_cov > 0.0 {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "clamped alpha fits in u8"
-                    )]
-                    let border_a = (ring_cov * 215.0).round().clamp(0.0, 255.0) as u8;
-                    #[expect(
-                        clippy::cast_possible_wrap,
-                        reason = "surface pixel coords fit in i32"
-                    )]
-                    surface.blend_pixel(px as i32, py as i32, border, border_a);
-                }
-            }
+            };
+            *pixel = [color.b(), color.g(), color.r(), color.a()];
         }
     }
 }

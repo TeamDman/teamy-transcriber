@@ -610,3 +610,44 @@ fn send_ctrl_v() -> bool {
     let sent = unsafe { SendInput(&events, cb_size) };
     usize::try_from(sent).is_ok_and(|count| count == events.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Key;
+    use eframe::egui::Modifiers;
+
+    #[test]
+    fn f23_dispatch_opens_one_overlay_without_arming_or_pasting() {
+        let shared = Arc::new(Mutex::new(SharedHotkeyState::default()));
+        let studio = Arc::new(Mutex::new(StudioData::default()));
+        let binding = HotkeyBinding {
+            id: 1,
+            action: HotkeyAction::ToggleDictationOverlay,
+            chord: HotkeyChord::from_egui(Modifiers::NONE, Key::F23).expect("F23 binding"),
+        };
+
+        // Same dispatch as WM_HOTKEY, with no HWND, registered keys or capture worker.
+        handle_hotkey_trigger(
+            &binding,
+            &shared,
+            &studio,
+            &Arc::new(SpeechFlushSignal::default()),
+            &Arc::new(TranscriptRotateSignal::default()),
+            &Arc::new(TranscriptCopyOptions::default()),
+            &OverlayNotifier::default(),
+            &Context::default(),
+        );
+
+        let state = shared.lock().expect("hotkey state");
+        assert_eq!(state.overlay.phase, OverlayPhase::Listening);
+        assert_eq!(state.overlay.hotkey_label, "F23");
+        assert_eq!(state.overlay.open_generation, 1);
+        assert!(state.overlay.request_start_session);
+        assert_eq!(state.overlay.arm_request, None);
+        assert!(!state.overlay.dot_armed);
+        assert!(state.last_feedback.is_none());
+        drop(state);
+        assert_eq!(studio.lock().expect("fixture").sharing_status(), (false, 0));
+    }
+}

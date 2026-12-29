@@ -268,7 +268,11 @@ fn overlay(scale: f32, colors: &'static StudioTheme) -> Result<ColorImage> {
 
 pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capture>> {
     let mut files = Vec::new();
-    for (scale, size) in [(1.0, [1200, 745]), (1.5, [1065, 825])] {
+    // The layered overlay also needs a half-pixel margin and rounded bitmap height at 125%.
+    for (scale, size, overlay_scales) in [
+        (1.0, [1200, 745], &[1.0, 1.25][..]),
+        (1.5, [1065, 825], &[1.5][..]),
+    ] {
         let mut v = Viewport::fixture();
         v.settings.theme = preview.preference();
         let mut hotkeys = hotkeys::HotkeysViewState::default();
@@ -351,12 +355,15 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
             v.live.appendix.popup_body(ui, &v.studio, document);
         })?;
         files.push(save(root, "editor", scale, &editor)?);
-        files.push(save(
-            root,
-            "dictation",
-            scale,
-            &overlay(scale, StudioTheme::for_overlay(&ctx, None))?,
-        )?);
+        let colors = StudioTheme::for_overlay(&ctx, None);
+        for &dpi_scale in overlay_scales {
+            files.push(save(
+                root,
+                "dictation",
+                dpi_scale,
+                &overlay(dpi_scale, colors)?,
+            )?);
+        }
     }
     Ok(files)
 }

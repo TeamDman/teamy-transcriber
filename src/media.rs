@@ -1,10 +1,9 @@
+use crate::background_process::captured_command;
 use crate::domain::ClipId;
 use crate::domain::TimeRange;
 use facet::Facet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::process::Stdio;
 use thiserror::Error;
 
 pub const WHISPER_SAMPLE_RATE_HZ: u32 = 16_000;
@@ -314,7 +313,7 @@ impl FfmpegMediaAdapter {
 
 impl MediaAdapter for FfmpegMediaAdapter {
     fn inspect(&self, source: &Path) -> Result<MediaMetadata, MediaError> {
-        let output = Command::new(&self.ffprobe_executable)
+        let output = captured_command(&self.ffprobe_executable)
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -327,7 +326,6 @@ impl MediaAdapter for FfmpegMediaAdapter {
                 "csv=p=0:s=,",
             ])
             .arg(source)
-            .stdin(Stdio::null())
             .output();
         let output = match output {
             Ok(output) if output.status.success() => {
@@ -361,7 +359,7 @@ impl MediaAdapter for FfmpegMediaAdapter {
     fn prepare_audio(&self, source: &Path, output_dir: &Path) -> Result<PreparedAudio, MediaError> {
         std::fs::create_dir_all(output_dir)?;
         let output_path = output_dir.join("normalized-16khz-mono.wav");
-        let output = Command::new(&self.ffmpeg_executable)
+        let output = captured_command(&self.ffmpeg_executable)
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
             .arg(source)
             .args([
@@ -376,7 +374,6 @@ impl MediaAdapter for FfmpegMediaAdapter {
                 "pcm_f32le",
             ])
             .arg(&output_path)
-            .stdin(Stdio::null())
             .output()
             .map_err(|error| {
                 MediaError::Ffmpeg(format!(
@@ -408,11 +405,10 @@ impl MediaAdapter for FfmpegMediaAdapter {
 }
 
 fn inspect_with_ffmpeg(executable: &Path, source: &Path) -> Result<MediaMetadata, MediaError> {
-    let output = Command::new(executable)
+    let output = captured_command(executable)
         .args(["-hide_banner", "-nostdin", "-i"])
         .arg(source)
         .args(["-map", "0:a:0", "-t", "0", "-f", "null", "NUL"])
-        .stdin(Stdio::null())
         .output()
         .map_err(|error| {
             MediaError::Probe(format!(

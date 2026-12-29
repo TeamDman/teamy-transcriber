@@ -85,17 +85,46 @@ fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> e
             "history",
             "session",
             "editor",
-            "dictation",
         ] {
             let name = format!("{label}-{scale}.png");
             assert!(report.contains(&name));
             let size = image::image_dimensions(folder.join(&name))?;
-            if matches!(label, "editor" | "dictation") {
+            if label == "editor" {
                 assert!(size.0 > 300 && size.1 > 180);
             } else {
                 assert_eq!(size, expected);
             }
         }
+    }
+    for (scale, size, margin) in [
+        ("1x", (456, 234), 10),
+        ("1.25x", (570, 293), 12),
+        ("1.5x", (684, 351), 15),
+    ] {
+        let name = format!("dictation-{scale}.png");
+        assert!(report.contains(&name));
+        let frame = image::open(folder.join(name))?.to_rgba8();
+        assert_eq!(frame.dimensions(), size);
+        let (width, height) = size;
+        // The shadow must start at the stroke, including around the corners.
+        // Scan from the outside through the first solid border pixel.
+        for x in 0..width {
+            let mut previous = 0;
+            for y in 0..height / 2 {
+                let top = frame.get_pixel(x, y);
+                let bottom = frame.get_pixel(x, height - 1 - y);
+                assert_eq!(top, bottom, "asymmetric edge at {scale} ({x}, {y})");
+                assert!(top[3] >= previous, "detached shadow at {scale} ({x}, {y})");
+                if top[3] >= 215 {
+                    break;
+                }
+                previous = top[3];
+            }
+            assert_eq!(frame.get_pixel(x, 0)[3], 0, "clipped shadow at {scale}");
+        }
+        let adjacent = frame.get_pixel(width / 2, height - margin);
+        assert_eq!(&adjacent.0[..3], &[0, 0, 0]);
+        assert!((1..=88).contains(&adjacent[3]));
     }
     let first = folder.join("live-1x.png");
     std::fs::write(&first, b"keep this file")?;
