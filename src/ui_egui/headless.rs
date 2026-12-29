@@ -1,5 +1,6 @@
 //! A bounded, CPU-only exercise of Studio's Live view. This module owns no
 //! native services, GUI runtime, window, clipboard, capture or delivery lane.
+mod preview_theme;
 mod raster;
 mod screenshots;
 use super::dot_delivery::DotDelivery;
@@ -31,6 +32,7 @@ use eyre::Result;
 use eyre::ensure;
 use eyre::eyre;
 use facet::Facet;
+pub use preview_theme::PreviewTheme;
 pub(crate) use screenshots::screenshots;
 use std::path::PathBuf;
 use std::sync::Arc;

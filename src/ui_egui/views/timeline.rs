@@ -251,6 +251,7 @@ pub fn show(
     studio: &Arc<Mutex<StudioData>>,
     player: &mut AudioPlayer,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let mut copy_requested = false;
     let mut clear_requested = false;
     let (matching_count, has_any_entries) = {
@@ -293,9 +294,7 @@ pub fn show(
     }
     if visible.is_empty() {
         ui.add_space(12.0);
-        ui.label(
-            RichText::new("No timeline entries match this filter yet.").color(StudioTheme::MUTED),
-        );
+        ui.label(RichText::new("No timeline entries match this filter yet.").color(colors.muted));
         return;
     }
     show_entries_table(ui, state, &data, &visible, player);
@@ -309,6 +308,7 @@ fn show_filter_bar(
     copy_requested: &mut bool,
     clear_requested: &mut bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let just_copied = state
         .copied_at
         .is_some_and(|at| at.elapsed() < Duration::from_millis(1_500));
@@ -350,9 +350,9 @@ fn show_filter_bar(
             "Copy all"
         };
         let copy_fg = if just_copied {
-            StudioTheme::SUCCESS
+            colors.success
         } else {
-            StudioTheme::TEXT
+            colors.text
         };
         let copy_tooltip = if matching_count == 0 {
             "No matching entries to copy".to_owned()
@@ -367,7 +367,7 @@ fn show_filter_bar(
             Icon::Copy,
             copy_label,
             copy_fg,
-            Some(StudioTheme::PANEL_ALT),
+            Some(colors.panel_alt),
             vec2(TIMELINE_COPY_BUTTON_WIDTH, 22.0),
             matching_count > 0,
         )
@@ -380,12 +380,8 @@ fn show_filter_bar(
         if state.confirm_clear {
             if ui
                 .add(
-                    Button::new(
-                        RichText::new("Confirm clear")
-                            .small()
-                            .color(StudioTheme::BG),
-                    )
-                    .fill(StudioTheme::DANGER),
+                    Button::new(RichText::new("Confirm clear").small().color(colors.bg))
+                        .fill(colors.danger),
                 )
                 .clicked()
             {
@@ -423,6 +419,7 @@ fn show_entries_table(
     visible: &[usize],
     player: &mut AudioPlayer,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let mut table = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
@@ -455,7 +452,7 @@ fn show_entries_table(
                     ui.monospace(
                         RichText::new(entry.at.format("%H:%M:%S%.3f").to_string())
                             .small()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     );
                 });
                 row.col(|ui| {
@@ -465,11 +462,14 @@ fn show_entries_table(
                     ui.label(
                         RichText::new(kind_label(&entry.kind))
                             .small()
-                            .color(kind_color(&entry.kind)),
+                            .color(kind_color(StudioTheme::for_ui(ui), &entry.kind)),
                     );
                 });
                 row.col(|ui| {
-                    ui.label(RichText::new(entry.kind.text()).color(kind_color(&entry.kind)));
+                    ui.label(
+                        RichText::new(entry.kind.text())
+                            .color(kind_color(StudioTheme::for_ui(ui), &entry.kind)),
+                    );
                 });
                 row.col(|ui| show_entry_audio(ui, entry, player));
             });
@@ -477,13 +477,18 @@ fn show_entries_table(
 }
 
 fn show_entry_audio(ui: &mut Ui, entry: &TimelineEntry, player: &mut AudioPlayer) {
+    let colors = StudioTheme::for_ui(ui);
     match &entry.kind {
         TimelineKind::AudioWindow(window) => {
             fixed_slot(ui, 82.0, 20.0, slot_ltr(), |ui| {
                 if matches!(window.status, AudioWindowStatus::Done) {
-                    ui.label(RichText::new("Done").small().color(StudioTheme::MUTED));
+                    ui.label(RichText::new("Done").small().color(colors.muted));
                 } else {
-                    pill(ui, window.status.label(), status_color(&window.status));
+                    pill(
+                        ui,
+                        window.status.label(),
+                        status_color(StudioTheme::for_ui(ui), &window.status),
+                    );
                 }
             });
             playback_controls(ui, player, window.wav_path.as_deref());
@@ -494,7 +499,7 @@ fn show_entry_audio(ui: &mut Ui, entry: &TimelineEntry, player: &mut AudioPlayer
             ui.monospace(
                 RichText::new(window.to_string())
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
         }
         TimelineKind::Log { .. } => {}
@@ -526,27 +531,22 @@ fn kind_label(kind: &TimelineKind) -> &'static str {
     }
 }
 
-fn kind_color(kind: &TimelineKind) -> Color32 {
+fn kind_color(colors: &StudioTheme, kind: &TimelineKind) -> Color32 {
     match kind {
-        TimelineKind::MicWords { .. } => StudioTheme::TEXT,
-        TimelineKind::MicPhonemes { .. } => StudioTheme::SPEECH,
-        TimelineKind::SystemAudio { .. } => StudioTheme::ACCENT,
-        TimelineKind::AudioWindow(_) => StudioTheme::WAVE,
-        TimelineKind::Log { level, .. } => match level {
-            LogLevel::Trace | LogLevel::Debug => StudioTheme::MUTED,
-            LogLevel::Info => StudioTheme::TEXT,
-            LogLevel::Warn => StudioTheme::WARNING,
-            LogLevel::Error => StudioTheme::DANGER,
-        },
+        TimelineKind::MicWords { .. } => colors.text,
+        TimelineKind::MicPhonemes { .. } => colors.speech,
+        TimelineKind::SystemAudio { .. } => colors.accent,
+        TimelineKind::AudioWindow(_) => colors.wave,
+        TimelineKind::Log { level, .. } => colors.log_color(*level),
     }
 }
 
-fn status_color(status: &AudioWindowStatus) -> Color32 {
+fn status_color(colors: &StudioTheme, status: &AudioWindowStatus) -> Color32 {
     match status {
-        AudioWindowStatus::Queued => StudioTheme::WARNING,
-        AudioWindowStatus::Transcribing => StudioTheme::ACCENT,
-        AudioWindowStatus::Done => StudioTheme::SUCCESS,
-        AudioWindowStatus::Failed(_) => StudioTheme::DANGER,
+        AudioWindowStatus::Queued => colors.warning,
+        AudioWindowStatus::Transcribing => colors.accent,
+        AudioWindowStatus::Done => colors.success,
+        AudioWindowStatus::Failed(_) => colors.danger,
     }
 }
 

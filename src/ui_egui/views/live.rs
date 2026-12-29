@@ -173,10 +173,11 @@ pub fn show(
     dot_ready: bool,
     dot_armed: bool,
 ) -> Option<LiveViewAction> {
+    let colors = StudioTheme::for_ui(ui);
     let mut action = DocumentAction::None;
     let snapshot = {
         let Ok(data) = studio.lock() else {
-            ui.colored_label(StudioTheme::DANGER, "Studio state is unavailable.");
+            ui.colored_label(colors.danger, "Studio state is unavailable.");
             return None;
         };
         LiveSnapshot {
@@ -210,7 +211,7 @@ pub fn show(
     let issues = collect_model_issues(&snapshot, diagnostics, mode);
     if !issues.is_empty() {
         for (summary, detail) in issues {
-            ui.colored_label(StudioTheme::DANGER, summary)
+            ui.colored_label(colors.danger, summary)
                 .on_hover_text(detail);
         }
         ui.add_space(4.0);
@@ -404,13 +405,14 @@ fn show_active_transcript_paths(
     state: &mut LiveViewState,
     view_action: &mut Option<LiveViewAction>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     if snapshot.active_plain_transcript.is_none() && snapshot.active_detailed_transcript.is_none() {
         return;
     }
     ui.add_space(4.0);
     Frame::new()
-        .fill(StudioTheme::BG)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.bg)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -443,6 +445,7 @@ fn show_transcript_path_row(
     copied_at: &mut Option<Instant>,
     view_action: &mut Option<LiveViewAction>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let just_copied = copied_at.is_some_and(|at| at.elapsed() < COPY_FEEDBACK_DURATION);
     let path_text = path.display().to_string();
     let spacing = ui.spacing().item_spacing.x;
@@ -456,7 +459,7 @@ fn show_transcript_path_row(
                 RichText::new(role_label)
                     .small()
                     .strong()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
         });
         ui.allocate_ui_with_layout(
@@ -471,7 +474,7 @@ fn show_transcript_path_row(
                             RichText::new(&path_text)
                                 .monospace()
                                 .small()
-                                .color(StudioTheme::TEXT),
+                                .color(colors.text),
                         )
                         .wrap()
                         .sense(Sense::click()),
@@ -512,7 +515,7 @@ fn show_transcript_path_row(
                         RichText::new("Copied")
                             .small()
                             .strong()
-                            .color(StudioTheme::SUCCESS),
+                            .color(colors.success),
                     );
                 }
             },
@@ -527,18 +530,19 @@ fn show_dot_delivery_cursor(
     dot_armed: bool,
     view_action: &mut Option<LiveViewAction>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     if snapshot.is_private || !snapshot.dot_cursor.is_visible(dot_armed) {
         return;
     }
     let cursor = &snapshot.dot_cursor;
     let color = if cursor.has_unsent() {
-        StudioTheme::WARNING
+        colors.warning
     } else if cursor.in_flight_count > 0 || cursor.queued_count > 0 {
-        StudioTheme::ACCENT
+        colors.accent
     } else if cursor.delivered_count > 0 {
-        StudioTheme::SUCCESS
+        colors.success
     } else {
-        StudioTheme::MUTED
+        colors.muted
     };
 
     ui.add_space(4.0);
@@ -574,6 +578,7 @@ fn show_transcript_toolbar(
     transcript: &str,
     action: &mut DocumentAction,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let viewing_doc = snapshot.viewing_document();
     let just_copied = state
         .copied_at
@@ -597,7 +602,7 @@ fn show_transcript_toolbar(
                         })
                         .monospace()
                         .small()
-                        .color(StudioTheme::MUTED),
+                        .color(colors.muted),
                     );
                 }
             },
@@ -611,9 +616,9 @@ fn show_transcript_toolbar(
         ui.with_layout(slot_rtl(), |ui| {
             let copy_label = if just_copied { "Copied" } else { "Copy all" };
             let copy_fg = if just_copied {
-                StudioTheme::SUCCESS
+                colors.success
             } else {
-                StudioTheme::TEXT
+                colors.text
             };
             let copy_tooltip = if transcript.is_empty() {
                 "Nothing to copy yet".to_owned()
@@ -630,7 +635,7 @@ fn show_transcript_toolbar(
                 Icon::Copy,
                 copy_label,
                 copy_fg,
-                Some(StudioTheme::PANEL_ALT),
+                Some(colors.panel_alt),
                 vec2(COPY_BUTTON_WIDTH, 22.0),
                 !transcript.is_empty(),
             )
@@ -650,6 +655,7 @@ fn show_document_controls(
     state: &mut LiveViewState,
     action: &mut DocumentAction,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let viewing_doc = snapshot.viewing_document();
     let active_doc = snapshot.active_document();
     let is_viewing_active = snapshot.is_viewing_active();
@@ -679,8 +685,8 @@ fn show_document_controls(
         ui,
         Icon::Plus,
         "New document",
-        StudioTheme::TEXT,
-        Some(StudioTheme::PANEL_ALT),
+        colors.text,
+        Some(colors.panel_alt),
         vec2(NEW_DOCUMENT_BUTTON_WIDTH, 22.0),
         can_start_new,
     )
@@ -697,7 +703,7 @@ fn show_document_controls(
         Icon::MoreHorizontal,
         22.0,
         13.0,
-        StudioTheme::MUTED,
+        colors.muted,
         "Document actions",
         |ui| {
             if ui
@@ -717,6 +723,7 @@ fn show_document_banner(
     state: &mut LiveViewState,
     action: &mut DocumentAction,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let viewing_doc = snapshot.viewing_document();
     let is_viewing_active = snapshot.is_viewing_active();
     let confirming_delete = state.pending_delete == Some(viewing_doc.id);
@@ -732,16 +739,12 @@ fn show_document_banner(
                 ))
                 .small()
                 .strong()
-                .color(StudioTheme::WARNING),
+                .color(colors.warning),
             );
             if ui
                 .add(
-                    Button::new(
-                        RichText::new("Confirm delete")
-                            .small()
-                            .color(StudioTheme::BG),
-                    )
-                    .fill(StudioTheme::DANGER),
+                    Button::new(RichText::new("Confirm delete").small().color(colors.bg))
+                        .fill(colors.danger),
                 )
                 .clicked()
             {
@@ -765,7 +768,7 @@ fn show_document_banner(
                     viewing_doc.sequence, active_doc.sequence
                 ))
                 .small()
-                .color(StudioTheme::MUTED),
+                .color(colors.muted),
             );
             if ui
                 .add(Button::new(RichText::new("Back to live").small()))
@@ -776,9 +779,7 @@ fn show_document_banner(
             ui.with_layout(slot_rtl(), |ui| {
                 if ui
                     .add(Button::new(
-                        RichText::new("Delete...")
-                            .small()
-                            .color(StudioTheme::DANGER),
+                        RichText::new("Delete...").small().color(colors.danger),
                     ))
                     .clicked()
                 {
@@ -835,6 +836,7 @@ fn show_transcript_body(
     transcript: &str,
     auto_scroll: bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let edit_id = ui.make_persistent_id(("live-transcript-text", document_id.get()));
     let dragging_text = ui.is_being_dragged(edit_id);
     let has_text_selection = TextEdit::load_state(ui.ctx(), edit_id)
@@ -844,8 +846,8 @@ fn show_transcript_body(
         auto_scroll && is_viewing_active && !dragging_text && !has_text_selection;
 
     Frame::new()
-        .fill(StudioTheme::BG)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.bg)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -879,7 +881,7 @@ fn show_transcript_body(
                         } else {
                             "This saved document is empty."
                         };
-                        ui.label(RichText::new(placeholder).color(StudioTheme::MUTED));
+                        ui.label(RichText::new(placeholder).color(colors.muted));
                     } else {
                         let mut read_only_text = transcript;
                         let min_size = vec2(

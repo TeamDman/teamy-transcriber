@@ -49,6 +49,7 @@ impl HotkeysViewState {
 
 /// Render the global hotkeys configuration page.
 pub fn show(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut HotkeyManager) {
+    let colors = StudioTheme::for_ui(ui);
     if let Some(target) = state.capturing {
         manager.set_paused(true);
         if let Some(outcome) = poll_key_capture(ui) {
@@ -71,39 +72,35 @@ pub fn show(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut HotkeyManag
         manager.set_paused(false);
     }
 
-    ui.strong("Hotkeys");
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(
-            "Global shortcuts work even when Teamy Transcriber is unfocused or minimized.",
-        )
-        .small()
-        .color(StudioTheme::MUTED),
+    let capture_before = state.capturing;
+    let (action_update, remove_id) = show_editor(
+        ui,
+        state,
+        manager.bindings(),
+        |id| manager.registration_status(id),
+        manager.last_error(),
     );
-    ui.add_space(10.0);
-
-    show_add_section(ui, state, manager);
-
-    if let Some(error) = manager.last_error() {
-        ui.add_space(8.0);
-        ui.label(RichText::new(error).small().color(StudioTheme::DANGER));
+    if state.capturing.is_some() && state.capturing != capture_before {
+        manager.clear_error();
     }
-
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(10.0);
-
-    show_bindings_section(ui, state, manager);
-
+    if let Some((id, action)) = action_update {
+        manager.set_action(id, action);
+    }
+    if let Some(id) = remove_id {
+        if state.capturing == Some(CaptureTarget::Rebind(id)) {
+            state.capturing = None;
+        }
+        manager.remove_binding(id);
+    }
     if let Some(feedback) = manager.last_feedback() {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
         let time = feedback.at.format("%H:%M:%S");
         let color = if feedback.ok {
-            StudioTheme::SUCCESS
+            colors.success
         } else {
-            StudioTheme::WARNING
+            colors.warning
         };
         ui.label(
             RichText::new(format!("Last run at {time} · {}", feedback.message))
@@ -113,15 +110,81 @@ pub fn show(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut HotkeyManag
     }
 }
 
-fn show_add_section(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut HotkeyManager) {
+/// Paint the real controls without invoking a global listener or writing a binding.
+pub(crate) fn show_editor(
+    ui: &mut Ui,
+    state: &mut HotkeysViewState,
+    bindings: &[HotkeyBinding],
+    registration_status: impl Fn(u32) -> RegistrationStatus,
+    error: Option<&str>,
+) -> (Option<(u32, HotkeyAction)>, Option<u32>) {
+    let colors = StudioTheme::for_ui(ui);
+    ui.strong("Hotkeys");
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(
+            "Global shortcuts work even when Teamy Transcriber is unfocused or minimized.",
+        )
+        .small()
+        .color(colors.muted),
+    );
+    ui.add_space(10.0);
+
+    show_add_section(ui, state);
+
+    if let Some(error) = error {
+        ui.add_space(8.0);
+        ui.label(RichText::new(error).small().color(colors.danger));
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(10.0);
+
+    if bindings.is_empty() {
+        ui.label(
+            RichText::new(
+                "No hotkeys configured yet. Choose an action above and click Bind hotkey.",
+            )
+            .color(colors.muted),
+        );
+        return (None, None);
+    }
+
+    let mut action_update: Option<(u32, HotkeyAction)> = None;
+    let mut remove_id: Option<u32> = None;
+
+    ScrollArea::vertical()
+        .id_salt("hotkeys-list-scroll")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for binding in bindings {
+                let status = registration_status(binding.id);
+                show_binding_row(
+                    ui,
+                    binding,
+                    &status,
+                    state,
+                    &mut action_update,
+                    &mut remove_id,
+                );
+                ui.add_space(6.0);
+            }
+        });
+
+    (action_update, remove_id)
+}
+
+fn show_add_section(ui: &mut Ui, state: &mut HotkeysViewState) {
+    let colors = StudioTheme::for_ui(ui);
     Frame::new()
-        .fill(StudioTheme::BG)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.bg)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Action").small().color(StudioTheme::MUTED));
+                ui.label(RichText::new("Action").small().color(colors.muted));
                 ComboBox::from_id_salt("hotkey-new-action")
                     .width(280.0)
                     .selected_text(state.selected_action.label())
@@ -134,8 +197,8 @@ fn show_add_section(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut Hot
                 let capturing_new = state.capturing == Some(CaptureTarget::New);
                 if capturing_new {
                     let prompt = capture_prompt_label(ui);
-                    let button = Button::new(RichText::new(prompt).color(StudioTheme::BG))
-                        .fill(StudioTheme::ACCENT)
+                    let button = Button::new(RichText::new(prompt).color(colors.bg))
+                        .fill(colors.accent)
                         .min_size(vec2(170.0, 24.0));
                     let _ = ui.add(button);
                     if ui
@@ -147,13 +210,12 @@ fn show_add_section(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut Hot
                 } else if ui
                     .add(
                         Button::new("Bind hotkey")
-                            .fill(StudioTheme::PANEL_ALT)
+                            .fill(colors.panel_alt)
                             .min_size(vec2(108.0, 24.0)),
                     )
                     .on_hover_text("Click, then press the key combination you want to bind")
                     .clicked()
                 {
-                    manager.clear_error();
                     state.capturing = Some(CaptureTarget::New);
                 }
             });
@@ -164,53 +226,8 @@ fn show_add_section(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut Hot
             } else {
                 state.selected_action.description()
             };
-            ui.label(RichText::new(helper).small().color(StudioTheme::MUTED));
+            ui.label(RichText::new(helper).small().color(colors.muted));
         });
-}
-
-fn show_bindings_section(ui: &mut Ui, state: &mut HotkeysViewState, manager: &mut HotkeyManager) {
-    let bindings = manager.bindings().to_vec();
-    if bindings.is_empty() {
-        ui.label(
-            RichText::new(
-                "No hotkeys configured yet. Choose an action above and click Bind hotkey.",
-            )
-            .color(StudioTheme::MUTED),
-        );
-        return;
-    }
-
-    let mut action_update: Option<(u32, HotkeyAction)> = None;
-    let mut remove_id: Option<u32> = None;
-
-    ScrollArea::vertical()
-        .id_salt("hotkeys-list-scroll")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for binding in &bindings {
-                let status = manager.registration_status(binding.id);
-                show_binding_row(
-                    ui,
-                    binding,
-                    &status,
-                    state,
-                    manager,
-                    &mut action_update,
-                    &mut remove_id,
-                );
-                ui.add_space(6.0);
-            }
-        });
-
-    if let Some((id, action)) = action_update {
-        manager.set_action(id, action);
-    }
-    if let Some(id) = remove_id {
-        if state.capturing == Some(CaptureTarget::Rebind(id)) {
-            state.capturing = None;
-        }
-        manager.remove_binding(id);
-    }
 }
 
 fn show_binding_row(
@@ -218,15 +235,15 @@ fn show_binding_row(
     binding: &HotkeyBinding,
     status: &RegistrationStatus,
     state: &mut HotkeysViewState,
-    manager: &mut HotkeyManager,
     action_update: &mut Option<(u32, HotkeyAction)>,
     remove_id: &mut Option<u32>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let capturing_this = state.capturing == Some(CaptureTarget::Rebind(binding.id));
 
     Frame::new()
-        .fill(StudioTheme::BG)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.bg)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -234,8 +251,10 @@ fn show_binding_row(
                 show_keycap_badge(ui, &binding.chord.display_label());
 
                 let mut selected_action = binding.action;
+                // Leave room for status and actions on a compact, scaled window.
+                let width = (ui.available_rect_before_wrap().width() - 222.0).clamp(214.0, 280.0);
                 ComboBox::from_id_salt(("hotkey-row-action", binding.id))
-                    .width(280.0)
+                    .width(width)
                     .selected_text(selected_action.label())
                     .show_ui(ui, |ui| {
                         for action in HotkeyAction::ALL {
@@ -253,8 +272,8 @@ fn show_binding_row(
                 if capturing_this {
                     let prompt = capture_prompt_label(ui);
                     let _ = ui.add(
-                        Button::new(RichText::new(prompt).color(StudioTheme::BG))
-                            .fill(StudioTheme::ACCENT)
+                        Button::new(RichText::new(prompt).color(colors.bg))
+                            .fill(colors.accent)
                             .min_size(vec2(150.0, 22.0)),
                     );
                     if ui
@@ -267,17 +286,16 @@ fn show_binding_row(
                     if ui
                         .add(
                             Button::new("Rebind")
-                                .fill(StudioTheme::PANEL_ALT)
+                                .fill(colors.panel_alt)
                                 .min_size(vec2(64.0, 22.0)),
                         )
                         .clicked()
                     {
-                        manager.clear_error();
                         state.capturing = Some(CaptureTarget::Rebind(binding.id));
                     }
                     if ui
                         .add(
-                            Button::new(RichText::new("Remove").color(StudioTheme::DANGER))
+                            Button::new(RichText::new("Remove").color(colors.danger))
                                 .min_size(vec2(68.0, 22.0)),
                         )
                         .clicked()
@@ -290,44 +308,33 @@ fn show_binding_row(
 }
 
 fn show_registration_status(ui: &mut Ui, status: &RegistrationStatus) {
+    let colors = StudioTheme::for_ui(ui);
     match status {
         RegistrationStatus::Active => {
-            ui.label(RichText::new("Active").small().color(StudioTheme::SUCCESS));
+            ui.label(RichText::new("Active").small().color(colors.success));
         }
         RegistrationStatus::Paused => {
-            ui.label(RichText::new("Paused").small().color(StudioTheme::MUTED));
+            ui.label(RichText::new("Paused").small().color(colors.muted));
         }
         RegistrationStatus::Failed(reason) => {
-            ui.label(
-                RichText::new("Unavailable")
-                    .small()
-                    .color(StudioTheme::DANGER),
-            )
-            .on_hover_text(reason);
+            ui.label(RichText::new("Unavailable").small().color(colors.danger))
+                .on_hover_text(reason);
         }
         RegistrationStatus::Unsupported => {
-            ui.label(
-                RichText::new("Windows only")
-                    .small()
-                    .color(StudioTheme::MUTED),
-            );
+            ui.label(RichText::new("Windows only").small().color(colors.muted));
         }
     }
 }
 
 fn show_keycap_badge(ui: &mut Ui, label: &str) {
+    let colors = StudioTheme::for_ui(ui);
     Frame::new()
-        .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.panel_alt)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .strong()
-                    .color(StudioTheme::TEXT),
-            );
+            ui.label(RichText::new(label).monospace().strong().color(colors.text));
         });
 }
 

@@ -1,4 +1,5 @@
 //! Synthetic layouts only. No attachment to an open Studio, host clipboard or GPU.
+use super::PreviewTheme;
 use super::Viewport;
 use super::WORDS;
 use super::raster::SoftwarePainter;
@@ -6,16 +7,24 @@ use crate::cli::window::capture::write_png_atomic_no_clobber;
 use crate::composition::compose;
 use crate::history::Entry;
 use crate::history::Preview;
+use crate::ui_egui::control_bar;
 use crate::ui_egui::control_bar_state::ControlBarState;
+use crate::ui_egui::hotkeys::HotkeyAction;
+use crate::ui_egui::hotkeys::HotkeyBinding;
+use crate::ui_egui::hotkeys::HotkeyChord;
+use crate::ui_egui::hotkeys::HotkeyKey;
 use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::hotkeys::OverlayState;
+use crate::ui_egui::hotkeys::RegistrationStatus;
 use crate::ui_egui::nav::NavRailState;
 use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
 use crate::ui_egui::overlay::canvas::OverlayFrameInput;
 use crate::ui_egui::overlay::canvas::OverlayRenderer;
 use crate::ui_egui::theme::StudioTheme;
+use crate::ui_egui::views::event_log;
 use crate::ui_egui::views::history::HistoryView;
+use crate::ui_egui::views::hotkeys;
 use crate::ui_egui::views::live;
 use crate::ui_egui::window_capture::encode_png;
 use eframe::egui::Color32;
@@ -34,6 +43,10 @@ use facet::Facet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
+use std::time::SystemTime;
+use teamy_tracing::capture::LogBuffer;
+use teamy_tracing::capture::LogLevel;
+use teamy_tracing::capture::LogRecord;
 
 const NOTE: &str = "Reference notes for the blue bird study\nhttps://example.invalid/field-notes";
 
@@ -58,11 +71,18 @@ fn save(root: &Path, name: &str, scale: f32, image: &ColorImage) -> Result<Captu
 }
 
 /// Egui tessellates in points. Rasterize mesh and scissor in physical pixels.
-fn render(size: [u16; 2], scale: f32, mut paint: impl FnMut(&mut Ui)) -> Result<ColorImage> {
+fn render(
+    size: [u16; 2],
+    scale: f32,
+    preview: PreviewTheme,
+    mut paint: impl FnMut(&mut Ui),
+) -> Result<(ColorImage, Context)> {
     let ctx = Context::default();
     StudioTheme::apply_visuals(&ctx);
-    let mut raster =
-        SoftwarePainter::with_clear_color(StudioTheme::PANEL.to_normalized_gamma_f32());
+    ctx.options_mut(|options| options.sync_window_theme = false);
+    preview.preference().activate(&ctx);
+    let colors = StudioTheme::for_theme(preview.expected());
+    let mut raster = SoftwarePainter::with_clear_color(colors.panel.to_normalized_gamma_f32());
     let rect = Rect::from_min_size(
         egui::Pos2::ZERO,
         vec2(f32::from(size[0]), f32::from(size[1])) / scale,
@@ -70,6 +90,7 @@ fn render(size: [u16; 2], scale: f32, mut paint: impl FnMut(&mut Ui)) -> Result<
     for frame in 0..4 {
         let mut input = RawInput {
             screen_rect: Some(rect),
+            system_theme: Some(preview.system()),
             time: Some(f64::from(frame) / 60.),
             ..Default::default()
         };
@@ -79,6 +100,11 @@ fn render(size: [u16; 2], scale: f32, mut paint: impl FnMut(&mut Ui)) -> Result<
         info.outer_rect = Some(rect);
         info.focused = Some(true);
         let mut output = ctx.run_ui(input, |ui| paint(ui));
+        ensure!(
+            ctx.theme() == preview.expected()
+                && ctx.global_style().visuals.panel_fill == colors.panel,
+            "Virtual OS and effective Studio style disagree with {preview:?}"
+        );
         let changes = std::mem::take(&mut output.textures_delta.set);
         let free = std::mem::take(&mut output.textures_delta.free);
         ensure!(
@@ -101,7 +127,7 @@ fn render(size: [u16; 2], scale: f32, mut paint: impl FnMut(&mut Ui)) -> Result<
                     }
                 }
             }
-            return raster.paint(size, &jobs);
+            return Ok((raster.paint(size, &jobs)?, ctx));
         }
         raster.free(&free);
     }
@@ -153,13 +179,65 @@ fn history(paired: bool) -> HistoryView {
     HistoryView::fixture(rows, preview)
 }
 
-fn overlay(scale: f32) -> Result<ColorImage> {
+fn log_fixture() -> LogBuffer {
+    let events = LogBuffer::new();
+    for (level, message) in [
+        (LogLevel::Info, "Synthetic recording ready"),
+        (LogLevel::Warn, "A simulated input is unavailable"),
+        (LogLevel::Error, "Example hotkey conflict"),
+    ] {
+        events.push(LogRecord {
+            timestamp: SystemTime::UNIX_EPOCH,
+            level,
+            target: "fixture".into(),
+            message: message.into(),
+            fields: Vec::new(),
+            spans: Vec::new(),
+            file: None,
+            line: None,
+        });
+    }
+    events
+}
+
+pub(super) fn hotkey_fixture(ui: &mut Ui, state: &mut hotkeys::HotkeysViewState) {
+    let binding = |id, action, key| HotkeyBinding {
+        id,
+        action,
+        chord: HotkeyChord {
+            ctrl: true,
+            shift: false,
+            win: false,
+            alt: true,
+            key,
+        },
+    };
+    let bindings = [
+        binding(1, HotkeyAction::ToggleDictationOverlay, HotkeyKey::F9),
+        binding(2, HotkeyAction::CopyNewDocAndPaste, HotkeyKey::F10),
+        binding(3, HotkeyAction::ToggleDictationOverlay, HotkeyKey::F11),
+    ];
+    let _ = hotkeys::show_editor(
+        ui,
+        state,
+        &bindings,
+        |id| match id {
+            1 => RegistrationStatus::Active,
+            2 => RegistrationStatus::Failed("Example conflict".into()),
+            _ => RegistrationStatus::Paused,
+        },
+        None,
+    );
+}
+
+fn overlay(scale: f32, colors: &'static StudioTheme) -> Result<ColorImage> {
     let mut renderer = OverlayRenderer::synthetic()?;
     let frame = renderer.render(
         &OverlayFrameInput {
             phase: OverlayPhase::Listening,
             hotkey_label: "F23".into(),
-            accent_color: StudioTheme::ACCENT,
+            colors,
+            accent_color: colors.overlay_accent(None),
             is_live: false,
             speech_active: false,
             vad_probability: None,
@@ -188,10 +266,14 @@ fn overlay(scale: f32) -> Result<ColorImage> {
     Ok(image)
 }
 
-pub(crate) fn screenshots(root: &Path) -> Result<Vec<Capture>> {
+pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capture>> {
     let mut files = Vec::new();
     for (scale, size) in [(1.0, [1200, 745]), (1.5, [1065, 825])] {
         let mut v = Viewport::fixture();
+        v.settings.theme = preview.preference();
+        let mut hotkeys = hotkeys::HotkeysViewState::default();
+        let mut events = event_log::EventLogViewState::default();
+        let buffer = log_fixture();
         // The bundled fallback lacks several IPA glyphs. The semantic Live check
         // exercises IPA independently, screenshots show the words-only toggle.
         v.live.transcript.show_phonemes = false;
@@ -199,6 +281,9 @@ pub(crate) fn screenshots(root: &Path) -> Result<Vec<Capture>> {
         let mut controls = ControlBarState::default();
         let mut rail = NavRailState::default();
         for (label, mut page) in [
+            ("hotkeys", PageKind::Hotkeys),
+            ("event-log", PageKind::EventLog),
+            ("settings", PageKind::Live),
             ("live", PageKind::Live),
             ("appendix", PageKind::Live),
             ("history", PageKind::History),
@@ -213,16 +298,29 @@ pub(crate) fn screenshots(root: &Path) -> Result<Vec<Capture>> {
                 doc.appendix.text = NOTE.into();
                 v.live.appendix.visible = true;
             }
-            let image = render(size, scale, |ui| {
+            let (image, _) = render(size, scale, preview, |ui| {
+                if label == "settings" {
+                    control_bar::settings_frame(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        // A running session disables Chunk, but never the theme picker.
+                        control_bar::show_session_settings_row(ui, &mut v.settings, true);
+                        ui.separator();
+                        let _ = v.dot.arm_checkbox(ui);
+                    });
+                }
                 let strip = nav_rail::reserve_rail_strip(ui, page);
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(StudioTheme::PANEL)
+                            .fill(ui.visuals().panel_fill)
                             .inner_margin(egui::Margin::symmetric(14, 10)),
                     )
                     .show(ui, |ui| {
-                        if page == PageKind::History {
+                        if page == PageKind::Hotkeys {
+                            hotkey_fixture(ui, &mut hotkeys);
+                        } else if page == PageKind::EventLog {
+                            event_log::show(ui, &mut events, &buffer);
+                        } else if page == PageKind::History {
                             browser.show(ui, &mut controls, None);
                         } else {
                             let _ = live::show(
@@ -249,11 +347,16 @@ pub(crate) fn screenshots(root: &Path) -> Result<Vec<Capture>> {
         let document = data.active_document().appendix.id;
         drop(data);
         let editor_size = if scale > 1.0 { [630, 345] } else { [510, 220] };
-        let editor = render(editor_size, scale, |ui| {
+        let (editor, ctx) = render(editor_size, scale, preview, |ui| {
             v.live.appendix.popup_body(ui, &v.studio, document);
         })?;
         files.push(save(root, "editor", scale, &editor)?);
-        files.push(save(root, "dictation", scale, &overlay(scale)?)?);
+        files.push(save(
+            root,
+            "dictation",
+            scale,
+            &overlay(scale, StudioTheme::for_overlay(&ctx, None))?,
+        )?);
     }
     Ok(files)
 }

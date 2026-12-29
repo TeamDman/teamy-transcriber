@@ -77,6 +77,9 @@ fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> e
     let report = String::from_utf8(result.stdout)?;
     for (scale, expected) in [("1x", (1200, 745)), ("1.5x", (1065, 825))] {
         for label in [
+            "hotkeys",
+            "event-log",
+            "settings",
             "live",
             "appendix",
             "history",
@@ -108,4 +111,69 @@ fn headless_rejects_the_native_vulkan_backend() {
     assert!(
         String::from_utf8_lossy(&invalid.stderr).contains("--headless requires the egui Studio")
     );
+}
+
+#[test]
+fn preview_theme_requires_synthetic_screenshots() {
+    let invalid = check(&["--preview-theme", "light"]);
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("--preview-theme requires --headless --screenshots")
+    );
+}
+
+#[test]
+fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()> {
+    #[derive(Facet)]
+    struct ThemeReport {
+        theme: String,
+        minimize_to_tray: bool,
+        send_phonemes: bool,
+    }
+    let temp = tempfile::tempdir()?;
+    let prefs = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teamy-transcriber"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW.0)
+        };
+        cmd.env("TEAMY_TRANSCRIBER_HOME_DIR", temp.path().join("home"))
+            .env("TEAMY_TRANSCRIBER_CACHE_DIR", temp.path().join("cache"))
+            .env("TEAMY_TRANSCRIBER_CUDA_DEVICE", "not-a-device")
+            .args(["--output-format", "json", "studio-preferences"])
+            .args(args)
+            .output()
+    };
+    let read = || -> eyre::Result<ThemeReport> {
+        let result = prefs(&[])?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(facet_json::from_slice(&result.stdout)?)
+    };
+    assert_eq!(read()?.theme, "system");
+    for theme in ["light", "dark", "system"] {
+        let changed = prefs(&["--theme", theme])?;
+        assert!(
+            changed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+        let saved = read()?;
+        assert_eq!(saved.theme, theme);
+        assert!(saved.minimize_to_tray && !saved.send_phonemes);
+        assert!(prefs(&["--minimize-to-tray", "off"])?.status.success());
+        let partial = read()?;
+        assert!(!partial.minimize_to_tray && !partial.send_phonemes);
+        assert_eq!(partial.theme, theme);
+        assert!(prefs(&["--minimize-to-tray", "default"])?.status.success());
+        assert!(!prefs(&["--theme", "invalid"])?.status.success());
+        assert_eq!(read()?.theme, theme);
+    }
+    Ok(())
 }

@@ -135,3 +135,110 @@ fn live_edit_via_pointer_and_keyboard_stays_local_across_new_document() -> Resul
     assert_eq!(data.dot_batches.unsent_batches(), 0);
     Ok(())
 }
+
+#[test]
+fn compact_hotkeys_keep_both_actions_beside_their_binding_in_each_theme() {
+    use crate::ui_egui::theme::StudioThemePreference;
+    use crate::ui_egui::views::hotkeys::HotkeysViewState;
+
+    let ctx = Context::default();
+    StudioTheme::apply_visuals(&ctx);
+    let mut state = HotkeysViewState::default();
+    for preference in StudioThemePreference::ALL {
+        preference.activate(&ctx);
+        let (frame, actions) = paint(&ctx, vec![], &mut |ui| {
+            // The 150% preview has 634 logical points left after its rail and margins.
+            ui.set_width(634.0);
+            screenshots::hotkey_fixture(ui, &mut state);
+        });
+        assert!(actions.is_empty());
+        let rows = |label: &str| {
+            frame
+                .0
+                .iter()
+                .filter_map(|(text, center)| (text == label).then_some(center.y))
+                .collect::<Vec<_>>()
+        };
+        let rebind = rows("Rebind");
+        let remove = rows("Remove");
+        assert_eq!(rebind.len(), 3);
+        assert_eq!(remove.len(), 3);
+        for (left, right) in rebind.iter().zip(remove) {
+            assert!(
+                (left - right).abs() < 1.0,
+                "Detached Remove at {right}, Rebind at {left}"
+            );
+        }
+    }
+}
+
+#[test]
+fn theme_switch_preserves_log_filters_and_retained_records() {
+    use crate::ui_egui::theme::StudioThemePreference;
+    use crate::ui_egui::views::event_log;
+    use std::time::SystemTime;
+    use teamy_tracing::capture::LogBuffer;
+    use teamy_tracing::capture::LogLevel;
+    use teamy_tracing::capture::LogRecord;
+    use teamy_tracing::capture::LogValue;
+
+    let buffer = LogBuffer::new();
+    buffer.push(LogRecord {
+        level: LogLevel::Error,
+        message: "Synthetic issue".into(),
+        target: "synthetic".into(),
+        fields: vec![("example".into(), LogValue::Text("fixture".into()))],
+        file: None,
+        line: None,
+        timestamp: SystemTime::UNIX_EPOCH,
+        spans: vec![],
+    });
+    let mut state = event_log::EventLogViewState::default();
+    let ctx = Context::default();
+    StudioTheme::apply_visuals(&ctx);
+    for choice in StudioThemePreference::ALL {
+        choice.activate(&ctx);
+        for (filter, found) in [("missing", false), ("FIXTURE", true)] {
+            state.view.filter = filter.into();
+            let (frame, actions) = paint(&ctx, vec![], &mut |ui| {
+                event_log::show(ui, &mut state, &buffer)
+            });
+            assert_eq!(frame.contains("Synthetic issue"), found);
+            assert!(actions.is_empty());
+        }
+        assert_eq!(buffer.records_since(&mut 0).len(), 1);
+    }
+}
+
+#[test]
+fn theme_picker_operates_while_capture_controls_are_disabled() -> Result<()> {
+    use crate::ui_egui::control_bar;
+    use crate::ui_egui::theme::StudioThemePreference;
+    use eframe::egui::Theme;
+
+    let mut v = Viewport::fixture();
+    let ctx = v.ctx.clone();
+    let mut draw = |ui: &mut Ui| {
+        let previous = v.settings.theme;
+        control_bar::show_session_settings_row(ui, &mut v.settings, true);
+        if previous != v.settings.theme {
+            v.settings.theme.activate(ui.ctx());
+        }
+    };
+    for (label, choice, expected) in [
+        ("System (dark)", "Light", Theme::Light),
+        ("Light", "Dark", Theme::Dark),
+        ("Dark", "System", Theme::Dark),
+    ] {
+        assert!(click(&ctx, &mut draw, label)?.is_empty());
+        assert!(click(&ctx, &mut draw, choice)?.is_empty());
+        let (frame, commands) = paint(&ctx, vec![], &mut draw);
+        assert!(commands.is_empty());
+        assert!(frame.contains(choice));
+        assert_eq!(ctx.theme(), expected);
+    }
+    assert_eq!(v.settings.theme, StudioThemePreference::System);
+    let data = v.studio.lock().unwrap();
+    assert!(!data.dot_batches.is_armed() && data.dot_batches.unsent_batches() == 0);
+    Ok(())
+}

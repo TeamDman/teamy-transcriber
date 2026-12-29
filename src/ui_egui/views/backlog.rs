@@ -46,9 +46,10 @@ pub fn show(ui: &mut Ui, state: &mut BacklogViewState, daemon: &StudioDaemonBrid
 }
 
 fn section_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let colors = StudioTheme::for_ui(ui);
     Frame::new()
-        .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.panel_alt)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(6.0)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -66,7 +67,7 @@ fn badge(ui: &mut Ui, text: impl Into<String>, color: Color32) {
     let (rect, _response) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(4), color.gamma_multiply(0.14));
+        painter.rect_filled(rect, CornerRadius::same(4), color.gamma_multiply(0.08));
         painter.rect_stroke(
             rect,
             CornerRadius::same(4),
@@ -78,7 +79,8 @@ fn badge(ui: &mut Ui, text: impl Into<String>, color: Color32) {
 }
 
 fn subtle_divider(ui: &mut Ui) {
-    ui.label(RichText::new("|").small().color(StudioTheme::BORDER));
+    let colors = StudioTheme::for_ui(ui);
+    ui.label(RichText::new("|").small().color(colors.border));
 }
 
 fn centered_wrap_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
@@ -93,20 +95,21 @@ fn centered_wrap_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 }
 
 fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
+    let colors = StudioTheme::for_ui(ui);
     section_card(ui, |ui| {
         centered_wrap_row(ui, |ui| {
             ui.label(RichText::new("Resident Daemon").strong().size(15.0));
             if status.running {
-                badge(ui, "RUNNING", StudioTheme::SUCCESS);
+                badge(ui, "RUNNING", colors.success);
             } else {
-                badge(ui, "STANDBY", StudioTheme::MUTED);
+                badge(ui, "STANDBY", colors.muted);
             }
             if let Some(pid) = status.pid {
                 ui.label(
                     RichText::new(format!("PID {pid}"))
                         .small()
                         .monospace()
-                        .color(StudioTheme::MUTED),
+                        .color(colors.muted),
                 );
             }
             subtle_divider(ui);
@@ -118,7 +121,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
                     status.backlog_queued,
                     status.backlog_running,
                 ))
-                .color(StudioTheme::TEXT),
+                .color(colors.text),
             );
             subtle_divider(ui);
             let idle_label = if status.idle_timeout_minutes == 0 {
@@ -128,7 +131,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
             } else {
                 format!("Idle timeout: {}m", status.idle_timeout_minutes)
             };
-            ui.label(RichText::new(idle_label).small().color(StudioTheme::MUTED));
+            ui.label(RichText::new(idle_label).small().color(colors.muted));
         });
 
         ui.add_space(8.0);
@@ -137,7 +140,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
                 RichText::new("Shared Models")
                     .small()
                     .strong()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
             model_badge(ui, "Whisper", status.models.whisper_loaded);
             model_badge(ui, "PhoneticXeus", status.models.phone_loaded);
@@ -149,7 +152,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
                         RichText::new(endpoint)
                             .small()
                             .monospace()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     )
                     .truncate(),
                 )
@@ -164,7 +167,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
                     RichText::new("Mic Leases")
                         .small()
                         .strong()
-                        .color(StudioTheme::MUTED),
+                        .color(colors.muted),
                 );
                 for lease in &status.active_leases {
                     let shared = if lease.active_sessions > 1 {
@@ -175,7 +178,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
                     } else {
                         format!("{} (1 session)", lease.device_key)
                     };
-                    badge(ui, shared, StudioTheme::ACCENT);
+                    badge(ui, shared, colors.accent);
                 }
             });
         }
@@ -183,10 +186,11 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
 }
 
 fn model_badge(ui: &mut Ui, name: &str, loaded: bool) {
+    let colors = StudioTheme::for_ui(ui);
     let (state_text, color) = if loaded {
-        ("loaded", StudioTheme::SUCCESS)
+        ("loaded", colors.success)
     } else {
-        ("standby", StudioTheme::MUTED)
+        ("standby", colors.muted)
     };
     badge(ui, format!("{name}: {state_text}"), color);
 }
@@ -197,13 +201,14 @@ fn show_active_sessions_section(
     status: &DaemonStatusReport,
     daemon: Option<&StudioDaemonBridge>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     section_card(ui, |ui| {
         centered_wrap_row(ui, |ui| {
             ui.label(RichText::new("Active Sessions").strong().size(14.0));
             ui.label(
                 RichText::new(format!("({})", status.active_sessions.len()))
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
             if state.attuned_session_id.is_some() && ui.small_button("Detach attune").clicked() {
                 state.detach_attune();
@@ -212,7 +217,7 @@ fn show_active_sessions_section(
 
         if let Some(error) = &state.attune_error {
             ui.add_space(4.0);
-            ui.label(RichText::new(error).small().color(StudioTheme::DANGER));
+            ui.label(RichText::new(error).small().color(colors.danger));
         }
 
         ui.add_space(6.0);
@@ -220,7 +225,7 @@ fn show_active_sessions_section(
             ui.label(
                 RichText::new("No active microphone sessions leased through the daemon.")
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
         } else {
             for (index, session) in status.active_sessions.iter().enumerate() {
@@ -233,14 +238,14 @@ fn show_active_sessions_section(
                         RichText::new(short_id)
                             .small()
                             .monospace()
-                            .color(StudioTheme::ACCENT),
+                            .color(colors.accent),
                     );
-                    badge(ui, session.kind.label(), StudioTheme::ACCENT);
+                    badge(ui, session.kind.label(), colors.accent);
                     ui.label(RichText::new(&session.label).strong());
                     ui.label(
                         RichText::new(format!("{} · {}", session.device_key, session.mode))
                             .small()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     );
                     if let Ok(parsed_id) = SessionId::parse(&session.session_id) {
                         let is_attuned = state.attuned_session_id == Some(parsed_id);
@@ -276,10 +281,11 @@ fn show_active_sessions_section(
 }
 
 fn show_attuned_panel(ui: &mut Ui, state: &BacklogViewState, attuned_id: SessionId) {
+    let colors = StudioTheme::for_ui(ui);
     ui.add_space(8.0);
     Frame::new()
-        .fill(StudioTheme::BG)
-        .stroke(Stroke::new(1.0, StudioTheme::ACCENT_DIM))
+        .fill(colors.bg)
+        .stroke(Stroke::new(1.0, colors.selection))
         .corner_radius(4.0)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -288,7 +294,7 @@ fn show_attuned_panel(ui: &mut Ui, state: &BacklogViewState, attuned_id: Session
                 RichText::new(format!("Attuned live stream · {attuned_id}"))
                     .small()
                     .strong()
-                    .color(StudioTheme::ACCENT),
+                    .color(colors.accent),
             );
             ui.add_space(2.0);
             ScrollArea::vertical()
@@ -300,7 +306,7 @@ fn show_attuned_panel(ui: &mut Ui, state: &BacklogViewState, attuned_id: Session
                         ui.label(
                             RichText::new("Waiting for utterances on this session...")
                                 .small()
-                                .color(StudioTheme::MUTED),
+                                .color(colors.muted),
                         );
                     } else {
                         for line in &state.attuned_events {
@@ -311,22 +317,28 @@ fn show_attuned_panel(ui: &mut Ui, state: &BacklogViewState, attuned_id: Session
         });
 }
 
+fn show_backlog_heading(ui: &mut Ui, count: usize) {
+    let colors = StudioTheme::for_ui(ui);
+    centered_wrap_row(ui, |ui| {
+        ui.label(RichText::new("Transcription Backlog").strong().size(14.0));
+        ui.label(
+            RichText::new(format!("({count})"))
+                .small()
+                .color(colors.muted),
+        );
+        subtle_divider(ui);
+        ui.label(
+            RichText::new("Live utterances always preempt queued batch file jobs.")
+                .small()
+                .color(colors.muted),
+        );
+    });
+}
+
 fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[BacklogEntry]) {
+    let colors = StudioTheme::for_ui(ui);
     section_card(ui, |ui| {
-        centered_wrap_row(ui, |ui| {
-            ui.label(RichText::new("Transcription Backlog").strong().size(14.0));
-            ui.label(
-                RichText::new(format!("({})", entries.len()))
-                    .small()
-                    .color(StudioTheme::MUTED),
-            );
-            subtle_divider(ui);
-            ui.label(
-                RichText::new("Live utterances always preempt queued batch file jobs.")
-                    .small()
-                    .color(StudioTheme::MUTED),
-            );
-        });
+        show_backlog_heading(ui, entries.len());
         ui.add_space(6.0);
 
         if entries.is_empty() {
@@ -335,7 +347,7 @@ fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[Back
                     "Backlog is empty. Queued, running, and recent transcription jobs appear here.",
                 )
                 .small()
-                .color(StudioTheme::MUTED),
+                .color(colors.muted),
             );
             return;
         }
@@ -365,11 +377,11 @@ fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[Back
                 body.rows(28.0, entries.len(), |mut row| {
                     let entry = &entries[row.index()];
                     row.col(|ui| {
-                        let (label, color) = priority_style(entry.priority);
+                        let (label, color) = priority_style(colors, entry.priority);
                         badge(ui, label, color);
                     });
                     row.col(|ui| {
-                        let (label, color) = state_style(entry.state);
+                        let (label, color) = state_style(colors, entry.state);
                         badge(ui, label, color);
                     });
                     row.col(|ui| {
@@ -380,13 +392,13 @@ fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[Back
                         job.append(
                             &entry.source_label,
                             0.0,
-                            TextFormat::simple(FontId::proportional(13.0), StudioTheme::TEXT),
+                            TextFormat::simple(FontId::proportional(13.0), colors.text),
                         );
                         let hover_text = if let Some(error) = &entry.error {
                             job.append(
                                 &format!("  - {error}"),
                                 0.0,
-                                TextFormat::simple(FontId::proportional(12.0), StudioTheme::DANGER),
+                                TextFormat::simple(FontId::proportional(12.0), colors.danger),
                             );
                             format!("{}\n{}", entry.source_label, error)
                         } else {
@@ -399,7 +411,7 @@ fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[Back
                             RichText::new(compact_timestamp(&entry.submitted_at))
                                 .small()
                                 .monospace()
-                                .color(StudioTheme::MUTED),
+                                .color(colors.muted),
                         );
                     });
                     row.col(|ui| {
@@ -408,7 +420,7 @@ fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[Back
                             RichText::new(started)
                                 .small()
                                 .monospace()
-                                .color(StudioTheme::MUTED),
+                                .color(colors.muted),
                         );
                     });
                 });
@@ -417,6 +429,7 @@ fn show_backlog_table(ui: &mut Ui, state: &mut BacklogViewState, entries: &[Back
 }
 
 fn sortable_header(ui: &mut Ui, state: &mut BacklogViewState, column: BacklogSortColumn) {
+    let colors = StudioTheme::for_ui(ui);
     let indicator = if state.sort_column == column {
         if state.sort_descending { " v" } else { " ^" }
     } else {
@@ -424,7 +437,7 @@ fn sortable_header(ui: &mut Ui, state: &mut BacklogViewState, column: BacklogSor
     };
     let label = format!("{}{indicator}", column.label());
     let text = if state.sort_column == column {
-        RichText::new(label).strong().color(StudioTheme::ACCENT)
+        RichText::new(label).strong().color(colors.accent)
     } else {
         RichText::new(label).strong()
     };
@@ -433,20 +446,23 @@ fn sortable_header(ui: &mut Ui, state: &mut BacklogViewState, column: BacklogSor
     }
 }
 
-const fn priority_style(priority: InferencePriority) -> (&'static str, Color32) {
+const fn priority_style(
+    colors: &StudioTheme,
+    priority: InferencePriority,
+) -> (&'static str, Color32) {
     match priority {
-        InferencePriority::Live => ("LIVE", StudioTheme::SUCCESS),
-        InferencePriority::Batch => ("BATCH", StudioTheme::MUTED),
+        InferencePriority::Live => ("LIVE", colors.success),
+        InferencePriority::Batch => ("BATCH", colors.muted),
     }
 }
 
-const fn state_style(state: BacklogJobState) -> (&'static str, Color32) {
+const fn state_style(colors: &StudioTheme, state: BacklogJobState) -> (&'static str, Color32) {
     match state {
-        BacklogJobState::Running => ("Running", StudioTheme::ACCENT),
-        BacklogJobState::Queued => ("Queued", StudioTheme::WARNING),
-        BacklogJobState::Completed => ("Completed", StudioTheme::SUCCESS),
-        BacklogJobState::Failed => ("Failed", StudioTheme::DANGER),
-        BacklogJobState::Cancelled => ("Cancelled", StudioTheme::MUTED),
+        BacklogJobState::Running => ("Running", colors.accent),
+        BacklogJobState::Queued => ("Queued", colors.warning),
+        BacklogJobState::Completed => ("Completed", colors.success),
+        BacklogJobState::Failed => ("Failed", colors.danger),
+        BacklogJobState::Cancelled => ("Cancelled", colors.muted),
     }
 }
 
@@ -615,6 +631,7 @@ mod tests {
         }
 
         fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+            let colors = StudioTheme::for_ui(ui);
             let ctx = ui.ctx().clone();
             self.frames += 1;
             let mut page = PageKind::Backlog;
@@ -622,7 +639,7 @@ mod tests {
             CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(StudioTheme::PANEL)
+                        .fill(colors.panel)
                         .inner_margin(Margin::symmetric(14, 10)),
                 )
                 .show(ui, |ui| {

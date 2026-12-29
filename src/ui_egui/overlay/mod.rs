@@ -111,6 +111,7 @@ mod platform {
     use crate::ui_egui::win32_window::is_valid_suggested_rect;
     use eframe::egui::Color32;
     use eframe::egui::Context;
+    use eframe::egui::Theme;
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::copy_nonoverlapping;
@@ -213,12 +214,15 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::WM_CREATE;
     use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
     use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
+    use windows::Win32::UI::WindowsAndMessaging::WM_DWMCOLORIZATIONCOLORCHANGED;
     use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
     use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
     use windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE;
     use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
+    use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
+    use windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED;
     use windows::Win32::UI::WindowsAndMessaging::WM_TIMER;
     use windows::Win32::UI::WindowsAndMessaging::WNDCLASSW;
     use windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED;
@@ -436,7 +440,8 @@ mod platform {
         scale: f32,
         x: i32,
         y: i32,
-        accent_color: Color32,
+        accent_color: Option<Color32>,
+        system_theme_hint: Option<(u64, Theme)>,
         close_rect: PixelRect,
         appendix_rect: PixelRect,
         buttons: [PixelRect; 5],
@@ -451,6 +456,11 @@ mod platform {
     }
 
     impl OverlayWindowState {
+        fn refresh_appearance(&mut self) {
+            self.accent_color = StudioTheme::windows_accent_color();
+            self.system_theme_hint = StudioTheme::windows_theme_hint(&self.ctx);
+        }
+
         fn sync(&mut self, hwnd: HWND) {
             let (phase, generation, hotkey_label) = match self.shared.lock() {
                 Ok(state) => (
@@ -474,8 +484,7 @@ mod platform {
                 self.y = y;
                 self.scale = scale;
                 self.frame_interval = frame_interval;
-                self.accent_color =
-                    StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT);
+                self.refresh_appearance();
                 self.close_hovered = false;
                 info!(
                     x,
@@ -709,11 +718,13 @@ mod platform {
             controls.appendix_available = available;
             controls.has_appendix = has_appendix;
 
+            let colors = StudioTheme::for_overlay(&self.ctx, self.system_theme_hint);
             OverlayFrameInput {
+                colors,
                 controls,
                 phase,
                 hotkey_label,
-                accent_color: self.accent_color,
+                accent_color: colors.overlay_accent(self.accent_color),
                 is_live,
                 speech_active,
                 vad_probability,
@@ -1041,7 +1052,8 @@ mod platform {
             scale: 1.0,
             x: 100,
             y: 100,
-            accent_color: StudioTheme::windows_accent_color().unwrap_or(StudioTheme::ACCENT),
+            accent_color: None,
+            system_theme_hint: None,
             close_rect: PixelRect::default(),
             appendix_rect: PixelRect::default(),
             buttons: [PixelRect::default(); 5],
@@ -1187,6 +1199,17 @@ mod platform {
             WM_MOUSEACTIVATE => {
                 let code = isize::try_from(MA_NOACTIVATE).unwrap_or(3);
                 LRESULT(code)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                // A visible popup paints on its own timer. Hidden popups refresh
+                // on open, without activating the root or starting a session.
+                let _ = with_state(hwnd, |state| {
+                    if state.visible {
+                        state.refresh_appearance();
+                    }
+                });
+                // SAFETY: Preserve the default handling of the original broadcast.
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
             WM_APP_SYNC_OVERLAY | WM_TIMER => {
                 let _ = with_state(hwnd, |state| state.sync(hwnd));

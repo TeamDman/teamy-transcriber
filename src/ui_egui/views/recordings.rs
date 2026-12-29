@@ -364,6 +364,7 @@ fn render(
     player: &mut AudioPlayer,
     allow_clear: bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     state.poll_scan();
     state.poll_delete(app_home);
     if !state.scanned && !state.is_deleting() {
@@ -376,7 +377,7 @@ fn render(
     show_clear_confirmation(ui, state, app_home, player);
     if let Some(error) = &state.error {
         ui.add_space(4.0);
-        ui.colored_label(StudioTheme::DANGER, error);
+        ui.colored_label(colors.danger, error);
     }
     ui.separator();
     if state.entries.is_empty() {
@@ -389,7 +390,7 @@ fn render(
         } else {
             "No retained recordings. Start a session with Keep recordings enabled."
         };
-        ui.label(RichText::new(message).color(StudioTheme::MUTED));
+        ui.label(RichText::new(message).color(colors.muted));
         return;
     }
     show_recordings_table(ui, &state.entries, player);
@@ -401,6 +402,7 @@ fn show_toolbar(
     app_home: &AppHome,
     allow_clear: bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let scanning = state.is_scanning();
     let deleting = state.is_deleting();
     let busy = scanning || deleting;
@@ -440,7 +442,7 @@ fn show_toolbar(
                     RichText::new(text)
                         .monospace()
                         .small()
-                        .color(StudioTheme::WARNING),
+                        .color(colors.warning),
                 );
             }
             RecordingsActivity::Scanning => {
@@ -455,12 +457,7 @@ fn show_toolbar(
                 } else {
                     "Scanning recordings...".to_owned()
                 };
-                ui.label(
-                    RichText::new(text)
-                        .monospace()
-                        .small()
-                        .color(StudioTheme::ACCENT),
-                );
+                ui.label(RichText::new(text).monospace().small().color(colors.accent));
             }
             RecordingsActivity::Idle | RecordingsActivity::ConfirmingClear => {
                 let mut summary = format_count(state.entries.len(), "recording", "recordings");
@@ -471,7 +468,7 @@ fn show_toolbar(
                         state.skipped_incomplete
                     );
                 }
-                ui.label(RichText::new(summary).small().color(StudioTheme::MUTED));
+                ui.label(RichText::new(summary).small().color(colors.muted));
             }
         }
         ui.with_layout(slot_rtl(), |ui| {
@@ -483,9 +480,9 @@ fn show_toolbar(
                 .add_enabled(
                     can_clear,
                     Button::new(RichText::new("Clear all...").small().color(if can_clear {
-                        StudioTheme::DANGER
+                        colors.danger
                     } else {
-                        StudioTheme::MUTED
+                        colors.muted
                     })),
                 )
                 .on_hover_text("Permanently delete all saved recording files from disk")
@@ -504,6 +501,7 @@ fn show_clear_confirmation(
     app_home: &AppHome,
     player: &mut AudioPlayer,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     if state.activity != RecordingsActivity::ConfirmingClear {
         return;
     }
@@ -520,16 +518,12 @@ fn show_clear_confirmation(
             ))
             .small()
             .strong()
-            .color(StudioTheme::WARNING),
+            .color(colors.warning),
         );
         if ui
             .add(
-                Button::new(
-                    RichText::new("Confirm delete all")
-                        .small()
-                        .color(StudioTheme::BG),
-                )
-                .fill(StudioTheme::DANGER),
+                Button::new(RichText::new("Confirm delete all").small().color(colors.bg))
+                    .fill(colors.danger),
             )
             .clicked()
         {
@@ -545,6 +539,7 @@ fn show_clear_confirmation(
 }
 
 fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut AudioPlayer) {
+    let colors = StudioTheme::for_ui(ui);
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
@@ -571,14 +566,14 @@ fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut A
                     ui.monospace(
                         RichText::new(short_id(entry.id))
                             .small()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     );
                 });
                 row.col(|ui| {
                     ui.monospace(
                         RichText::new(format_modified(entry.modified))
                             .small()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     );
                 });
                 row.col(|ui| {
@@ -591,7 +586,7 @@ fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut A
                     ui.monospace(
                         RichText::new(entry.path.display().to_string())
                             .small()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     );
                 });
                 row.col(|ui| {

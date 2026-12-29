@@ -3,6 +3,7 @@ use crate::cli::output::CliOutput;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::ui_egui::headless;
+use crate::ui_egui::headless::PreviewTheme;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
@@ -30,6 +31,11 @@ pub struct GuiArgs {
     /// Write synthetic multi-scale PNGs to a folder. Requires --headless.
     #[facet(args::named)]
     pub screenshots: Option<String>,
+
+    /// Synthetic appearance (light, dark, system-light, system-dark). Requires --headless --screenshots.
+    #[facet(args::named)]
+    #[arbitrary(default)]
+    pub preview_theme: Option<PreviewTheme>,
 }
 
 impl GuiArgs {
@@ -48,6 +54,10 @@ impl GuiArgs {
         cache_home: &CacheHome,
         cancellation: &CancellationScope,
     ) -> Result<CliOutput> {
+        eyre::ensure!(
+            self.preview_theme.is_none() || (self.headless && self.screenshots.is_some()),
+            "--preview-theme requires --headless --screenshots"
+        );
         if self.headless {
             eyre::ensure!(!self.legacy_vulkan, "--headless requires the egui Studio");
             if let Some(folder) = self.screenshots {
@@ -56,7 +66,10 @@ impl GuiArgs {
                     "Choose a screenshot output folder"
                 );
                 return Ok(CliOutput::facet(
-                    headless::screenshots(std::path::Path::new(&folder))?,
+                    headless::screenshots(
+                        std::path::Path::new(&folder),
+                        self.preview_theme.unwrap_or_default(),
+                    )?,
                     None,
                 ));
             }

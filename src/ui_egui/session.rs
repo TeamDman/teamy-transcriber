@@ -1725,6 +1725,7 @@ pub struct SessionSettings {
     pub transcript_directory: TranscriptDirectory,
     pub chunk_ms: MicrophoneChunkMilliseconds,
     pub minimize_to_tray: bool,
+    pub theme: super::theme::StudioThemePreference,
     pub listen_only_in_overlay: bool,
     pub model_idle_unload_minutes: u32,
 }
@@ -1768,6 +1769,7 @@ impl Default for SessionSettings {
             transcript_directory: TranscriptDirectory::default(),
             chunk_ms: MicrophoneChunkMilliseconds::default(),
             minimize_to_tray: super::studio_settings::DEFAULT_MINIMIZE_TO_TRAY,
+            theme: super::theme::StudioThemePreference::default(),
             listen_only_in_overlay: false,
             model_idle_unload_minutes: DEFAULT_MODEL_IDLE_UNLOAD_MINUTES,
         }

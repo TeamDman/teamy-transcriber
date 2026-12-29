@@ -38,6 +38,7 @@ pub fn show(
     state: &mut CommandPaletteState,
     command_context: &StudioCommandContext,
 ) -> Option<StudioCommand> {
+    let colors = StudioTheme::for_theme(ctx.theme());
     if !state.is_open() {
         return None;
     }
@@ -87,8 +88,8 @@ pub fn show(
         .anchor(Align2::CENTER_TOP, vec2(0.0, 56.0))
         .show(ctx, |ui| {
             Frame::new()
-                .fill(StudioTheme::PANEL)
-                .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+                .fill(colors.panel)
+                .stroke(Stroke::new(1.0, colors.border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
@@ -129,7 +130,7 @@ pub fn show(
                         ui.label(
                             RichText::new("Up/Down navigate · Enter run · Esc close")
                                 .small()
-                                .color(StudioTheme::MUTED),
+                                .color(colors.muted),
                         );
                     });
                 });
@@ -149,6 +150,7 @@ fn show_command_list(
     max_list_height: f32,
     executed: &mut Option<StudioCommand>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     ScrollArea::vertical()
         .id_salt("studio-command-palette-list")
         .max_height(max_list_height)
@@ -156,7 +158,7 @@ fn show_command_list(
         .show(ui, |ui| {
             if matches.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("No matching commands").color(StudioTheme::MUTED));
+                ui.label(RichText::new("No matching commands").color(colors.muted));
                 ui.add_space(6.0);
                 return;
             }
@@ -183,9 +185,10 @@ fn show_command_row(
     selected: bool,
     on_hover: impl FnOnce(),
 ) -> bool {
+    let colors = StudioTheme::for_ui(ui);
     let enabled = command.is_enabled(command_context);
     let row_fill = if selected {
-        StudioTheme::ACCENT_DIM
+        colors.selection
     } else {
         Color32::TRANSPARENT
     };
@@ -193,36 +196,30 @@ fn show_command_row(
         .fill(row_fill)
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 5));
-    let inner =
-        row_frame.show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(command.category()).small().monospace().color(
-                    if selected {
-                        StudioTheme::TEXT
+    let inner = row_frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(command.category())
+                    .small()
+                    .monospace()
+                    .color(if selected { colors.text } else { colors.muted }),
+            );
+            let label_color = if enabled { colors.text } else { colors.muted };
+            ui.label(RichText::new(command.label()).color(label_color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(reason) = command.disabled_reason(command_context) {
+                    ui.label(RichText::new(reason).small().color(colors.muted));
+                } else if let Some(badge) = command.status_badge(command_context) {
+                    ui.label(RichText::new(badge).small().strong().color(if selected {
+                        colors.text
                     } else {
-                        StudioTheme::MUTED
-                    },
-                ));
-                let label_color = if enabled {
-                    StudioTheme::TEXT
-                } else {
-                    StudioTheme::MUTED
-                };
-                ui.label(RichText::new(command.label()).color(label_color));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(reason) = command.disabled_reason(command_context) {
-                        ui.label(RichText::new(reason).small().color(StudioTheme::MUTED));
-                    } else if let Some(badge) = command.status_badge(command_context) {
-                        ui.label(RichText::new(badge).small().strong().color(if selected {
-                            StudioTheme::TEXT
-                        } else {
-                            StudioTheme::ACCENT
-                        }));
-                    }
-                });
+                        colors.accent
+                    }));
+                }
             });
         });
+    });
     let response = inner.response.interact(Sense::click());
     if response.hovered() {
         on_hover();

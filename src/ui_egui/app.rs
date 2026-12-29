@@ -258,6 +258,7 @@ impl StudioApp {
             }
         };
         saved_studio_settings.apply_to(&mut settings);
+        settings.theme.activate(&cc.egui_ctx);
         let daemon = StudioDaemonBridge::start_or_attach(
             &app_home,
             &cache_home,
@@ -663,6 +664,17 @@ impl StudioApp {
         }
     }
 
+    fn schedule_repaint(&self, ctx: &Context) {
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        let main_visible = !minimized && !self.hidden_to_tray;
+        if main_visible && (self.has_visible_live_waveform() || self.rail_state.is_animating()) {
+            ctx.request_repaint();
+        } else {
+            let busy = self.session.is_running() || self.player.is_playing();
+            ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 250 }));
+        }
+    }
+
     fn has_visible_live_waveform(&self) -> bool {
         self.session.is_running()
             && self.session.lock().session == SessionStatus::Live
@@ -937,8 +949,9 @@ fn spawn_dot_request_watcher(
 }
 
 fn studio_header(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let colors = StudioTheme::for_ui(ui);
     let inner = Frame::new()
-        .fill(StudioTheme::PANEL)
+        .fill(colors.panel)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -948,7 +961,7 @@ fn studio_header(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     ui.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, StudioTheme::BORDER),
+        Stroke::new(1.0, colors.border),
     );
 }
 impl eframe::App for StudioApp {
@@ -976,7 +989,9 @@ impl eframe::App for StudioApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let colors = StudioTheme::for_ui(ui);
         let ctx = ui.ctx().clone();
+        let previous_theme = self.settings.theme;
         if std::mem::take(&mut self.pending_initial_maximize) {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
@@ -1056,7 +1071,7 @@ impl eframe::App for StudioApp {
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(StudioTheme::PANEL)
+                    .fill(colors.panel)
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ui, |ui| {
@@ -1075,14 +1090,13 @@ impl eframe::App for StudioApp {
             self.execute_command(command, &ctx);
         }
 
-        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
-        let main_visible = !minimized && !self.hidden_to_tray;
-        if main_visible && (self.has_visible_live_waveform() || self.rail_state.is_animating()) {
-            ctx.request_repaint();
-        } else {
-            let busy = self.session.is_running() || self.player.is_playing();
-            ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 250 }));
+        // Complete the current frame with its original style. The next root
+        // and child passes start with the user's new egui theme preference.
+        if self.settings.theme != previous_theme {
+            self.settings.theme.activate(&ctx);
         }
+
+        self.schedule_repaint(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -26,6 +26,7 @@ pub fn show(
     diagnostics: &DiagnosticsInfo,
     studio: &Arc<Mutex<StudioData>>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal(|ui| {
         if ui.button("Refresh devices").clicked() {
             *devices = DeviceInventory::refresh();
@@ -80,14 +81,15 @@ pub fn show(
         });
         if let Some(error) = &devices.error {
             ui.add_space(6.0);
-            ui.colored_label(StudioTheme::DANGER, error);
+            ui.colored_label(colors.danger, error);
         }
     });
 }
 
 fn device_list(ui: &mut Ui, devices: &[InputDevice], show_ids: bool, empty: &str) {
+    let colors = StudioTheme::for_ui(ui);
     if devices.is_empty() {
-        ui.label(RichText::new(empty).color(StudioTheme::MUTED));
+        ui.label(RichText::new(empty).color(colors.muted));
         return;
     }
     for device in devices {
@@ -97,7 +99,7 @@ fn device_list(ui: &mut Ui, devices: &[InputDevice], show_ids: bool, empty: &str
                     RichText::new("Default")
                         .small()
                         .strong()
-                        .color(StudioTheme::ACCENT),
+                        .color(colors.accent),
                 );
             }
             ui.strong(&device.name);
@@ -105,21 +107,21 @@ fn device_list(ui: &mut Ui, devices: &[InputDevice], show_ids: bool, empty: &str
                 ui.label(
                     RichText::new(format!("{rate} Hz"))
                         .small()
-                        .color(StudioTheme::MUTED),
+                        .color(colors.muted),
                 );
             }
             if let Some(channels) = device.channels {
                 ui.label(
                     RichText::new(format!("{channels} ch"))
                         .small()
-                        .color(StudioTheme::MUTED),
+                        .color(colors.muted),
                 );
             }
             if show_ids {
                 ui.monospace(
                     RichText::new(device.id.as_deref().unwrap_or("<none>"))
                         .small()
-                        .color(StudioTheme::MUTED),
+                        .color(colors.muted),
                 );
             }
         });
@@ -127,13 +129,14 @@ fn device_list(ui: &mut Ui, devices: &[InputDevice], show_ids: bool, empty: &str
 }
 
 fn model_row(ui: &mut Ui, name: &str, path: &Result<std::path::PathBuf, String>) {
+    let colors = StudioTheme::for_ui(ui);
     match path {
         Ok(path) => {
             ui.label(format!("{name}:"));
             ui.monospace(path.display().to_string());
         }
         Err(error) => {
-            ui.colored_label(StudioTheme::DANGER, format!("{name}: {error}"));
+            ui.colored_label(colors.danger, format!("{name}: {error}"));
         }
     }
 }

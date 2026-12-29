@@ -169,6 +169,7 @@ impl HistoryView {
         actions: &mut ControlBarState,
         active: Option<&Path>,
     ) {
+        let colors = Theme::for_ui(ui);
         let Some(root) = self.folder.clone() else {
             ui.heading("History");
             ui.label("Regular History is unavailable. In Private mode use the Private library in Recordings.");
@@ -214,16 +215,16 @@ impl HistoryView {
             egui::Label::new(
                 RichText::new(root.path.display().to_string())
                     .small()
-                    .color(Theme::MUTED),
+                    .color(colors.muted),
             )
             .truncate(),
         )
         .on_hover_text(root.path.display().to_string());
         if !self.error.is_empty() {
-            ui.colored_label(Theme::DANGER, &self.error);
+            ui.colored_label(colors.danger, &self.error);
         }
         if !self.notice.is_empty() {
-            ui.colored_label(Theme::SUCCESS, &self.notice);
+            ui.colored_label(colors.success, &self.notice);
         }
         ui.separator();
         let space = ui.available_size();
@@ -247,6 +248,7 @@ impl HistoryView {
     }
 
     fn inventory(&mut self, ui: &mut Ui, active: Option<&Path>) {
+        let colors = Theme::for_ui(ui);
         let query = self.search.to_lowercase();
         let matches: Vec<_> = self
             .entries
@@ -287,22 +289,22 @@ impl HistoryView {
                         rect,
                         5.0,
                         if selected {
-                            Theme::ACCENT_DIM
+                            colors.selection
                         } else if response.hovered() {
-                            Theme::BORDER
+                            colors.hover
                         } else {
-                            Theme::PANEL_ALT
+                            colors.panel_alt
                         },
                     );
-                    let fg = if selected { Theme::TEXT } else { Theme::MUTED };
+                    let fg = if selected { colors.text } else { colors.muted };
                     let state_color = if selected {
-                        Theme::TEXT
+                        colors.text
                     } else {
                         match label {
-                            "Unconfirmed" | "Incomplete" | "Unavailable" => Theme::WARNING,
-                            "Closed" | "Recording" => Theme::SUCCESS,
-                            "Appendix" => Theme::ACCENT,
-                            _ => Theme::MUTED,
+                            "Unconfirmed" | "Incomplete" | "Unavailable" => colors.warning,
+                            "Closed" | "Recording" => colors.success,
+                            "Appendix" => colors.accent,
+                            _ => colors.muted,
                         }
                     };
                     painter.text(
@@ -310,7 +312,7 @@ impl HistoryView {
                         egui::Align2::LEFT_TOP,
                         &title,
                         egui::FontId::proportional(14.0),
-                        Theme::TEXT,
+                        colors.text,
                     );
                     painter.text(
                         rect.left_bottom() + vec2(10.0, -6.0),
@@ -376,6 +378,7 @@ impl HistoryView {
     }
 
     fn detail(&mut self, ui: &mut Ui, actions: &mut ControlBarState) {
+        let colors = Theme::for_ui(ui);
         self.show_tabs(ui);
         let Some(p) = &self.preview else {
             ui.add_space(18.0);
@@ -405,10 +408,10 @@ impl HistoryView {
             } else {
                 "Check Journal text for speech saved before the last plain file update. The two versions may differ."
             };
-            ui.colored_label(Theme::WARNING, warning);
+            ui.colored_label(colors.warning, warning);
         }
         for note in &p.warnings {
-            ui.colored_label(Theme::WARNING, note);
+            ui.colored_label(colors.warning, note);
         }
         for (name, path) in [
             ("Plain", &entry.plain),
@@ -449,6 +452,7 @@ impl HistoryView {
     }
 
     fn preview_text(ui: &mut Ui, p: &Preview, section: usize, notice: &mut String) {
+        let colors = Theme::for_ui(ui);
         let entry = &p.entry;
         let body = [&p.text, &p.timeline, &p.journal, &p.typed, &p.recovered][section];
         if body.is_empty() {
@@ -473,7 +477,7 @@ impl HistoryView {
         });
         ui.add_space(5.0);
         egui::Frame::new()
-            .fill(Theme::BG)
+            .fill(colors.bg)
             .inner_margin(12.0)
             .corner_radius(5.0)
             .show(ui, |ui| {
@@ -489,7 +493,7 @@ impl HistoryView {
                                 .and_then(|s| s.strip_suffix("Appendix (typed)\n"))
                         {
                             if !speech.is_empty() {
-                                ui.colored_label(Theme::MUTED, "Dictation");
+                                ui.colored_label(colors.muted, "Dictation");
                                 let speech_end = speech.floor_char_boundary(64 * 1024);
                                 ui.add(
                                     egui::Label::new(
@@ -502,7 +506,7 @@ impl HistoryView {
                                 ui.separator();
                                 ui.add_space(5.0);
                             }
-                            ui.colored_label(Theme::ACCENT, "Appendix (typed)");
+                            ui.colored_label(colors.accent, "Appendix (typed)");
                             ui.add(
                                 egui::Label::new(RichText::new(&p.typed).size(15.0))
                                     .selectable(true)

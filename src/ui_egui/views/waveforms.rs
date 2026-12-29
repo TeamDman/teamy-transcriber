@@ -132,6 +132,7 @@ struct WaveformSnapshot {
 }
 
 fn show_device_line(ui: &mut Ui, snapshot: &WaveformSnapshot, state: &mut WaveformsViewState) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         if let Some(device) = &snapshot.device {
             ui.label(
@@ -140,13 +141,13 @@ fn show_device_line(ui: &mut Ui, snapshot: &WaveformSnapshot, state: &mut Wavefo
                     device.name, device.sample_rate_hz, device.channels, device.format_label
                 ))
                 .small()
-                .color(StudioTheme::MUTED),
+                .color(colors.muted),
             );
         } else {
             ui.label(
                 RichText::new("No device connected")
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
         }
         ui.separator();
@@ -176,10 +177,11 @@ pub(crate) fn paint_waveform_canvas(
     levels: &[LevelSample],
     options: WaveformCanvasOptions<'_>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let width = ui.available_width().max(120.0);
     let (response, painter) =
         ui.allocate_painter(eframe::egui::vec2(width, options.height), Sense::hover());
-    painter.rect_filled(response.rect, 4.0, StudioTheme::BG);
+    painter.rect_filled(response.rect, 4.0, colors.bg);
     paint_waveform(
         &painter,
         response.rect,
@@ -191,6 +193,7 @@ pub(crate) fn paint_waveform_canvas(
 }
 
 fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         let latest = snapshot.levels.last();
         let peak = latest.map_or(-96.0, |sample| sample.peak_dbfs);
@@ -198,24 +201,20 @@ fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
         ui.add(
             ProgressBar::new(dbfs_fraction(peak))
                 .desired_width(180.0)
-                .fill(StudioTheme::level_color(peak))
+                .fill(colors.level_color(peak))
                 .text(RichText::new(format_dbfs("Peak", peak)).monospace().small()),
         );
         ui.add(
             ProgressBar::new(dbfs_fraction(rms))
                 .desired_width(180.0)
-                .fill(StudioTheme::ACCENT)
+                .fill(colors.accent)
                 .text(RichText::new(format_dbfs("RMS", rms)).monospace().small()),
         );
         fixed_slot(ui, WAVEFORMS_VAD_SLOT_WIDTH, 20.0, slot_ltr(), |ui| {
             let vad_text = format_vad_compact(snapshot.speech_active, snapshot.vad_probability);
-            ui.label(
-                RichText::new(vad_text)
-                    .monospace()
-                    .small()
-                    .strong()
-                    .color(probability_color(snapshot.vad_probability.unwrap_or(0.0))),
-            );
+            ui.label(RichText::new(vad_text).monospace().small().strong().color(
+                probability_color(colors, snapshot.vad_probability.unwrap_or(0.0)),
+            ));
         });
         fixed_slot(ui, WAVEFORMS_SILENT_SLOT_WIDTH, 20.0, slot_ltr(), |ui| {
             if snapshot.silent_secs >= 3.0 {
@@ -224,7 +223,7 @@ fn show_level_meters(ui: &mut Ui, snapshot: &WaveformSnapshot) {
                         .monospace()
                         .small()
                         .strong()
-                        .color(StudioTheme::DANGER),
+                        .color(colors.danger),
                 );
             }
         });
@@ -236,10 +235,11 @@ fn show_window_table(
     windows: &[(DateTime<Utc>, AudioWindowEntry)],
     player: &mut AudioPlayer,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     if windows.is_empty() {
         ui.label(
             RichText::new("No saved windows yet. Start a session to capture audio.")
-                .color(StudioTheme::MUTED),
+                .color(colors.muted),
         );
         return;
     }
@@ -272,7 +272,7 @@ fn show_window_table(
                     ui.monospace(
                         RichText::new(at.format("%H:%M:%S").to_string())
                             .small()
-                            .color(StudioTheme::MUTED),
+                            .color(colors.muted),
                     );
                 });
                 row.col(|ui| {
@@ -303,31 +303,33 @@ fn show_window_table(
 }
 
 fn show_window_status(ui: &mut Ui, status: &AudioWindowStatus) {
+    let colors = StudioTheme::for_ui(ui);
     match status {
         AudioWindowStatus::Queued => {
-            pill(ui, "Queued", StudioTheme::WARNING);
+            pill(ui, "Queued", colors.warning);
         }
         AudioWindowStatus::Transcribing => {
-            pill(ui, "Transcribing", StudioTheme::ACCENT);
+            pill(ui, "Transcribing", colors.accent);
         }
         AudioWindowStatus::Done => {
-            ui.label(RichText::new("Done").small().color(StudioTheme::MUTED));
+            ui.label(RichText::new("Done").small().color(colors.muted));
         }
         AudioWindowStatus::Failed(error) => {
-            pill(ui, "Failed", StudioTheme::DANGER).on_hover_text(error);
+            pill(ui, "Failed", colors.danger).on_hover_text(error);
         }
     }
 }
 
 fn queue_summary_row(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
+    let colors = StudioTheme::for_ui(ui);
     let backlog_color = if queue.draining {
-        StudioTheme::WARNING
+        colors.warning
     } else if queue.unprocessed_audio_secs >= 5.0 || queue.queued_windows >= 3 {
-        StudioTheme::DANGER
+        colors.danger
     } else if queue.unprocessed_audio_secs > 0.0 || queue.queued_windows > 0 {
-        StudioTheme::WARNING
+        colors.warning
     } else {
-        StudioTheme::MUTED
+        colors.muted
     };
     ui.horizontal_wrapped(|ui| {
         fixed_slot(ui, 152.0, 20.0, slot_ltr(), |ui| {
@@ -351,7 +353,7 @@ fn queue_summary_row(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
                 RichText::new(format!("Capture lag {:5.2}s", queue.queued_capture_secs))
                     .monospace()
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
         });
         fixed_slot(ui, 140.0, 20.0, slot_ltr(), |ui| {
@@ -361,7 +363,7 @@ fn queue_summary_row(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
                         .monospace()
                         .small()
                         .strong()
-                        .color(StudioTheme::WARNING),
+                        .color(colors.warning),
                 );
             } else if silent_secs >= 3.0 {
                 ui.label(
@@ -369,7 +371,7 @@ fn queue_summary_row(ui: &mut Ui, queue: QueueStatus, silent_secs: f32) {
                         .monospace()
                         .small()
                         .strong()
-                        .color(StudioTheme::DANGER),
+                        .color(colors.danger),
                 );
             }
         });
@@ -394,6 +396,7 @@ fn paint_waveform(
     options: WaveformCanvasOptions<'_>,
     now: Instant,
 ) {
+    let colors = StudioTheme::for_theme(painter.ctx().theme());
     let center = rect.center().y;
     let half = rect.height() * 0.42;
     painter.line_segment(
@@ -401,7 +404,7 @@ fn paint_waveform(
             Pos2::new(rect.left(), center),
             Pos2::new(rect.right(), center),
         ],
-        Stroke::new(1.0, StudioTheme::BORDER),
+        Stroke::new(1.0, colors.border),
     );
     if let Some(viewport) = WaveformViewport::from_clock(
         rect.left(),
@@ -414,8 +417,8 @@ fn paint_waveform(
     ) {
         let clipped = painter.with_clip_rect(rect);
         let runs = viewport.envelope_runs(bins, 40.0);
-        let fill_color = StudioTheme::WAVE.gamma_multiply(0.30);
-        let outline_stroke = Stroke::new(1.25, StudioTheme::WAVE);
+        let fill_color = colors.wave.gamma_multiply(0.30);
+        let outline_stroke = Stroke::new(1.25, colors.wave);
 
         for run in runs {
             if run.len() == 1 {
@@ -423,7 +426,7 @@ fn paint_waveform(
                 let amp = (peak * half).clamp(0.0, half);
                 clipped.line_segment(
                     [Pos2::new(x, center - amp), Pos2::new(x, center + amp)],
-                    Stroke::new(1.5, StudioTheme::WAVE),
+                    Stroke::new(1.5, colors.wave),
                 );
                 continue;
             }
@@ -459,7 +462,7 @@ fn paint_waveform(
                 Align2::LEFT_TOP,
                 hint,
                 FontId::proportional(11.0),
-                StudioTheme::MUTED,
+                colors.muted,
             );
         }
     } else if options.show_corner_labels {
@@ -468,7 +471,7 @@ fn paint_waveform(
             Align2::LEFT_TOP,
             "Last 15 s",
             FontId::proportional(11.0),
-            StudioTheme::MUTED,
+            colors.muted,
         );
     }
     if options.show_corner_labels && options.show_vad {
@@ -477,7 +480,7 @@ fn paint_waveform(
             Align2::RIGHT_TOP,
             "Silero VAD",
             FontId::proportional(11.0),
-            StudioTheme::SPEECH,
+            colors.speech,
         );
     }
 }
@@ -489,6 +492,7 @@ fn paint_vad(
     viewport: WaveformViewport,
     show_vad: bool,
 ) {
+    let colors = StudioTheme::for_theme(painter.ctx().theme());
     if !show_vad || levels.len() < 2 {
         return;
     }
@@ -503,7 +507,7 @@ fn paint_vad(
             if run.len() > 1 {
                 painter.add(Shape::line(
                     std::mem::take(&mut run),
-                    Stroke::new(1.5, StudioTheme::SPEECH),
+                    Stroke::new(1.5, colors.speech),
                 ));
             } else {
                 run.clear();
@@ -516,7 +520,7 @@ fn paint_vad(
             if run.len() > 1 {
                 painter.add(Shape::line(
                     std::mem::take(&mut run),
-                    Stroke::new(1.5, StudioTheme::SPEECH),
+                    Stroke::new(1.5, colors.speech),
                 ));
             } else {
                 run.clear();
@@ -534,7 +538,7 @@ fn paint_vad(
             if run.len() > 1 {
                 painter.add(Shape::line(
                     std::mem::take(&mut run),
-                    Stroke::new(1.5, StudioTheme::SPEECH),
+                    Stroke::new(1.5, colors.speech),
                 ));
             } else {
                 run.clear();
@@ -545,19 +549,19 @@ fn paint_vad(
         prev_at = Some(sample.monotonic_at);
     }
     if run.len() > 1 {
-        painter.add(Shape::line(run, Stroke::new(1.5, StudioTheme::SPEECH)));
+        painter.add(Shape::line(run, Stroke::new(1.5, colors.speech)));
     }
 }
 
 /// Color used by the VAD badge for a probability.
 #[must_use]
-pub fn probability_color(probability: f32) -> Color32 {
+pub fn probability_color(colors: &StudioTheme, probability: f32) -> Color32 {
     if probability >= 0.8 {
-        StudioTheme::SPEECH
+        colors.speech
     } else if probability >= 0.5 {
-        StudioTheme::ACCENT
+        colors.accent
     } else {
-        StudioTheme::MUTED
+        colors.muted
     }
 }
 
@@ -574,8 +578,9 @@ mod tests {
 
     #[test]
     fn probability_colors_escalate() {
-        assert_eq!(probability_color(0.1), StudioTheme::MUTED);
-        assert_eq!(probability_color(0.6), StudioTheme::ACCENT);
-        assert_eq!(probability_color(0.9), StudioTheme::SPEECH);
+        let colors = &StudioTheme::DARK;
+        assert_eq!(probability_color(colors, 0.1), colors.muted);
+        assert_eq!(probability_color(colors, 0.6), colors.accent);
+        assert_eq!(probability_color(colors, 0.9), colors.speech);
     }
 }

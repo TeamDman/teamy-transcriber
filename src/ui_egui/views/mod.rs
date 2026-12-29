@@ -33,13 +33,14 @@ pub use studio_views::StudioViews;
 ///
 /// Returns `true` when the playback state changed this frame.
 pub fn playback_controls(ui: &mut Ui, player: &mut AudioPlayer, path: Option<&Path>) -> bool {
+    let colors = StudioTheme::for_ui(ui);
     let snapshot = player.state();
     let playing = path
         .is_some_and(|path| snapshot.playing_path.as_deref() == Some(path) && player.is_playing());
     let (icon, label, color) = if playing {
-        (Icon::Stop, "Stop", StudioTheme::DANGER)
+        (Icon::Stop, "Stop", colors.danger)
     } else {
-        (Icon::Play, "Play", StudioTheme::ACCENT)
+        (Icon::Play, "Play", colors.accent)
     };
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -57,7 +58,7 @@ pub fn playback_controls(ui: &mut Ui, player: &mut AudioPlayer, path: Option<&Pa
             ui.add(
                 ProgressBar::new(fraction)
                     .desired_width(70.0)
-                    .fill(StudioTheme::ACCENT_DIM),
+                    .fill(colors.selection),
             );
         }
     });

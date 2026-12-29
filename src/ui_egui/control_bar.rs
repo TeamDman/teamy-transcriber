@@ -20,6 +20,7 @@ use crate::ui_egui::session::SessionSettings;
 use crate::ui_egui::session::SessionStatus;
 use crate::ui_egui::session::StudioMode;
 use crate::ui_egui::theme::StudioTheme;
+use crate::ui_egui::theme::StudioThemePreference;
 use crate::ui_egui::transcript_directory::TranscriptDirectory;
 use crate::ui_egui::views::fixed_slot;
 use crate::ui_egui::views::format_count;
@@ -105,6 +106,7 @@ pub fn show(
     dot_armed: bool,
     show_dot_settings: impl FnOnce(&mut Ui, &mut SessionSettings, &SessionController),
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let telemetry = ControlTelemetry::read(session);
     show_primary_strip(ui, state, settings, session, palette, &telemetry, dot_armed);
 
@@ -113,22 +115,22 @@ pub fn show(
         show_loading_strip(ui, loading, telemetry.session, telemetry.queued_windows);
     }
     if let Some(notice) = &telemetry.playback_notice {
-        ui.colored_label(StudioTheme::WARNING, notice);
+        ui.colored_label(colors.warning, notice);
     }
     if let Some(error) = &telemetry.last_error {
         ui.add_space(4.0);
-        ui.colored_label(StudioTheme::DANGER, error);
+        ui.colored_label(colors.danger, error);
     } else if let Some(error) = &telemetry.model_failure {
         ui.add_space(4.0);
-        ui.colored_label(StudioTheme::DANGER, "Model error")
+        ui.colored_label(colors.danger, "Model error")
             .on_hover_text(error);
     } else if let Some(notice) = &telemetry.startup_notice {
         ui.add_space(4.0);
-        ui.colored_label(StudioTheme::WARNING, notice);
+        ui.colored_label(colors.warning, notice);
     }
     if let Some(error) = &state.error {
         ui.add_space(4.0);
-        ui.colored_label(StudioTheme::DANGER, error);
+        ui.colored_label(colors.danger, error);
     }
 
     if state.settings_open {
@@ -146,6 +148,7 @@ fn show_primary_strip(
     telemetry: &ControlTelemetry,
     dot_armed: bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         show_transport_button(ui, settings, session, telemetry);
         show_live_status_cue(ui, settings, session, telemetry, dot_armed, state);
@@ -154,8 +157,7 @@ fn show_primary_strip(
         ui.separator();
 
         let settings_button = if state.settings_open {
-            Button::new(RichText::new("Settings").color(StudioTheme::TEXT))
-                .fill(StudioTheme::ACCENT_DIM)
+            Button::new(RichText::new("Settings").color(colors.text)).fill(colors.selection)
         } else {
             Button::new("Settings")
         };
@@ -183,20 +185,21 @@ fn show_transport_button(
     session: &mut SessionController,
     telemetry: &ControlTelemetry,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let running = session.is_running();
     let draining = telemetry.session == SessionStatus::Draining;
     let (icon, label, fill) = if draining {
-        (Icon::Stop, "Draining...", StudioTheme::WARNING)
+        (Icon::Stop, "Draining...", colors.warning)
     } else if running {
-        (Icon::Stop, "Stop", StudioTheme::DANGER)
+        (Icon::Stop, "Stop", colors.danger)
     } else {
-        (Icon::Play, "Start", StudioTheme::SUCCESS)
+        (Icon::Play, "Start", colors.success)
     };
     if icon_label_button(
         ui,
         icon,
         label,
-        StudioTheme::BG,
+        colors.bg,
         Some(fill),
         vec2(TRANSPORT_BUTTON_WIDTH, 24.0),
         !draining,
@@ -219,15 +222,14 @@ fn show_live_status_cue(
     dot_armed: bool,
     state: &mut ControlBarState,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let (dot_color, status_text) = match telemetry.session {
-        SessionStatus::Live if telemetry.speech_active => (StudioTheme::SPEECH, "Speech"),
-        SessionStatus::Live => (StudioTheme::SUCCESS, "Live"),
-        SessionStatus::Starting => (StudioTheme::ACCENT, "Starting"),
-        SessionStatus::Draining => (StudioTheme::WARNING, "Draining"),
-        SessionStatus::Idle if settings.listen_only_in_overlay => {
-            (StudioTheme::MUTED, "Overlay only")
-        }
-        SessionStatus::Idle => (StudioTheme::MUTED, "Idle"),
+        SessionStatus::Live if telemetry.speech_active => (colors.speech, "Speech"),
+        SessionStatus::Live => (colors.success, "Live"),
+        SessionStatus::Starting => (colors.accent, "Starting"),
+        SessionStatus::Draining => (colors.warning, "Draining"),
+        SessionStatus::Idle if settings.listen_only_in_overlay => (colors.muted, "Overlay only"),
+        SessionStatus::Idle => (colors.muted, "Idle"),
     };
 
     let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
@@ -244,14 +246,14 @@ fn show_live_status_cue(
             RichText::new("Private")
                 .small()
                 .strong()
-                .color(StudioTheme::WARNING),
+                .color(colors.warning),
         )
         .on_hover_text("Private mode enabled (isolated local storage)");
     }
 
     if dot_armed
         && ui
-            .small_button(RichText::new("Dot armed").color(StudioTheme::ACCENT))
+            .small_button(RichText::new("Dot armed").color(colors.accent))
             .on_hover_text("Dot sharing is armed. Click to open Settings.")
             .clicked()
     {
@@ -296,24 +298,25 @@ fn show_status_label(ui: &mut Ui, text: &str, color: eframe::egui::Color32) {
 }
 
 fn show_mini_level_meter(ui: &mut Ui, peak_dbfs: Option<f32>, speech_active: bool) {
+    let colors = StudioTheme::for_ui(ui);
     let meter_size = vec2(44.0, 10.0);
     let (rect, response) = ui.allocate_exact_size(meter_size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(3), StudioTheme::BG);
+        painter.rect_filled(rect, CornerRadius::same(3), colors.bg);
         painter.rect_stroke(
             rect,
             CornerRadius::same(3),
-            Stroke::new(1.0, StudioTheme::BORDER),
+            Stroke::new(1.0, colors.border),
             StrokeKind::Inside,
         );
         let dbfs = peak_dbfs.unwrap_or(-96.0);
         let level = ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
         if level > 0.01 {
             let fill_color = if speech_active {
-                StudioTheme::SPEECH
+                colors.speech
             } else {
-                StudioTheme::level_color(dbfs)
+                colors.level_color(dbfs)
             };
             let inner = rect.shrink(1.5);
             let fill_rect = Rect::from_min_max(
@@ -335,23 +338,20 @@ fn show_active_transcript_actions(
     session: &SessionController,
     telemetry: &ControlTelemetry,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let plain = telemetry.active_plain_transcript.as_ref();
     let detailed = telemetry.active_detailed_transcript.as_ref();
     let has_plain = plain.is_some();
     let copied = state.recently_copied_plain_path();
 
     let copy_label = if copied { "Copied" } else { "Copy plain path" };
-    let copy_fg = if copied {
-        StudioTheme::SUCCESS
-    } else {
-        StudioTheme::TEXT
-    };
+    let copy_fg = if copied { colors.success } else { colors.text };
     let copy_response = icon_label_button(
         ui,
         Icon::Copy,
         copy_label,
         copy_fg,
-        Some(StudioTheme::PANEL_ALT),
+        Some(colors.panel_alt),
         vec2(108.0, 22.0),
         has_plain,
     );
@@ -392,6 +392,7 @@ fn show_transcript_more_menu(
     plain: Option<&PathBuf>,
     detailed: Option<&PathBuf>,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     let has_plain = plain.is_some();
     let has_detailed = detailed.is_some();
     icon_menu_button(
@@ -399,7 +400,7 @@ fn show_transcript_more_menu(
         Icon::MoreHorizontal,
         22.0,
         13.0,
-        StudioTheme::MUTED,
+        colors.muted,
         "More transcript file actions (detailed .ndjson, copy paths, open folder)",
         |ui| {
             if ui
@@ -467,23 +468,27 @@ fn show_settings_drawer(
     show_dot_settings: impl FnOnce(&mut Ui, &mut SessionSettings, &SessionController),
 ) {
     let running = session.is_running();
+    settings_frame(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        show_audio_settings_row(ui, settings, devices, session, running);
+        ui.add_space(4.0);
+        show_session_settings_row(ui, settings, running);
+        ui.add_space(4.0);
+        show_storage_settings_row(ui, state, settings, session, running);
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        show_dot_settings(ui, settings, session);
+    });
+}
+
+pub(super) fn settings_frame(ui: &Ui) -> Frame {
+    let colors = StudioTheme::for_ui(ui);
     Frame::new()
-        .fill(StudioTheme::PANEL_ALT)
-        .stroke(Stroke::new(1.0, StudioTheme::BORDER))
+        .fill(colors.panel_alt)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            show_audio_settings_row(ui, settings, devices, session, running);
-            ui.add_space(4.0);
-            show_session_settings_row(ui, settings, running);
-            ui.add_space(4.0);
-            show_storage_settings_row(ui, state, settings, session, running);
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-            show_dot_settings(ui, settings, session);
-        });
 }
 
 fn show_audio_settings_row(
@@ -493,6 +498,7 @@ fn show_audio_settings_row(
     session: &SessionController,
     running: bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         let previous = (settings.computer_audio, settings.playback.clone());
         show_device_selectors(ui, settings, devices);
@@ -502,17 +508,13 @@ fn show_audio_settings_row(
         if settings.computer_audio {
             ui.separator();
             ui.add_enabled_ui(!running, |ui| {
-                ui.label(RichText::new("Mic label").small().color(StudioTheme::MUTED));
+                ui.label(RichText::new("Mic label").small().color(colors.muted));
                 ui.add(
                     TextEdit::singleline(&mut settings.mic_label)
                         .hint_text("Mic")
                         .desired_width(84.0),
                 );
-                ui.label(
-                    RichText::new("System label")
-                        .small()
-                        .color(StudioTheme::MUTED),
-                );
+                ui.label(RichText::new("System label").small().color(colors.muted));
                 ui.add(
                     TextEdit::singleline(&mut settings.system_label)
                         .hint_text("System")
@@ -523,12 +525,34 @@ fn show_audio_settings_row(
     });
 }
 
-fn show_session_settings_row(ui: &mut Ui, settings: &mut SessionSettings, running: bool) {
+pub(super) fn show_session_settings_row(
+    ui: &mut Ui,
+    settings: &mut SessionSettings,
+    running: bool,
+) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Theme").small().color(colors.muted));
+        let theme_label = match (settings.theme, ui.visuals().dark_mode) {
+            (StudioThemePreference::System, true) => "System (dark)",
+            (StudioThemePreference::System, false) => "System (light)",
+            (choice, _) => choice.label(),
+        };
+        ComboBox::from_id_salt("studio-theme")
+            .width(112.0)
+            .selected_text(theme_label)
+            .show_ui(ui, |ui| {
+                for choice in StudioThemePreference::ALL {
+                    ui.selectable_value(&mut settings.theme, choice, choice.label());
+                }
+            })
+            .response
+            .on_hover_text("Follow the system appearance or use a fixed theme in Studio.");
+        ui.separator();
         ui.label(
             RichText::new("Output mode")
                 .small()
-                .color(StudioTheme::MUTED),
+                .color(colors.muted),
         );
         ComboBox::from_id_salt("studio-mode")
             .width(146.0)
@@ -539,7 +563,7 @@ fn show_session_settings_row(ui: &mut Ui, settings: &mut SessionSettings, runnin
                 }
             });
         ui.add_enabled_ui(!running, |ui| {
-            ui.label(RichText::new("Chunk").small().color(StudioTheme::MUTED));
+            ui.label(RichText::new("Chunk").small().color(colors.muted));
             ComboBox::from_id_salt("studio-chunk")
                 .width(84.0)
                 .selected_text(format!("{} ms", settings.chunk_ms.get()))
@@ -562,7 +586,7 @@ fn show_session_settings_row(ui: &mut Ui, settings: &mut SessionSettings, runnin
             .on_hover_text(
                 "The microphone opens only while the dictation overlay is active. Models stay warm for the idle cooldown.",
             );
-        ui.label(RichText::new("Cooldown").small().color(StudioTheme::MUTED));
+        ui.label(RichText::new("Cooldown").small().color(colors.muted));
         ComboBox::from_id_salt("studio-model-cooldown")
             .width(68.0)
             .selected_text(cooldown_label(settings.model_idle_unload_minutes))
@@ -594,6 +618,7 @@ fn show_storage_settings_row(
     session: &SessionController,
     running: bool,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!running, |ui| {
             ui.checkbox(&mut settings.keep_recording, "Keep recordings")
@@ -610,7 +635,7 @@ fn show_storage_settings_row(
             ui.label(
                 RichText::new("Transcript folder")
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
             if settings.private {
                 ui.label("private/transcripts");
@@ -655,11 +680,8 @@ fn show_device_selectors(
     settings: &mut SessionSettings,
     devices: &mut DeviceInventory,
 ) {
-    ui.label(
-        RichText::new("Microphone")
-            .small()
-            .color(StudioTheme::MUTED),
-    );
+    let colors = StudioTheme::for_ui(ui);
+    ui.label(RichText::new("Microphone").small().color(colors.muted));
     ComboBox::from_id_salt("studio-mic")
         .width(184.0)
         .selected_text(devices.microphone_name(settings.microphone.as_deref()))
@@ -676,7 +698,7 @@ fn show_device_selectors(
         Icon::Refresh,
         24.0,
         14.0,
-        StudioTheme::MUTED,
+        colors.muted,
         false,
         "Refresh audio devices",
     )
@@ -715,6 +737,7 @@ fn idle_timeout(settings: &SessionSettings) -> Option<Duration> {
 }
 
 fn show_model_residency(ui: &mut Ui, settings: &SessionSettings, session: &mut SessionController) {
+    let colors = StudioTheme::for_ui(ui);
     if session.is_running() || !session.models_loaded() {
         return;
     }
@@ -728,7 +751,7 @@ fn show_model_residency(ui: &mut Ui, settings: &SessionSettings, session: &mut S
                 format!("Models warm ({minutes}m)")
             },
         );
-        ui.label(RichText::new(label).small().color(StudioTheme::MUTED));
+        ui.label(RichText::new(label).small().color(colors.muted));
         if ui
             .small_button("Unload")
             .on_hover_text("Free model memory now")
@@ -745,6 +768,7 @@ fn show_loading_strip(
     session: SessionStatus,
     queued_windows: usize,
 ) {
+    let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         fixed_slot(
             ui,
@@ -757,19 +781,19 @@ fn show_loading_strip(
                         .monospace()
                         .small()
                         .strong()
-                        .color(StudioTheme::ACCENT),
+                        .color(colors.accent),
                 );
             },
         );
         ui.add(
             ProgressBar::new(loading.fraction())
                 .desired_width(160.0)
-                .fill(StudioTheme::ACCENT),
+                .fill(colors.accent),
         );
         ui.label(
             RichText::new(&loading.stage_label)
                 .small()
-                .color(StudioTheme::TEXT),
+                .color(colors.text),
         );
         if queued_windows > 0 {
             ui.label(
@@ -778,13 +802,13 @@ fn show_loading_strip(
                     format_count(queued_windows, "utterance", "utterances")
                 ))
                 .small()
-                .color(StudioTheme::ACCENT),
+                .color(colors.accent),
             );
         } else if session == SessionStatus::Live {
             ui.label(
                 RichText::new("· early speech is buffered")
                     .small()
-                    .color(StudioTheme::MUTED),
+                    .color(colors.muted),
             );
         }
     });
@@ -805,10 +829,11 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         StudioTheme::apply(&ctx);
         let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let colors = StudioTheme::for_ui(ui);
             let positions = ["Live", "Speech"].map(|label| {
                 ui.horizontal_wrapped(|ui| {
                     let start = ui.cursor().min;
-                    show_status_label(ui, label, StudioTheme::SUCCESS);
+                    show_status_label(ui, label, colors.success);
                     let next = ui.label("Next control").rect.min;
                     next - start
                 })

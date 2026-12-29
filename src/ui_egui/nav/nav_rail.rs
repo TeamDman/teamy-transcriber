@@ -31,13 +31,10 @@ const ICON_SIZE: f32 = 16.0;
 
 /// Reserve the fixed collapsed rail strip in the main layout so content never shifts.
 pub fn reserve_rail_strip(ui: &mut Ui, active_page: PageKind) -> Rect {
+    let colors = StudioTheme::for_ui(ui);
     let mut rail_rect = Rect::NOTHING;
     eframe::egui::Panel::left("studio-nav")
-        .frame(
-            Frame::new()
-                .fill(StudioTheme::PANEL)
-                .inner_margin(Margin::ZERO),
-        )
+        .frame(Frame::new().fill(colors.panel).inner_margin(Margin::ZERO))
         .show_separator_line(false)
         .resizable(false)
         .exact_size(NavRailState::COLLAPSED_WIDTH)
@@ -149,11 +146,12 @@ fn item_row_rect(rail_rect: Rect, index: usize) -> Rect {
 }
 
 fn paint_rail_surface(painter: &Painter, rect: Rect) {
-    painter.rect_filled(rect, 0.0, StudioTheme::PANEL);
+    let colors = StudioTheme::for_theme(painter.ctx().theme());
+    painter.rect_filled(rect, 0.0, colors.panel);
     let border_x = rect.right() - 0.5;
     painter.line_segment(
         [pos2(border_x, rect.top()), pos2(border_x, rect.bottom())],
-        Stroke::new(1.0, StudioTheme::BORDER),
+        Stroke::new(1.0, colors.border),
     );
 }
 
@@ -171,12 +169,13 @@ fn paint_nav_item(
     pressed: bool,
     label_alpha: f32,
 ) {
+    let colors = StudioTheme::for_theme(painter.ctx().theme());
     let bg = if pressed {
-        Some(StudioTheme::ACCENT_DIM.gamma_multiply(0.75))
+        Some(colors.selection.gamma_multiply(0.75))
     } else if active {
-        Some(StudioTheme::PANEL_ALT)
+        Some(colors.panel_alt)
     } else if hovered {
-        Some(StudioTheme::BORDER.gamma_multiply(0.65))
+        Some(colors.hover)
     } else {
         None
     };
@@ -188,15 +187,15 @@ fn paint_nav_item(
             pos2(row_rect.left(), row_rect.top() + 7.0),
             pos2(row_rect.left() + 2.5, row_rect.bottom() - 7.0),
         );
-        painter.rect_filled(indicator, CornerRadius::same(2), StudioTheme::ACCENT);
+        painter.rect_filled(indicator, CornerRadius::same(2), colors.accent);
     }
 
     let icon_tint = if active {
-        StudioTheme::ACCENT
+        colors.accent
     } else if hovered {
-        StudioTheme::TEXT
+        colors.text
     } else {
-        StudioTheme::MUTED
+        colors.muted
     };
     let icon_center_x = rail_left + NavRailState::COLLAPSED_WIDTH * 0.5;
     let icon_rect = Rect::from_center_size(
@@ -207,9 +206,9 @@ fn paint_nav_item(
 
     if label_alpha > 0.02 {
         let base_color = if active || hovered {
-            StudioTheme::TEXT
+            colors.text
         } else {
-            StudioTheme::MUTED
+            colors.muted
         };
         let label_x = rail_left + NavRailState::COLLAPSED_WIDTH - 2.0;
         painter.text(

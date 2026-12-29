@@ -55,6 +55,7 @@ impl PixelRect {
 pub(crate) struct OverlayFrameInput {
     pub phase: OverlayPhase,
     pub hotkey_label: String,
+    pub colors: &'static StudioTheme,
     pub accent_color: Color32,
     pub is_live: bool,
     pub speech_active: bool,
@@ -88,7 +89,7 @@ struct CachedGlyph {
 pub(crate) struct OverlayRenderer {
     font: Option<Font>,
     glyph_cache: HashMap<(char, u16), CachedGlyph>,
-    card_cache_key: Option<(u32, u32, u32, Color32)>,
+    card_cache_key: Option<(u32, u32, u32, Color32, Color32)>,
     card_cache_bgra: Vec<u8>,
 }
 
@@ -168,19 +169,20 @@ impl OverlayRenderer {
         )]
         let card_h = (height as f32) - margin * 2.0;
 
-        let accent_highlight = StudioTheme::lift_for_dark_surface(input.accent_color, 0.22);
+        let accent_highlight = input.accent_color.lerp_to_gamma(input.colors.text, 0.22);
         let border_color = match input.phase {
-            OverlayPhase::Finishing => StudioTheme::WARNING,
-            OverlayPhase::Listening | OverlayPhase::Hidden => {
-                if input.speech_active {
-                    accent_highlight
-                } else {
-                    input.accent_color
-                }
-            }
+            OverlayPhase::Finishing => input.colors.warning,
+            _ if input.speech_active => accent_highlight,
+            _ => input.accent_color,
         };
 
-        let cache_key = (width, height, scale.to_bits(), border_color);
+        let cache_key = (
+            width,
+            height,
+            scale.to_bits(),
+            border_color,
+            input.colors.panel,
+        );
         if self.card_cache_key != Some(cache_key) || self.card_cache_bgra.len() != byte_len {
             self.card_cache_bgra.clear();
             self.card_cache_bgra.resize(byte_len, 0);
@@ -196,7 +198,7 @@ impl OverlayRenderer {
                 card_w,
                 card_h,
                 CARD_CORNER_RADIUS_DP * scale,
-                StudioTheme::PANEL,
+                input.colors.panel,
                 CARD_ALPHA,
                 border_color,
                 1.4 * scale,
@@ -282,7 +284,7 @@ impl OverlayRenderer {
                 width,
                 header_h,
                 5.0 * scale,
-                StudioTheme::PANEL_ALT,
+                input.colors.panel_alt,
                 245,
             );
             let size = 11.5 * scale;
@@ -293,7 +295,7 @@ impl OverlayRenderer {
                 x + offset,
                 header_y + header_h * 0.5 + size * 0.34,
                 size,
-                StudioTheme::lift_for_dark_surface(input.accent_color, 0.22),
+                input.accent_color.lerp_to_gamma(input.colors.text, 0.22),
                 255,
             );
             #[expect(
@@ -347,15 +349,15 @@ impl OverlayRenderer {
             let enabled = input.phase == OverlayPhase::Listening && (i <= 1 || dot_available);
             let w = width * scale;
             let fill = if !enabled {
-                StudioTheme::PANEL_ALT
+                input.colors.panel_alt
             } else if selected {
                 if i == 2 {
-                    StudioTheme::WARNING
+                    input.colors.warning
                 } else {
                     accent_highlight
                 }
             } else {
-                StudioTheme::PANEL_ALT
+                input.colors.panel_alt
             };
             surface.fill_rounded_rect(
                 x,
@@ -364,7 +366,7 @@ impl OverlayRenderer {
                 h,
                 5.0 * scale,
                 fill,
-                if selected { 232 } else { 214 },
+                if selected { 255 } else { 230 },
             );
             let size = 11.5 * scale;
             let offset = (w - self.measure_text(label, size)) * 0.5;
@@ -375,11 +377,11 @@ impl OverlayRenderer {
                 y + h * 0.5 + size * 0.34,
                 size,
                 if !enabled {
-                    StudioTheme::MUTED
+                    input.colors.muted
                 } else if selected {
-                    StudioTheme::BG
+                    input.colors.bg
                 } else {
-                    StudioTheme::TEXT
+                    input.colors.text
                 },
                 255,
             );
@@ -417,15 +419,15 @@ impl OverlayRenderer {
         scale: f32,
     ) -> PixelRect {
         let cy = y + height * 0.5;
-        let accent_label = StudioTheme::lift_for_dark_surface(input.accent_color, 0.26);
+        let accent_label = input.accent_color.lerp_to_gamma(input.colors.text, 0.26);
         let (dot_color, status_label) = match input.phase {
-            OverlayPhase::Finishing => (StudioTheme::WARNING, "Finishing transcription..."),
+            OverlayPhase::Finishing => (input.colors.warning, "Finishing transcription..."),
             OverlayPhase::Listening | OverlayPhase::Hidden => {
                 if input.speech_active {
                     (accent_label, "Listening")
                 } else {
                     (
-                        StudioTheme::lift_for_dark_surface(input.accent_color, 0.14),
+                        input.accent_color.lerp_to_gamma(input.colors.text, 0.14),
                         "Listening",
                     )
                 }
@@ -461,15 +463,15 @@ impl OverlayRenderer {
                 close_size,
                 close_size,
                 4.0 * scale,
-                StudioTheme::PANEL_ALT,
+                input.colors.panel_alt,
                 220,
             );
         }
         let cross_pad = 5.2 * scale;
         let cross_color = if input.close_hovered {
-            StudioTheme::TEXT
+            input.colors.text
         } else {
-            StudioTheme::MUTED
+            input.colors.muted
         };
         surface.draw_line(
             close_x + cross_pad,
@@ -506,8 +508,8 @@ impl OverlayRenderer {
                 hint_x,
                 cy + hint_size * 0.34,
                 hint_size,
-                StudioTheme::MUTED,
-                210,
+                input.colors.muted,
+                255,
             );
         }
 
@@ -549,8 +551,8 @@ impl OverlayRenderer {
                 x,
                 y + size + 2.0 * scale,
                 size,
-                StudioTheme::MUTED,
-                200,
+                input.colors.muted,
+                255,
             );
             return;
         }
@@ -567,11 +569,11 @@ impl OverlayRenderer {
             let is_ipa = raw_line.starts_with("  /") && trimmed.ends_with('/');
             let (font_size, color, line_step) =
                 if input.controls.has_appendix && lines.peek().is_none() {
-                    (12.0 * scale, StudioTheme::ACCENT, 16.0 * scale)
+                    (12.0 * scale, input.colors.accent, 16.0 * scale)
                 } else if is_ipa {
-                    (ipa_size, StudioTheme::MUTED, ipa_size * 1.28)
+                    (ipa_size, input.colors.muted, ipa_size * 1.28)
                 } else {
-                    (words_size, StudioTheme::TEXT, words_size * 1.32)
+                    (words_size, input.colors.text, words_size * 1.32)
                 };
             for wrapped in self.wrap_line(trimmed, font_size, width) {
                 visual_lines.push((wrapped, font_size, color, line_step));
@@ -836,7 +838,7 @@ fn draw_waveform_well(
     scale: f32,
 ) {
     let radius = 6.0 * scale;
-    surface.fill_rounded_rect(x, y, w, h, radius, StudioTheme::BG, WELL_ALPHA);
+    surface.fill_rounded_rect(x, y, w, h, radius, input.colors.bg, WELL_ALPHA);
 
     let mid_y = y + h * 0.5;
     surface.draw_line(
@@ -845,7 +847,7 @@ fn draw_waveform_well(
         x + w - 4.0 * scale,
         mid_y,
         1.0 * scale,
-        StudioTheme::BORDER,
+        input.colors.border,
         130,
     );
 
@@ -867,9 +869,9 @@ fn draw_waveform_well(
     ) {
         let runs = viewport.envelope_runs(&input.waveform_bins, 40.0 * scale);
         let wave_color = if input.speech_active {
-            StudioTheme::lift_for_dark_surface(input.accent_color, 0.24)
+            input.accent_color.lerp_to_gamma(input.colors.text, 0.24)
         } else {
-            StudioTheme::lift_for_dark_surface(input.accent_color, 0.08)
+            input.accent_color.lerp_to_gamma(input.colors.text, 0.08)
         };
         let stroke_width = 1.25 * scale;
         let mut shaped_run: Vec<(f32, f32)> = Vec::new();
@@ -907,12 +909,12 @@ fn draw_waveform_well(
             bar_w,
             bar_h,
             1.0 * scale,
-            StudioTheme::SPEECH,
+            input.colors.speech,
             200,
         );
     }
 
-    surface.stroke_rounded_rect(x, y, w, h, radius, 1.0 * scale, StudioTheme::BORDER, 180);
+    surface.stroke_rounded_rect(x, y, w, h, radius, 1.0 * scale, input.colors.border, 180);
 }
 
 fn point_to_segment_dist_sq(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
@@ -1448,7 +1450,8 @@ mod tests {
         let mut input = OverlayFrameInput {
             phase: OverlayPhase::Listening,
             hotkey_label: "F23".into(),
-            accent_color: StudioTheme::ACCENT,
+            colors: &StudioTheme::DARK,
+            accent_color: StudioTheme::DARK.accent,
             is_live: true,
             speech_active: false,
             vad_probability: None,
@@ -1529,7 +1532,8 @@ mod tests {
         let mut input = OverlayFrameInput {
             phase: OverlayPhase::Listening,
             hotkey_label: "Ctrl+Shift+Alt+F23".into(),
-            accent_color: StudioTheme::ACCENT,
+            colors: &StudioTheme::DARK,
+            accent_color: StudioTheme::DARK.accent,
             is_live: true,
             speech_active: false,
             vad_probability: None,
@@ -1569,7 +1573,8 @@ mod tests {
         let input = OverlayFrameInput {
             phase: OverlayPhase::Listening,
             hotkey_label: "F23".into(),
-            accent_color: StudioTheme::ACCENT,
+            colors: &StudioTheme::DARK,
+            accent_color: StudioTheme::DARK.accent,
             is_live: true,
             speech_active: false,
             vad_probability: None,
@@ -1608,7 +1613,8 @@ mod tests {
             &OverlayFrameInput {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".to_owned(),
-                accent_color: StudioTheme::ACCENT,
+                colors: &StudioTheme::DARK,
+                accent_color: StudioTheme::DARK.accent,
                 is_live: true,
                 speech_active: true,
                 vad_probability: Some(0.92),
@@ -1724,7 +1730,8 @@ mod tests {
             let empty_input = OverlayFrameInput {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".into(),
-                accent_color: StudioTheme::ACCENT,
+                colors: &StudioTheme::DARK,
+                accent_color: StudioTheme::DARK.accent,
                 is_live: true,
                 speech_active: true,
                 vad_probability: None,
@@ -1747,7 +1754,8 @@ mod tests {
                 let input = OverlayFrameInput {
                     phase: OverlayPhase::Listening,
                     hotkey_label: "F23".into(),
-                    accent_color: StudioTheme::ACCENT,
+                    colors: &StudioTheme::DARK,
+                    accent_color: StudioTheme::DARK.accent,
                     is_live: true,
                     speech_active: true,
                     vad_probability: None,
@@ -1799,7 +1807,8 @@ mod tests {
             &OverlayFrameInput {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".into(),
-                accent_color: StudioTheme::ACCENT,
+                colors: &StudioTheme::DARK,
+                accent_color: StudioTheme::DARK.accent,
                 is_live: false,
                 speech_active: false,
                 vad_probability: None,
@@ -1815,7 +1824,8 @@ mod tests {
             &OverlayFrameInput {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".into(),
-                accent_color: StudioTheme::ACCENT,
+                colors: &StudioTheme::DARK,
+                accent_color: StudioTheme::DARK.accent,
                 is_live: false,
                 speech_active: false,
                 vad_probability: None,
@@ -1836,7 +1846,8 @@ mod tests {
             &OverlayFrameInput {
                 phase: OverlayPhase::Listening,
                 hotkey_label: "F23".into(),
-                accent_color: StudioTheme::ACCENT,
+                colors: &StudioTheme::DARK,
+                accent_color: StudioTheme::DARK.accent,
                 is_live: true,
                 speech_active: false,
                 vad_probability: None,
@@ -1862,10 +1873,11 @@ mod tests {
             (OverlayPhase::Finishing, false, 1.5),
             (OverlayPhase::Listening, false, 2.0),
         ] {
-            let input = OverlayFrameInput {
+            let mut input = OverlayFrameInput {
                 phase,
                 hotkey_label: "F23".into(),
-                accent_color: StudioTheme::ACCENT,
+                colors: &StudioTheme::DARK,
+                accent_color: StudioTheme::DARK.accent,
                 is_live: true,
                 speech_active,
                 vad_probability: None,
@@ -1876,6 +1888,17 @@ mod tests {
                 controls: OverlayState::default(),
             };
             let mut fresh = OverlayRenderer::synthetic().unwrap();
+            let dark = cached.render(&input, scale);
+            // Keep the same border color to exercise backdrop invalidation.
+            input.colors = &StudioTheme::LIGHT;
+            let light = cached.render(&input, scale);
+            assert_ne!(dark.bgra, light.bgra);
+            assert_eq!(
+                light.bgra,
+                fresh.render(&input, scale).bgra,
+                "cached backdrop reused a different palette"
+            );
+            input.colors = &StudioTheme::DARK;
             assert_eq!(
                 cached.render(&input, scale).bgra,
                 fresh.render(&input, scale).bgra,

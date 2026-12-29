@@ -12,9 +12,10 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub(super) fn report_storage(ui: &mut Ui, state: &str) {
+    let colors = Theme::for_ui(ui);
     match state {
         "saved" => {
-            ui.colored_label(Theme::SUCCESS, "Saved in History");
+            ui.colored_label(colors.success, "Saved in History");
         }
         "saving" => {
             ui.weak("Saving…");
@@ -22,12 +23,12 @@ pub(super) fn report_storage(ui: &mut Ui, state: &str) {
         }
         "partial" => {
             ui.colored_label(
-                Theme::WARNING,
+                colors.warning,
                 "Typed text saved. Some speech was not recorded.",
             );
         }
         "failed" => {
-            ui.colored_label(Theme::DANGER, "Appendix changes not saved");
+            ui.colored_label(colors.danger, "Appendix changes not saved");
         }
         _ => {}
     }
@@ -48,6 +49,7 @@ impl Editor {
         document: Uuid,
         height: f32,
     ) {
+        let colors = Theme::for_ui(ui);
         let (mut text, status) = {
             let Ok(mut data) = studio.lock() else { return };
             if data.active_document().appendix.id != document {
@@ -69,7 +71,7 @@ impl Editor {
             (data.active_document().appendix.text.clone(), status)
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Appendix").strong().color(Theme::ACCENT));
+            ui.label(RichText::new("Appendix").strong().color(colors.accent));
             ui.weak("Typed · autosaves locally · copy and paste only");
             report_storage(ui, &status.storage);
             if status.storage == "failed" && ui.small_button("Retry save").clicked() {
@@ -99,7 +101,7 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         if let Some(msg) = &self.error {
-            ui.colored_label(Theme::DANGER, msg);
+            ui.colored_label(colors.danger, msg);
         }
     }
 

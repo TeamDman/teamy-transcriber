@@ -214,6 +214,7 @@ mod tests {
                 no_capture: true,
                 headless: false,
                 screenshots: None,
+                preview_theme: None,
             }))
         ));
     }
@@ -228,6 +229,7 @@ mod tests {
                 no_capture: false,
                 headless: false,
                 screenshots: None,
+                preview_theme: None,
             }))
         );
         let cli: Cli = figue::from_slice(&["gui", "--legacy-vulkan"])
@@ -241,6 +243,7 @@ mod tests {
                 no_capture: false,
                 headless: false,
                 screenshots: None,
+                preview_theme: None,
             }))
         );
     }

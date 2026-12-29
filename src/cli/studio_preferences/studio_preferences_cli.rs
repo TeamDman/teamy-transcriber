@@ -1,6 +1,7 @@
 use crate::cli::output::CliOutput;
 use crate::paths::AppHome;
 use crate::ui_egui::studio_settings::StudioSettings;
+use crate::ui_egui::theme::StudioThemePreference;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -27,6 +28,9 @@ impl Switch {
 #[derive(Facet, Arbitrary, Debug, PartialEq, Default)]
 #[facet(rename_all = "kebab-case")]
 pub struct StudioPreferencesArgs {
+    /// Studio appearance (system, light, dark). System follows the OS.
+    #[facet(args::named)]
+    pub theme: Option<StudioThemePreference>,
     /// Minimize the Windows Studio window to the tray (on, off, default).
     #[facet(args::named)]
     #[arbitrary(default)]
@@ -39,18 +43,23 @@ pub struct StudioPreferencesArgs {
 
 #[derive(Facet)]
 struct SavedPreferences {
+    theme: StudioThemePreference,
     minimize_to_tray: bool,
     send_phonemes: bool,
 }
 
 impl StudioPreferencesArgs {
     pub(crate) fn invoke(self, home: &AppHome) -> eyre::Result<CliOutput> {
-        let write = self.minimize_to_tray.is_some() || self.send_phonemes.is_some();
+        let write =
+            self.theme.is_some() || self.minimize_to_tray.is_some() || self.send_phonemes.is_some();
         let _guard = write
             .then(|| StudioSettings::lock_home(home, true))
             .transpose()?;
         let mut saved = StudioSettings::load(home)?;
         let defaults = StudioSettings::default();
+        if let Some(theme) = self.theme {
+            saved.theme = theme;
+        }
         if let Some(value) = self.minimize_to_tray {
             saved.minimize_to_tray = value.resolve(defaults.minimize_to_tray);
         }
@@ -62,6 +71,7 @@ impl StudioPreferencesArgs {
         }
         Ok(CliOutput::facet(
             SavedPreferences {
+                theme: saved.theme,
                 minimize_to_tray: saved.minimize_to_tray,
                 send_phonemes: saved.delivery.send_phonemes,
             },
@@ -80,6 +90,7 @@ fn preferences_preserve_private_settings_and_refuse_live_writes() -> eyre::Resul
     };
     before.save(&home)?;
     let change = || StudioPreferencesArgs {
+        theme: Some(StudioThemePreference::Dark),
         minimize_to_tray: Some(Switch::Off),
         send_phonemes: Some(Switch::On),
     };
@@ -89,8 +100,10 @@ fn preferences_preserve_private_settings_and_refuse_live_writes() -> eyre::Resul
     drop(guard);
     change().invoke(&home)?;
     let saved = StudioSettings::load(&home)?;
+    assert_eq!(saved.theme, StudioThemePreference::Dark);
     assert!(!saved.minimize_to_tray && saved.delivery.send_phonemes && saved.private);
     StudioPreferencesArgs {
+        theme: Some(StudioThemePreference::System),
         minimize_to_tray: Some(Switch::Default),
         send_phonemes: Some(Switch::Default),
     }

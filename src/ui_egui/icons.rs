@@ -119,14 +119,15 @@ pub fn icon_button(
     active: bool,
     tooltip: &str,
 ) -> Response {
+    let colors = StudioTheme::for_ui(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if response.is_pointer_button_down_on() {
-            Some(StudioTheme::ACCENT_DIM)
+            Some(colors.selection)
         } else if response.hovered() {
-            Some(StudioTheme::BORDER)
+            Some(colors.hover)
         } else if active {
-            Some(StudioTheme::PANEL_ALT)
+            Some(colors.panel_alt)
         } else {
             None
         };
@@ -134,7 +135,7 @@ pub fn icon_button(
             ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
         }
         let tint = if response.hovered() || active {
-            StudioTheme::TEXT
+            colors.text
         } else {
             color
         };
@@ -169,11 +170,12 @@ pub fn icon_label_button(
     min_size: Vec2,
     enabled: bool,
 ) -> Response {
+    let colors = StudioTheme::for_ui(ui);
     let font = FontId::proportional(13.0);
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         font,
-        if enabled { fg } else { StudioTheme::MUTED },
+        if enabled { fg } else { colors.muted },
     );
     let icon_size = 12.0;
     let gap = 5.0;
@@ -190,21 +192,21 @@ pub fn icon_label_button(
     };
     let (rect, response) = ui.allocate_exact_size(desired, sense);
     if ui.is_rect_visible(rect) {
-        let tint = if enabled { fg } else { StudioTheme::MUTED };
+        let tint = if enabled { fg } else { colors.muted };
         if let Some(base_fill) = fill {
             let bg = if !enabled {
-                base_fill.gamma_multiply(0.55)
+                colors.panel_alt
             } else if response.is_pointer_button_down_on() {
-                base_fill.gamma_multiply(0.82)
+                base_fill.lerp_to_gamma(fg, 0.10)
             } else if response.hovered() {
-                base_fill.gamma_multiply(1.08)
+                base_fill.lerp_to_gamma(fg, 0.05)
             } else {
                 base_fill
             };
             ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
         } else if enabled && response.hovered() {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), StudioTheme::BORDER);
+                .rect_filled(rect, CornerRadius::same(4), colors.hover);
         }
         let start_x = rect.center().x - content_w * 0.5;
         let icon_rect = Rect::from_center_size(
@@ -467,8 +469,9 @@ mod tests {
     fn every_vector_icon_paints_without_panicking() {
         let ctx = Context::default();
         let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let colors = StudioTheme::for_ui(ui);
             for icon in Icon::ALL {
-                let response = inline_icon(ui, icon, 16.0, StudioTheme::TEXT);
+                let response = inline_icon(ui, icon, 16.0, colors.text);
                 assert!(response.rect.width() >= 16.0);
                 assert!(response.rect.height() >= 16.0);
             }

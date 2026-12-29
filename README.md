@@ -72,7 +72,7 @@ teamy-transcriber.exe gui
 Open Studio or run an isolated headless check.
 
 USAGE:
-    teamy-transcriber.exe gui [--headless] [--screenshots <folder>] [--no-capture] [--legacy-vulkan]
+    teamy-transcriber.exe gui [--headless] [--screenshots <folder>] [--preview-theme <mode>] [--no-capture] [--legacy-vulkan]
 ~~~
 
 ### Background GUI checks
@@ -89,8 +89,12 @@ then exits. A failed check exits nonzero. No Studio settings, real recordings,
 native window, GPU context, clipboard, tray, hotkeys or Dot connection are used.
 The default check reports semantic state. For a visual comparison use
 `teamy-transcriber gui --headless --screenshots <new-folder>`. The CPU renderer
-writes synthetic Live, appendix, paired session, History, dictation and
-editor PNGs at 100% and 150% scale. Existing screenshots are never replaced.
+writes synthetic Hotkeys, Event Log, Settings, Live, appendix, paired session, History,
+dictation and editor PNGs at 100% and 150% scale. Existing screenshots are
+never replaced. Add `--preview-theme system-light` or `--preview-theme system-dark`
+(the default) to simulate the OS appearance. Use `--preview-theme light` or
+`--preview-theme dark` to test an override against the opposite OS appearance.
+These options work only with headless screenshots and leave saved settings alone.
 These are virtual layouts. Native window focus and hotkeys require a separate
 interactive check.
 
@@ -282,15 +286,25 @@ revisions are rejected. Responses report a byte count and save progress
 
 ## Studio preferences
 
+Open **Settings → Theme** to select **System**, **Light** or **Dark**.
+System follows the OS as it changes and falls back to dark if the OS
+provides no theme. It is the default for new and existing settings.
+The selection applies to Studio, including the dictation overlay, and
+persists across launches. It does not change the OS theme or recording state.
+
+Read the saved preference with `teamy-transcriber studio-preferences`.
+With Studio closed, use `teamy-transcriber studio-preferences --theme light`
+or `--theme dark` to pin the appearance. Use `--theme system` to follow
+the OS again. While Studio is open, change the theme in Settings.
+
 **Minimize to tray** is on by default on Windows, including when upgrading.
 Click the tray icon or its Show command to restore Studio. Turn the option
 off to keep minimized Studio on the taskbar. Close and Exit still quit.
 Minimizing or restoring leaves recording and sharing alone.
 
-Run `teamy-transcriber studio-preferences` to inspect the two saved switches.
-With Studio closed, update either or both, for example
+The same command can set the tray and phoneme switches together. For example, use
 `teamy-transcriber studio-preferences --minimize-to-tray off --send-phonemes on`.
-Each takes `on`, `off` or `default`. No permission to share is saved.
+Each switch takes `on`, `off` or `default`. No permission to share is saved.
 
 ## Connect to Dot on Windows
 

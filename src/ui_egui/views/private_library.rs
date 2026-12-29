@@ -133,6 +133,7 @@ impl PrivateLibrary {
         player: &mut AudioPlayer,
         running: bool,
     ) -> bool {
+        let colors = StudioTheme::for_ui(ui);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.selected, false, "Regular");
             ui.selectable_value(&mut self.selected, true, "Private");
@@ -197,7 +198,7 @@ impl PrivateLibrary {
             });
         }
         if !self.message.is_empty() {
-            ui.colored_label(StudioTheme::DANGER, &self.message);
+            ui.colored_label(colors.danger, &self.message);
         }
         if let Some((title, text)) = &self.journal {
             let mut opened = true;

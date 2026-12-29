@@ -2,6 +2,7 @@
 
 use super::session::DEFAULT_MODEL_IDLE_UNLOAD_MINUTES;
 use super::session::SessionSettings;
+use super::theme::StudioThemePreference;
 use super::transcript_directory::TranscriptDirectory;
 use crate::paths::AppHome;
 use crate::transcript_batcher::DeliveryOptions;
@@ -55,6 +56,9 @@ struct StudioSettingsV2 {
 )]
 #[derive(Facet)]
 struct StudioSettingsV4 {
+    // Additive v4 field. Earlier writers ignored unknown fields.
+    #[facet(default)]
+    theme: StudioThemePreference,
     minimize_to_tray: bool,
     schema_version: u32,
     #[facet(default)]
@@ -78,6 +82,7 @@ struct StudioSettingsV4 {
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StudioSettings {
+    pub theme: StudioThemePreference,
     pub minimize_to_tray: bool,
     pub delivery: DeliveryOptions,
     pub listen_only_in_overlay: bool,
@@ -92,6 +97,7 @@ pub struct StudioSettings {
 impl Default for StudioSettings {
     fn default() -> Self {
         Self {
+            theme: StudioThemePreference::default(),
             minimize_to_tray: DEFAULT_MINIMIZE_TO_TRAY,
             delivery: DeliveryOptions::default(),
             listen_only_in_overlay: false,
@@ -164,6 +170,7 @@ impl StudioSettings {
 
     /// Apply persisted values to live session settings.
     pub fn apply_to(&self, settings: &mut SessionSettings) {
+        settings.theme = self.theme;
         settings.minimize_to_tray = self.minimize_to_tray;
         settings.delivery = self.delivery;
         settings.listen_only_in_overlay = self.listen_only_in_overlay;
@@ -181,6 +188,7 @@ impl StudioSettings {
     #[must_use]
     pub fn from_session(settings: &SessionSettings) -> Self {
         Self {
+            theme: settings.theme,
             minimize_to_tray: settings.minimize_to_tray,
             delivery: settings.delivery.normalized(),
             listen_only_in_overlay: settings.listen_only_in_overlay,
@@ -213,6 +221,7 @@ impl StudioSettings {
             2 | 3 => {
                 let parsed: StudioSettingsV2 = facet_json::from_slice(bytes)?;
                 Ok(Self {
+                    theme: StudioThemePreference::default(),
                     minimize_to_tray: DEFAULT_MINIMIZE_TO_TRAY,
                     listen_only_in_overlay: parsed.listen_only_in_overlay,
                     model_idle_unload_minutes: parsed.model_idle_unload_minutes,
@@ -227,6 +236,7 @@ impl StudioSettings {
             CURRENT_SCHEMA_VERSION => {
                 let parsed: StudioSettingsV4 = facet_json::from_slice(bytes)?;
                 Ok(Self {
+                    theme: parsed.theme,
                     minimize_to_tray: parsed.minimize_to_tray,
                     listen_only_in_overlay: parsed.listen_only_in_overlay,
                     model_idle_unload_minutes: parsed.model_idle_unload_minutes,
@@ -246,6 +256,7 @@ impl StudioSettings {
 
     fn encode(&self) -> Result<String> {
         Ok(facet_json::to_string_pretty(&StudioSettingsV4 {
+            theme: self.theme,
             minimize_to_tray: self.minimize_to_tray,
             schema_version: CURRENT_SCHEMA_VERSION,
             delivery: self.delivery.normalized(),
@@ -272,6 +283,7 @@ mod tests {
         assert_eq!(StudioSettings::load(&app_home)?, StudioSettings::default());
 
         let expected = StudioSettings {
+            theme: StudioThemePreference::Light,
             minimize_to_tray: false,
             delivery: DeliveryOptions {
                 send_phonemes: true,
@@ -322,8 +334,21 @@ mod tests {
         )?;
         assert!(v3.private && v3.delivery.continuous && !v3.delivery.paste_on_close);
         for migrated in [v1, v2, v3] {
+            assert_eq!(migrated.theme, StudioThemePreference::System);
             assert!(migrated.minimize_to_tray && !migrated.delivery.send_phonemes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v4_without_a_theme_follows_system_and_preserves_existing_choices() -> Result<()> {
+        let original = r#"{"schema_version":4,"minimize_to_tray":false,"listen_only_in_overlay":true,"model_idle_unload_minutes":9,"keep_transcripts":false,"transcript_directory":"Default","private":true}"#;
+        let saved = StudioSettings::decode(original.as_bytes())?;
+        assert_eq!(saved.theme, StudioThemePreference::System);
+        assert!(saved.private && saved.listen_only_in_overlay && !saved.minimize_to_tray);
+        assert_eq!(StudioSettings::decode(saved.encode()?.as_bytes())?, saved);
+        let unknown = original.replacen('{', r#"{"theme":"unknown","#, 1);
+        assert!(StudioSettings::decode(unknown.as_bytes()).is_err());
         Ok(())
     }
 
