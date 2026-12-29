@@ -4562,6 +4562,7 @@ dependencies = [
 [[package]]
 name = "teamy-dot-bridge-protocol"
 version = "0.1.0"
+source = "git+https://github.com/TeamDman/teamy-codex.git?rev=d800cb61749276fb44fb0e969343a5e7056325e2#d800cb61749276fb44fb0e969343a5e7056325e2"
 dependencies = [
  "dirs",
  "eyre",

@@ -74,8 +74,8 @@ fn appendix_recovers_exact_document_after_loss_of_live_owner() -> Result<()> {
         .unwrap();
     assert_eq!(reply.revision, 3);
     assert!(!format!("{reply:?}").contains("note α"));
-    assert!(!studio.dot_batches.is_armed());
-    assert_eq!(studio.dot_batches.unsent_batches(), 0);
+    assert_eq!(studio.sharing_status(), (false, 0));
+    #[cfg(feature = "dot")]
     assert!(studio.collect_unsent_dot_utterances().is_empty());
     // Recover the completed atomic revision from disk BEFORE Drop or normal shutdown.
     let key = reply.history_id.unwrap();
@@ -105,7 +105,7 @@ fn appendix_recovers_exact_document_after_loss_of_live_owner() -> Result<()> {
     drop(studio);
     let restarted = StudioData::default();
     assert!(restarted.active_document().is_empty());
-    assert_eq!(restarted.dot_batches.unsent_batches(), 0);
+    assert_eq!(restarted.sharing_status(), (false, 0));
     assert_eq!(folder.select(&key)?.text, before.text);
     assert_eq!(fs::read_to_string(path)?, original);
     Ok(())
@@ -168,9 +168,9 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
     );
     let state = shared.lock().unwrap();
     assert!(state.active_document().is_empty());
+    #[cfg(feature = "dot")]
     assert!(state.collect_unsent_dot_utterances().is_empty());
-    assert_eq!(state.dot_batches.unsent_batches(), 0);
-    assert!(!state.dot_batches.is_armed());
+    assert_eq!(state.sharing_status(), (false, 0));
     assert_eq!(compose("untouched speech".into(), ""), "untouched speech");
     Ok(())
 }
@@ -207,7 +207,7 @@ fn changing_the_appendix_during_clipboard_write_never_finishes_a_different_draft
     data.close_typed_document();
     assert!(data.active_document().is_empty());
     assert_eq!(data.documents[0].appendix.text, "B");
-    assert_eq!(data.dot_batches.unsent_batches(), 0);
+    assert_eq!(data.sharing_status(), (false, 0));
     Ok(())
 }
 
@@ -286,7 +286,7 @@ fn missing_journal_reports_partial_without_making_an_extra_copy_of_speech() -> R
     assert!(!preview.warnings.is_empty());
     assert_eq!(preview.text, "Appendix (typed)\ntyped");
     assert!(!fs::read_to_string(preview.entry.message.unwrap())?.contains("never save"));
-    assert_eq!(state.dot_batches.unsent_batches(), 0);
+    assert_eq!(state.sharing_status(), (false, 0));
     Ok(())
 }
 
@@ -353,8 +353,7 @@ fn completion_updates_recovery_links_without_changing_typed_time_or_adding_a_sen
         clipboard.contains("blue bird") && clipboard.ends_with("Appendix (typed)\nlocal link\n")
     );
     assert_eq!(clipboard.matches("local link").count(), 1);
-    assert!(!shared.lock().unwrap().dot_batches.is_armed());
-    assert_eq!(shared.lock().unwrap().dot_batches.unsent_batches(), 0);
+    assert_eq!(shared.lock().unwrap().sharing_status(), (false, 0));
     drop(shared);
     let message = folder.select(&status.history_id.unwrap())?;
     assert!(message.timeline.contains(&edited.to_rfc3339()));

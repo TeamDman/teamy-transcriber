@@ -4,7 +4,8 @@ param(
     [string]$CudaRoot = $env:CUDA_PATH,
     [switch]$Stop,
     [switch]$Sign,
-    [switch]$SignScripts
+    [switch]$SignScripts,
+    [ValidateSet('Auto', 'Standalone', 'Dot')][string]$BuildProfile = 'Auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,58 @@ function Resolve-CtmpPackager {
     [pscustomobject]@{ Script = $script.FullName; Executable = $packager.FullName }
 }
 
+# Inspect the packaged CTMP command tree without loading or executing an old
+# binary. PE resource entries are relative to the resource directory. Follow
+# RT_RCDATA / CTMP / neutral language, as in cloud_terrastodon_ctmp::Manifest.
+function Get-TranscriberPackageProfile([string]$Executable) {
+    $stream = [IO.File]::OpenRead($Executable)
+    try {
+        $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            $table = $pe.PEHeaders.PEHeader.ResourceTableDirectory
+            $reader = $pe.GetSectionData($table.RelativeVirtualAddress).GetReader(0, $table.Size)
+            foreach ($id in @(10, 0x4354, 0)) {
+                $reader.Offset += 12
+                $named = $reader.ReadUInt16()
+                $count = $reader.ReadUInt16()
+                $reader.Offset += 8 * $named
+                $entry = $null
+                for ($i = 0; $i -lt $count; $i++) {
+                    $key = $reader.ReadUInt32()
+                    $value = $reader.ReadUInt32()
+                    if ($key -eq $id) {
+                        if ($null -ne $entry) { throw 'Ambiguous CTMP resource.' }
+                        $entry = $value
+                    }
+                }
+                if (($id -eq 0 -and ($named -ne 0 -or $count -ne 1)) -or
+                    $null -eq $entry -or [bool]($entry -band 0x80000000u) -ne ($id -ne 0)) {
+                    throw 'Missing or invalid CTMP resource.'
+                }
+                $reader.Offset = $entry -band 0x7fffffff
+            }
+            $address = $reader.ReadUInt32()
+            $size = $reader.ReadUInt32()
+            if ($size -gt 8MB) { throw 'Oversized CTMP resource.' }
+            $reader.Offset = $address - $table.RelativeVirtualAddress
+            $json = $reader.ReadUTF8($size)
+        } finally {
+            $pe.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+    $manifest = $json | ConvertFrom-Json -AsHashtable -Depth 100
+    $command = $manifest.mods[0].commands[0]
+    if ($manifest.protocol -ne 3 -or $manifest.provider -cne 'teamy-transcriber' -or
+        $manifest.mods.Count -ne 1 -or $manifest.mods[0].commands.Count -ne 1 -or
+        $command.name -cne 'teamy-transcriber' -or $command.children.name -cnotcontains 'gui') {
+        throw 'Unrecognized Transcriber manifest.'
+    }
+    if ($command.children.name -ccontains 'dot-bridge') { return 'Dot' }
+    return 'Standalone'
+}
+
 $brokerCmd = $null
 if ($Sign -or $SignScripts) {
     $brokerCmd = Get-Command teamy-broker -ErrorAction SilentlyContinue
@@ -37,15 +90,29 @@ if ($Sign -or $SignScripts) {
 $repo = Split-Path $PSScriptRoot -Parent
 $installRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
 $destination = Join-Path $installRoot 'bin'
+$executable = Join-Path $destination 'teamy-transcriber.exe'
+if ($BuildProfile -eq 'Auto') {
+    if (Test-Path -LiteralPath $executable -PathType Leaf) {
+        try {
+            $BuildProfile = Get-TranscriberPackageProfile $executable
+        } catch {
+            throw "Could not identify the installed profile. Choose -BuildProfile Standalone or -BuildProfile Dot explicitly. $_"
+        }
+    } else {
+        $BuildProfile = 'Standalone'
+    }
+}
+Write-Output "Transcriber build profile: $BuildProfile"
+$features = if ($BuildProfile -eq 'Dot') { @('--features', 'dot') } else { @() }
 if ([string]::IsNullOrWhiteSpace($CudaRoot)) { throw 'Set CUDA_PATH or pass -CudaRoot.' }
 $cuda = (Resolve-Path -LiteralPath $CudaRoot).Path
 
 # Build and resolve all dependencies before changing the installation. This
 # script never changes PATH, downloads weights, or registers a background app.
-& (Join-Path $PSScriptRoot 'build-cuda-native.ps1') -CudaRoot $cuda
+& (Join-Path $PSScriptRoot 'build-cuda-native.ps1') -CudaRoot $cuda -BuildProfile $BuildProfile
 Push-Location $repo
 try {
-    $metadataJson = & cargo metadata --no-deps --format-version 1
+    $metadataJson = & cargo metadata --locked --no-deps --format-version 1 @features
     if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the Cargo target directory.' }
     $metadata = $metadataJson | ConvertFrom-Json
     $release = Join-Path $metadata.target_directory 'release'
@@ -70,7 +137,6 @@ try {
         $target = Join-Path $destination $file.Name
         if (-not (Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $file.FullName -Destination $target }
     }
-    $executable = Join-Path $destination 'teamy-transcriber.exe'
     $reopenStudio = $false
     if ($Stop) {
         # The semantic CLI identifies the Studio root even when Get-Process reports a console or tray handle.
@@ -107,7 +173,7 @@ try {
     $savedCuda = $env:CUDA_PATH
     try {
         $env:CUDA_PATH = $cuda
-        & cargo install --path $repo --root $installRoot --locked --bin teamy-transcriber --force
+        & cargo install --path $repo --root $installRoot --locked --bin teamy-transcriber --force @features
         if ($LASTEXITCODE -ne 0) { throw 'Native installation failed.' }
     } finally {
         $env:CUDA_PATH = $savedCuda
@@ -116,6 +182,9 @@ try {
         throw "Missing installed executable: $executable"
     }
     & $ctmp.Script -Packager $ctmp.Executable -Executable $executable -Dependencies @($dependencies.Name)
+    if ((Get-TranscriberPackageProfile $executable) -ne $BuildProfile) {
+        throw "Packaged executable did not match the requested $BuildProfile profile."
+    }
     if ($Sign) {
         & $brokerCmd.Source sign `
             $executable `
@@ -141,9 +210,11 @@ try {
     } finally {
         $env:PATH = $savedPath
     }
-    # Ask Windows Explorer to refresh cached icons for the updated executable.
+    # Side-by-side staging should not refresh Explorer for the active install.
+    $resolved = Get-Command teamy-transcriber -CommandType Application -ErrorAction SilentlyContinue
+    $onPath = $resolved -and [string]::Equals($resolved.Source, $executable, [StringComparison]::OrdinalIgnoreCase)
     $ie4uinit = Join-Path $env:SystemRoot 'System32\ie4uinit.exe'
-    if (Test-Path -LiteralPath $ie4uinit -PathType Leaf) {
+    if ($onPath -and (Test-Path -LiteralPath $ie4uinit -PathType Leaf)) {
         & $ie4uinit -show
     }
     if ($reopenStudio) {
@@ -178,8 +249,7 @@ try {
         }
     }
     Write-Output "Installed native CUDA transcription: $executable"
-    $resolved = Get-Command teamy-transcriber -CommandType Application -ErrorAction SilentlyContinue
-    if ($resolved -and [string]::Equals($resolved.Source, $executable, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($onPath) {
         Write-Output 'teamy-transcriber on PATH now resolves to this installation.'
     } else {
         Write-Output "To select it in a terminal, put $destination before other installations on PATH."

@@ -6,7 +6,7 @@ Local microphone and Windows playback transcription with Whisper words and Phone
 
 On Windows, you'll need PowerShell 7, an NVIDIA GPU, the CUDA Toolkit, Rust with the Visual Studio C++ Build Tools, and the Hugging Face CLI (`hf`).
 
-Cargo fetches the Cloud Terrastodon crates at one pinned Git revision. The installer uses that same revision for CTMP packaging, so you do not need a separate Cloud Terrastodon checkout. The Dot bridge protocol still comes from the sibling `../teamy-codex` checkout.
+A single Transcriber checkout is enough. Cargo fetches Cloud Terrastodon and the optional Teamy Codex bridge protocol from pinned public Git revisions. The installer uses the same Cloud Terrastodon revision for CTMP packaging. Cargo can fetch optional Git sources when resolving the lockfile, so allow access to GitHub and crates.io on the first build.
 
 Run these commands from this repository. The installer places one executable in Cargo's bin directory, which must be on `PATH`. PowerShell waits for CLI commands to finish. Double-click the same executable or run `teamy-transcriber gui` to open Studio; Studio releases a console created just for it at startup, though Windows may briefly show one on double-click.
 
@@ -17,6 +17,22 @@ teamy-transcriber model prepare
 hf download changelinglab/PhoneticXeus model.safetensors config.json ipa_vocab.json --revision 3a8d860fa68f8936ceb4196651221215bab9dae4 --local-dir ./phone-model
 teamy-transcriber model prepare-phones --source-dir ./phone-model
 ~~~
+
+### Choose a build profile
+
+Run `.\update.ps1` on a new work machine for **Standalone**. This includes Studio, local transcription and the CTMP provider. It leaves out the Dot protocol, Broker SDK, connection and sharing controls, delivery queue and `dot-bridge` commands. You don't need Teamy Codex, Teamy Broker or a Dot account for this build. Code signing is optional and separately requires Teamy Broker.
+
+On later updates, `Auto` reads the installed executable’s embedded CTMP command list in the selected Cargo install root and keeps its profile. It never launches the old executable to detect the profile. If an older or unpackaged binary has no readable catalogue, choose explicitly before updating.
+
+~~~powershell
+.\update.ps1 -BuildProfile Standalone  # Work machine or explicit switch to local-only transcription
+.\update.ps1 -BuildProfile Dot         # Personal installation with opt-in Dot support
+.\update.ps1                          # Preserve the installed profile, or Standalone on first install
+~~~
+
+Close Studio after capture has finished before replacing the executable. Selecting a build keeps saved preferences and never grants permission to share. Both profiles still require the Windows CUDA toolchain described above.
+
+For development, use `cargo build --locked` or `cargo build --locked --features dot`. The lower-level `tools/build-cuda-native.ps1` defaults to Standalone and accepts `-BuildProfile Dot`. To check the installed capability without connecting, run `teamy-transcriber --help` and look for `dot-bridge`.
 
 ## Private sessions in Studio
 
@@ -37,9 +53,6 @@ teamy-transcriber.exe cache open
 teamy-transcriber.exe cache show
 teamy-transcriber.exe cloud-terrastodon
 teamy-transcriber.exe doctor
-teamy-transcriber.exe dot-bridge connect
-teamy-transcriber.exe dot-bridge request-share
-teamy-transcriber.exe dot-bridge status
 teamy-transcriber.exe home open
 teamy-transcriber.exe home show
 teamy-transcriber.exe gui # ⭐
@@ -194,8 +207,9 @@ function td {
   document. They are disabled when no live journal exists.
 - The default provider build targets CTMP v3 and serves its typed catalogue with
   `--ctmp-export` and Vox with `--ctmp-serve`. The mod exposes microphone
-  transcription as a stream, model inspection, read-only `dot-bridge status`,
-  and `dot-bridge request-share`. The latter queues one short-lived UI prompt
+  transcription as a stream and model inspection. The Dot profile adds
+  read-only `dot-bridge status` and `dot-bridge request-share`.
+  The latter queues one short-lived UI prompt
   without storing any words, granting consent, or starting capture. The
   provider and Studio must resolve the same application home.
   The status probe reads the shared per-user routing selection. It never
@@ -249,7 +263,7 @@ in History** when the last edit matters. After an interruption only the last
 completed atomic save is guaranteed. Removing a document from Live leaves its
 saved files in History. Start a new document after changing the save folder.
 
-Typed text stays outside automatic Dot sharing and replay. To send a combined
+In the Dot profile, typed text stays outside automatic sharing and replay. To send a combined
 message, explicitly paste the reviewed text into the existing one-off Dot
 draft and use **Share this message** and **Send to Dot**. The normal limits
 and destination verification still apply.
@@ -304,12 +318,13 @@ Click the tray icon or its Show command to restore Studio. Turn the option
 off to keep minimized Studio on the taskbar. Close and Exit still quit.
 Minimizing or restoring leaves recording and sharing alone.
 
-The same command can set the tray and phoneme switches together. For example, use
-`teamy-transcriber studio-preferences --minimize-to-tray off --send-phonemes on`.
+Both profiles accept `teamy-transcriber studio-preferences --minimize-to-tray off`.
+In the Dot profile, append `--send-phonemes on` to include IPA in shared speech.
 Each switch takes `on`, `off` or `default`. No permission to share is saved.
 
 ## Connect to Dot on Windows
 
+Build Transcriber with `.\update.ps1 -BuildProfile Dot`.
 Install Teamy Codex with its `dot-jobs` feature beside Teamy Transcriber.
 Run `teamy-codex dot-jobs config set` once to select a local connection.
 Use `config show` for redacted settings or `config check` to check readiness.

@@ -7,12 +7,19 @@ directory unless -Root is supplied. Stages CUDA runtime DLLs beside the
 executable and verifies it can start without CUDA directories on PATH.
 Requires Rust, the Windows C++ build tools and a CUDA toolkit. Model weights
 and existing application settings are preserved; no weights are downloaded.
+The default Auto profile preserves an existing packaged build's Dot capability.
+New installs are Standalone. Use -BuildProfile Dot to include the opt-in bridge or
+-BuildProfile Standalone to explicitly omit it. Neither choice arms sharing.
 With -Stop, an open Studio window is reopened after successful installation.
 Pass -Sign to Authenticode-sign the installed executable via teamy-broker
 (Tier 2 app-code-signing) before launching Studio, and/or -SignScripts to sign
 the update/install PowerShell scripts. Both flags are opt-in.
 .EXAMPLE
 ./update.ps1
+.EXAMPLE
+./update.ps1 -BuildProfile Standalone
+.EXAMPLE
+./update.ps1 -BuildProfile Dot
 .EXAMPLE
 ./update.ps1 -Stop
 .EXAMPLE
@@ -26,7 +33,8 @@ param(
     [string]$CudaRoot = $env:CUDA_PATH,
     [switch]$Stop,
     [switch]$Sign,
-    [switch]$SignScripts
+    [switch]$SignScripts,
+    [ValidateSet('Auto', 'Standalone', 'Dot')][string]$BuildProfile = 'Auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,8 +68,10 @@ try {
             throw 'Visual Studio Installer was not found. Install the Visual Studio C++ build tools.'
         }
 
+        # Drain vswhere so LASTEXITCODE describes this probe even in a fresh
+        # shell or after an earlier failed command.
         $compiler = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\cl.exe' |
-            Select-Object -First 1
+            Select-Object -First 1 -Wait
         if ($LASTEXITCODE -ne 0 -or -not $compiler) {
             throw 'The x64 MSVC compiler was not found. Install the Visual Studio C++ build tools.'
         }
@@ -72,7 +82,7 @@ try {
 
     # cc already gets the compiler family from MSVC for actual CUDA builds.
     # Suppress only the redundant NVCC family probe warnings, including cached ones.
-    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -Stop:$Stop -Sign:$Sign -SignScripts:$SignScripts 2>&1 |
+    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -BuildProfile $BuildProfile -Stop:$Stop -Sign:$Sign -SignScripts:$SignScripts 2>&1 |
         ForEach-Object {
             $message = $_.ToString()
             if ($message -match '^warning: teamy-whisper-native@[^:]+: Compiler family detection failed (?:since it does not define|due to error: (?:ToolFamilyMacroNotFound:|ToolExecError:.*"nvcc" "-E" .*detect_compiler_family\.c))') {

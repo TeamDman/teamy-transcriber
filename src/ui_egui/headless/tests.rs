@@ -88,7 +88,7 @@ fn overlay_editor_and_history_copy_keep_one_local_message() -> Result<()> {
         let data = viewport.studio.lock().unwrap();
         assert_eq!(data.active_document().appendix.text, "typed context");
         assert_eq!(data.active_document().appendix.revision, 1);
-        assert!(!data.dot_batches.is_armed() && data.dot_batches.unsent_batches() == 0);
+        assert_eq!(data.sharing_status(), (false, 0));
     }
     drop(viewport);
     let preview = folder.select(&format!("message:{document}"))?;
@@ -131,8 +131,9 @@ fn live_edit_via_pointer_and_keyboard_stays_local_across_new_document() -> Resul
     let data = viewport.studio.lock().unwrap();
     assert_eq!(data.documents[0].appendix.text, "notes β");
     assert!(data.active_document().is_empty());
-    assert!(!data.dot_batches.is_armed() && !viewport.dot.is_armed());
-    assert_eq!(data.dot_batches.unsent_batches(), 0);
+    #[cfg(feature = "dot")]
+    assert!(!viewport.dot.is_armed());
+    assert_eq!(data.sharing_status(), (false, 0));
     Ok(())
 }
 
@@ -239,6 +240,6 @@ fn theme_picker_operates_while_capture_controls_are_disabled() -> Result<()> {
     }
     assert_eq!(v.settings.theme, StudioThemePreference::System);
     let data = v.studio.lock().unwrap();
-    assert!(!data.dot_batches.is_armed() && data.dot_batches.unsent_batches() == 0);
+    assert_eq!(data.sharing_status(), (false, 0));
     Ok(())
 }

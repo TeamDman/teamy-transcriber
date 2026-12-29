@@ -68,6 +68,7 @@ pub(crate) use playback_control::PlaybackSelection;
 use saved_window::SavedWindow;
 pub use studio_transcript_event::StudioTranscriptEvent;
 pub(crate) use studio_transcript_file::StudioTranscriptFile;
+#[cfg(feature = "dot")]
 pub(crate) use studio_transcript_file::append_studio_transcript_event;
 pub(crate) use studio_transcript_file::write_plain_utterance;
 pub use studio_transcript_paths::StudioTranscriptPaths;

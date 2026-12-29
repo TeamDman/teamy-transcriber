@@ -751,6 +751,7 @@ mod platform {
                     shared.overlay.phase = OverlayPhase::Hidden;
                 }
                 if let Ok(mut data) = self.studio.lock() {
+                    #[cfg(feature = "dot")]
                     let _discarded = data.finish_dot_popup(false);
                     data.close_typed_document();
                 }
@@ -779,15 +780,18 @@ mod platform {
                                 o.delivery_changed = true;
                                 true
                             }
+                            #[cfg(feature = "dot")]
                             2 if o.dot_ready || o.dot_armed => {
                                 o.arm_request = Some(!o.dot_armed);
                                 true
                             }
+                            #[cfg(feature = "dot")]
                             3 if o.dot_ready || o.dot_armed => {
                                 o.delivery.continuous = false;
                                 o.delivery_changed = true;
                                 true
                             }
+                            #[cfg(feature = "dot")]
                             4 if o.dot_ready || o.dot_armed => {
                                 o.delivery.continuous = true;
                                 o.delivery_changed = true;

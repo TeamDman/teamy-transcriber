@@ -16,7 +16,7 @@ exclude = ["native", "tools/rust-whisperx-bench"]
 
 [dependencies]
 tempfile = "3.27.0"
-teamy-dot-bridge-protocol = { path = "../teamy-codex/crates/dot-bridge-protocol" }
+teamy-dot-bridge-protocol = { git = "https://github.com/TeamDman/teamy-codex.git", rev = "d800cb61749276fb44fb0e969343a5e7056325e2", optional = true }
 cloud_terrastodon_ctmp = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049", optional = true }
 cloud_terrastodon_ctmp_vox = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049", optional = true }
 cloud_terrastodon_registry = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049" }
@@ -63,13 +63,14 @@ winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15.3"
-teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "7bfe82a0f4eeb1c3359627bc9f58f93fc321033a" }
+teamy-broker-sdk = { git = "https://github.com/TeamDman/teamy-broker.git", rev = "7bfe82a0f4eeb1c3359627bc9f58f93fc321033a", optional = true }
 windows = { version = "0.62.2", features = [
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Globalization",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Com",
@@ -90,6 +91,7 @@ windows = { version = "0.62.2", features = [
 
 [features]
 default = ["ctmp-provider"]
+dot = ["dep:teamy-dot-bridge-protocol", "dep:teamy-broker-sdk"]
 ctmp-provider = ["dep:cloud_terrastodon_ctmp", "dep:cloud_terrastodon_ctmp_vox"]
 extended_observability = []
 tracy = ["extended_observability", "dep:tracing-tracy"]

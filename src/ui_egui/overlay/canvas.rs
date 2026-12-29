@@ -328,6 +328,7 @@ impl OverlayRenderer {
         let mut buttons = [PixelRect::default(); 5];
         let mut x = start_x;
         let h = 25.0 * scale;
+        #[cfg(feature = "dot")]
         let armed = if state.dot_arming {
             "Arming…"
         } else if state.dot_armed {
@@ -339,8 +340,11 @@ impl OverlayRenderer {
         for (i, (label, selected, width)) in [
             ("Paste on close", state.delivery.paste_on_close, 104.0),
             ("IPA", state.show_phonemes, 44.0),
+            #[cfg(feature = "dot")]
             (armed, state.dot_armed, 88.0),
+            #[cfg(feature = "dot")]
             ("On close", !state.delivery.continuous, 68.0),
+            #[cfg(feature = "dot")]
             ("Continuous", state.delivery.continuous, 88.0),
         ]
         .into_iter()
@@ -1482,7 +1486,13 @@ mod tests {
                 ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_HEIGHT) * scale).round() as i32;
 
             let mut previous = card_left;
-            for hit in frame.buttons {
+            let count = if cfg!(feature = "dot") { 5 } else { 2 };
+            assert!(
+                frame.buttons[count..]
+                    .iter()
+                    .all(|rect| *rect == PixelRect::default())
+            );
+            for &hit in &frame.buttons[..count] {
                 assert!(
                     hit.x > previous && hit.width > 0 && hit.height > 0,
                     "button rect {hit:?} overlapped or preceded {previous} at scale {scale}"

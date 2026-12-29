@@ -531,7 +531,7 @@ fn show_dot_delivery_cursor(
     view_action: &mut Option<LiveViewAction>,
 ) {
     let colors = StudioTheme::for_ui(ui);
-    if snapshot.is_private || !snapshot.dot_cursor.is_visible(dot_armed) {
+    if !cfg!(feature = "dot") || snapshot.is_private || !snapshot.dot_cursor.is_visible(dot_armed) {
         return;
     }
     let cursor = &snapshot.dot_cursor;
@@ -1380,6 +1380,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dot")]
     fn dot_cursor_strip_shows_unsent_summary_and_triggers_replay_when_ready() {
         use eframe::egui::Context;
         use eframe::egui::PointerButton;

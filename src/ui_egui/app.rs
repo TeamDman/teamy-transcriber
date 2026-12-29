@@ -4,7 +4,6 @@ use crate::daemon::DaemonClient;
 use crate::daemon::StudioWindowCommand;
 use crate::daemon::StudioWindowReply;
 use crate::daemon::WindowCloseDecision;
-use crate::dot_share_request;
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -16,8 +15,12 @@ use crate::ui_egui::command_palette::StudioCommandContext;
 use crate::ui_egui::control_bar;
 use crate::ui_egui::control_bar_state::ControlBarState;
 use crate::ui_egui::daemon_bridge::StudioDaemonBridge;
+#[cfg(feature = "dot")]
 use crate::ui_egui::dot_delivery::DotBatcherSnapshot;
+#[cfg(feature = "dot")]
 use crate::ui_egui::dot_delivery::DotDelivery;
+#[cfg(feature = "dot")]
+use crate::ui_egui::dot_request_watcher::DotRequestWatcher;
 use crate::ui_egui::hotkeys::HotkeyManager;
 use crate::ui_egui::hotkeys::OverlayPhase;
 use crate::ui_egui::nav::NavRailState;
@@ -62,9 +65,6 @@ use eframe::egui::ViewportBuilder;
 use eframe::egui::ViewportCommand;
 use eframe::egui::vec2;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-use std::thread::Builder as ThreadBuilder;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
@@ -163,10 +163,10 @@ struct StudioApp {
     active_page: PageKind,
     control_bar: ControlBarState,
     command_palette: CommandPaletteState,
+    #[cfg(feature = "dot")]
     dot_delivery: DotDelivery,
-    dot_request_pending: Arc<AtomicBool>,
-    dot_request_stop: Arc<AtomicBool>,
-    dot_prompt_until: Option<Instant>,
+    #[cfg(feature = "dot")]
+    dot_requests: DotRequestWatcher,
     rail_state: NavRailState,
     views: StudioViews,
     daemon: StudioDaemonBridge,
@@ -286,24 +286,16 @@ impl StudioApp {
         let tray = StudioTray::start(cc.egui_ctx.clone(), dpi_guard.hwnd_bits());
         #[cfg(windows)]
         dpi_guard.set_minimize_to_tray(settings.minimize_to_tray && tray.available());
-        let dot_request_pending = Arc::new(AtomicBool::new(false));
-        let dot_request_stop = Arc::new(AtomicBool::new(false));
-        spawn_dot_request_watcher(
-            app_home.clone(),
-            Arc::clone(&dot_request_pending),
-            Arc::clone(&dot_request_stop),
-            cc.egui_ctx.clone(),
-        );
         let last_overlay_phase = hotkeys.overlay_state().phase;
         let last_listen_only_in_overlay = settings.listen_only_in_overlay;
         Self {
             active_page: PageKind::default(),
             control_bar: ControlBarState::default(),
             command_palette: CommandPaletteState::default(),
+            #[cfg(feature = "dot")]
             dot_delivery: DotDelivery::default(),
-            dot_request_pending,
-            dot_request_stop,
-            dot_prompt_until: None,
+            #[cfg(feature = "dot")]
+            dot_requests: DotRequestWatcher::start(app_home.clone(), cc.egui_ctx.clone()),
             rail_state: NavRailState::default(),
             views: StudioViews::default(),
             daemon,
@@ -548,6 +540,10 @@ impl StudioApp {
     fn show_active_view(&mut self, ui: &mut Ui) {
         match self.active_page {
             PageKind::Live => {
+                #[cfg(feature = "dot")]
+                let (ready, armed) = (self.dot_delivery.ready(), self.dot_delivery.is_armed());
+                #[cfg(not(feature = "dot"))]
+                let (ready, armed) = (false, false);
                 if let Some(action) = live::show(
                     ui,
                     &mut self.views.live,
@@ -555,8 +551,8 @@ impl StudioApp {
                     &self.diagnostics,
                     self.settings.mode,
                     self.settings.listen_only_in_overlay,
-                    self.dot_delivery.ready(),
-                    self.dot_delivery.is_armed(),
+                    ready,
+                    armed,
                 ) {
                     let ctx = ui.ctx().clone();
                     match action {
@@ -570,8 +566,8 @@ impl StudioApp {
                             self.control_bar.open_in_vs_code(path, ctx);
                         }
                         LiveViewAction::ReplayUnsentToDot => {
-                            let mut data = self.session.lock();
-                            self.dot_delivery.replay_unsent(&mut data);
+                            #[cfg(feature = "dot")]
+                            self.dot_delivery.replay_unsent(&mut self.session.lock());
                         }
                     }
                 }
@@ -821,22 +817,8 @@ impl StudioApp {
         (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
     }
 
-    fn tick_background(&mut self, ctx: &Context) {
-        self.handle_tray_and_minimize(ctx);
-        let now = Instant::now();
-        if self.settings.private || self.dot_delivery.is_armed() {
-            self.dot_prompt_until = None;
-            if self.dot_request_pending.swap(false, Ordering::AcqRel) {
-                let _consumed = dot_share_request::take(&self.app_home);
-            }
-        } else if !self.hidden_to_tray
-            && self.dot_request_pending.swap(false, Ordering::AcqRel)
-            && dot_share_request::take(&self.app_home)
-            && self.dot_prompt_until.is_none_or(|until| until <= now)
-        {
-            self.dot_prompt_until = Some(now + Duration::from_secs(30));
-        }
-        self.session.poll();
+    #[cfg(feature = "dot")]
+    fn sync_dot_delivery(&mut self) {
         let request = self.hotkeys.sync_delivery(
             &mut self.settings.delivery,
             !self.settings.private && self.dot_delivery.ready(),
@@ -851,7 +833,25 @@ impl StudioApp {
         }
         self.dot_delivery
             .tick_studio(&mut data, self.settings.private);
-        drop(data);
+    }
+
+    fn tick_background(&mut self, ctx: &Context) {
+        self.handle_tray_and_minimize(ctx);
+        let now = Instant::now();
+        #[cfg(feature = "dot")]
+        self.dot_requests.poll(
+            &self.app_home,
+            self.settings.private || self.dot_delivery.is_armed(),
+            self.hidden_to_tray,
+            now,
+        );
+        self.session.poll();
+        #[cfg(feature = "dot")]
+        self.sync_dot_delivery();
+        #[cfg(not(feature = "dot"))]
+        let _ = self
+            .hotkeys
+            .sync_delivery(&mut self.settings.delivery, false, false, false);
         self.session.poll_idle_unload(self.model_idle_timeout());
         let overlay = self.hotkeys.overlay_state();
         let overlay_active = matches!(
@@ -921,33 +921,6 @@ impl StudioApp {
     }
 }
 
-fn spawn_dot_request_watcher(
-    app_home: AppHome,
-    pending: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    ctx: Context,
-) {
-    if let Err(error) = ThreadBuilder::new()
-        .name("transcriber-dot-request".into())
-        .spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if dot_share_request::peek(&app_home) {
-                    pending.store(true, Ordering::Release);
-                    ctx.request_repaint();
-                }
-                for _ in 0..4 {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        })
-    {
-        tracing::warn!(%error, "could not start Dot share-request watcher thread");
-    }
-}
-
 fn studio_header(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     let colors = StudioTheme::for_ui(ui);
     let inner = Frame::new()
@@ -971,6 +944,7 @@ impl eframe::App for StudioApp {
 
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.tick_background(ctx);
+        #[cfg(feature = "dot")]
         if self.dot_delivery.is_active() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1014,8 +988,11 @@ impl eframe::App for StudioApp {
         ui.spacing_mut().item_spacing.y = 0.0;
         studio_header(ui, |ui| {
             ui.spacing_mut().item_spacing.y = prev_spacing_y;
+            #[cfg(feature = "dot")]
             let dot_armed = self.dot_delivery.is_armed();
+            #[cfg(feature = "dot")]
             let dot_delivery = &mut self.dot_delivery;
+            #[cfg(feature = "dot")]
             let mut dot_action = None;
             control_bar::show(
                 ui,
@@ -1024,7 +1001,13 @@ impl eframe::App for StudioApp {
                 &mut self.devices,
                 &mut self.session,
                 &mut self.command_palette,
+                #[cfg(feature = "dot")]
                 dot_armed,
+                #[cfg(not(feature = "dot"))]
+                false,
+                #[cfg(not(feature = "dot"))]
+                |_, _, _| {},
+                #[cfg(feature = "dot")]
                 |ui, settings, session| {
                     let dot_snapshot = DotBatcherSnapshot::from_studio(&session.lock());
                     dot_action = dot_delivery.show(
@@ -1039,30 +1022,19 @@ impl eframe::App for StudioApp {
             #[cfg(windows)]
             self.dpi_guard
                 .set_minimize_to_tray(self.settings.minimize_to_tray && self.tray.available());
-            if !self.settings.private
-                && !self.dot_delivery.is_armed()
-                && self
-                    .dot_prompt_until
-                    .is_some_and(|until| until > Instant::now())
+            #[cfg(feature = "dot")]
             {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("A local tool requested Send to Dot. Open Settings to arm sharing.");
-                    if !self.control_bar.settings_open && ui.small_button("Open Settings").clicked()
-                    {
-                        self.control_bar.settings_open = true;
-                    }
-                    if ui.small_button("Dismiss").clicked() {
-                        self.dot_prompt_until = None;
-                    }
-                });
+                if !self.settings.private && !self.dot_delivery.is_armed() {
+                    self.dot_requests
+                        .show_prompt(ui, &mut self.control_bar.settings_open);
+                }
+                let mut data = self.session.lock();
+                self.dot_delivery
+                    .configure_studio(&mut data, self.settings.delivery);
+                if let Some(action) = dot_action {
+                    self.dot_delivery.apply_studio_action(&mut data, action);
+                }
             }
-            let mut data = self.session.lock();
-            self.dot_delivery
-                .configure_studio(&mut data, self.settings.delivery);
-            if let Some(action) = dot_action {
-                self.dot_delivery.apply_studio_action(&mut data, action);
-            }
-            drop(data);
         });
         self.sync_transcript_folder();
         let rail_rect = nav_rail::reserve_rail_strip(ui, self.active_page);
@@ -1100,7 +1072,8 @@ impl eframe::App for StudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.dot_request_stop.store(true, Ordering::Release);
+        #[cfg(feature = "dot")]
+        self.dot_requests.stop();
         let current_settings = StudioSettings::from_session(&self.settings);
         if current_settings != self.saved_studio_settings
             && let Err(error) = current_settings.save(&self.app_home)
@@ -1113,8 +1086,10 @@ impl eframe::App for StudioApp {
         {
             tracing::warn!(%error, "Failed to save Studio window placement on exit");
         }
+        #[cfg(feature = "dot")]
         self.dot_delivery
             .disconnect_studio(&mut self.session.lock());
+        #[cfg(feature = "dot")]
         self.dot_delivery.flush_cursor_writer();
         self.hotkeys.shutdown();
         self.tray.shutdown();

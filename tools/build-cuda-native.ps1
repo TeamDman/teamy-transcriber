@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$CudaRoot = $env:CUDA_PATH)
+param(
+    [string]$CudaRoot = $env:CUDA_PATH,
+    [ValidateSet('Standalone', 'Dot')][string]$BuildProfile = 'Standalone'
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -13,9 +16,10 @@ $savedCuda = $env:CUDA_PATH
 Push-Location $repo
 try {
     $env:CUDA_PATH = $cuda
-    & cargo build --release --locked
+    $features = if ($BuildProfile -eq 'Dot') { @('--features', 'dot') } else { @() }
+    & cargo build --release --locked @features
     if ($LASTEXITCODE -ne 0) { throw 'Native release build failed.' }
-    $metadata = & cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+    $metadata = & cargo metadata --locked --no-deps --format-version 1 @features | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the Cargo target directory.' }
     $output = Join-Path $metadata.target_directory 'release'
     foreach ($pattern in @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll')) {

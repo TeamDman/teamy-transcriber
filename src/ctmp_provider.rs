@@ -4,7 +4,9 @@ use crate::cli::daemon::status::DaemonStatusArgs;
 use crate::cli::daemon::stop::DaemonStopArgs;
 use crate::cli::document::list::DocumentListArgs;
 use crate::cli::document::show::DocumentShowArgs;
+#[cfg(feature = "dot")]
 use crate::cli::dot_bridge::request_share::DotBridgeRequestShareArgs;
+#[cfg(feature = "dot")]
 use crate::cli::dot_bridge::status::DotBridgeStatusArgs;
 use crate::cli::listen::ListenArgs;
 use crate::cli::microphone::transcribe::MicrophoneTranscribeArgs;
@@ -248,10 +250,12 @@ async fn invoke(
         ["teamy-transcriber", "window", "hide"] => {
             invoke_op::<WindowHideArgs>(json, &(), &token, &events).await?;
         }
+        #[cfg(feature = "dot")]
         ["teamy-transcriber", "dot-bridge", "request-share"] => {
             invoke_op::<DotBridgeRequestShareArgs>(json, &AppHome::resolve()?, &token, &events)
                 .await?;
         }
+        #[cfg(feature = "dot")]
         ["teamy-transcriber", "dot-bridge", "status"] => {
             invoke_op::<DotBridgeStatusArgs>(json, &(), &token, &events).await?;
         }
@@ -343,7 +347,7 @@ mod tests {
     use cloud_terrastodon_registry::Effect;
 
     #[test]
-    fn manifest_describes_capture_voice_contract_and_read_only_dot_status() -> Result<()> {
+    fn manifest_describes_capture_voice_and_enabled_operations() -> Result<()> {
         let manifest = registration()?;
         let decoded = Manifest::decode(manifest.encode()?.as_bytes())?;
         let descriptor = &decoded.mods[0];
@@ -401,6 +405,19 @@ mod tests {
             assert!(!stream_node.supports_pause);
         }
 
+        assert_eq!(root.child("dot-bridge").is_some(), cfg!(feature = "dot"));
+
+        let transcribe = root.child("transcribe").unwrap().contract.as_ref().unwrap();
+        assert!(matches!(transcribe.output, Output::Value(_)));
+        assert_eq!(transcribe.effects, [Effect::Read, Effect::Write]);
+        Ok(())
+    }
+
+    #[cfg(feature = "dot")]
+    #[test]
+    fn dot_manifest_exposes_status_and_prompt_without_authorizing_delivery() -> Result<()> {
+        let manifest = registration()?;
+        let root = &manifest.mods[0].commands[0];
         let bridge = root.child("dot-bridge").unwrap();
         assert_eq!(bridge.children.len(), 4);
         let connect = bridge.child("connect").unwrap().contract.as_ref().unwrap();
@@ -417,10 +434,6 @@ mod tests {
         let status = bridge.child("status").unwrap().contract.as_ref().unwrap();
         assert!(matches!(status.output, Output::Value(_)));
         assert_eq!(status.effects, [Effect::Read]);
-
-        let transcribe = root.child("transcribe").unwrap().contract.as_ref().unwrap();
-        assert!(matches!(transcribe.output, Output::Value(_)));
-        assert_eq!(transcribe.effects, [Effect::Read, Effect::Write]);
         Ok(())
     }
 
@@ -663,6 +676,7 @@ mod tests {
         )?;
         check_empty::<UtterancesArgs>(descriptor, &["teamy-transcriber", "utterances"], false)?;
         check_empty::<WindowListArgs>(descriptor, &["teamy-transcriber", "window", "list"], false)?;
+        #[cfg(feature = "dot")]
         check_empty::<DotBridgeStatusArgs>(
             descriptor,
             &["teamy-transcriber", "dot-bridge", "status"],

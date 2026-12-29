@@ -9,8 +9,11 @@ pub mod console_log_buffer;
 mod ctmp_provider;
 pub mod daemon;
 pub mod domain;
+#[cfg(feature = "dot")]
 mod dot_bridge;
+#[cfg(feature = "dot")]
 mod dot_message;
+#[cfg(feature = "dot")]
 mod dot_share_request;
 mod elapsed_duration;
 pub mod gui;

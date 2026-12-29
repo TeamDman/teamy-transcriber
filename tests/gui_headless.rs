@@ -129,6 +129,7 @@ fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()
     struct ThemeReport {
         theme: String,
         minimize_to_tray: bool,
+        #[cfg(feature = "dot")]
         send_phonemes: bool,
     }
     let temp = tempfile::tempdir()?;
@@ -157,6 +158,10 @@ fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()
         Ok(facet_json::from_slice(&result.stdout)?)
     };
     assert_eq!(read()?.theme, "system");
+    assert_eq!(
+        prefs(&["--send-phonemes", "off"])?.status.success(),
+        cfg!(feature = "dot")
+    );
     for theme in ["light", "dark", "system"] {
         let changed = prefs(&["--theme", theme])?;
         assert!(
@@ -166,10 +171,14 @@ fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()
         );
         let saved = read()?;
         assert_eq!(saved.theme, theme);
-        assert!(saved.minimize_to_tray && !saved.send_phonemes);
+        assert!(saved.minimize_to_tray);
+        #[cfg(feature = "dot")]
+        assert!(!saved.send_phonemes);
         assert!(prefs(&["--minimize-to-tray", "off"])?.status.success());
         let partial = read()?;
-        assert!(!partial.minimize_to_tray && !partial.send_phonemes);
+        assert!(!partial.minimize_to_tray);
+        #[cfg(feature = "dot")]
+        assert!(!partial.send_phonemes);
         assert_eq!(partial.theme, theme);
         assert!(prefs(&["--minimize-to-tray", "default"])?.status.success());
         assert!(!prefs(&["--theme", "invalid"])?.status.success());

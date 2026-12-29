@@ -19,6 +19,7 @@ use eyre::Context;
 use eyre::Result;
 use std::fmt::Write as _;
 use std::fs::File;
+#[cfg(any(test, feature = "dot"))]
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::Path;
@@ -214,6 +215,7 @@ impl StudioTranscriptFile {
     }
 }
 
+#[cfg(any(test, feature = "dot"))]
 /// Append one serialized [`StudioTranscriptEvent`] line to an existing `.detailed.ndjson`
 /// file using OS append semantics so concurrent writers never overwrite each other.
 ///

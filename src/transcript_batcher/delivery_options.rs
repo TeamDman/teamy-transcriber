@@ -1,5 +1,7 @@
 use facet::Facet;
+#[cfg(feature = "dot")]
 use std::borrow::Cow;
+#[cfg(feature = "dot")]
 use teamy_dot_bridge_protocol::MAX_EXCERPT_BYTES;
 
 /// Persists only preferences. A live permission to send is never saved.
@@ -30,6 +32,7 @@ impl Default for DeliveryOptions {
 }
 
 impl DeliveryOptions {
+    #[cfg(feature = "dot")]
     /// Inputs must come from one finalized microphone window. Never split an
     /// annotation away from its words or emit IPA as a standalone message.
     pub(crate) fn annotated<'a>(&self, words: &'a str, ipa: &str) -> Cow<'a, str> {

@@ -304,8 +304,11 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
                         ui.set_min_width(ui.available_width());
                         // A running session disables Chunk, but never the theme picker.
                         control_bar::show_session_settings_row(ui, &mut v.settings, true);
-                        ui.separator();
-                        let _ = v.dot.arm_checkbox(ui);
+                        #[cfg(feature = "dot")]
+                        {
+                            ui.separator();
+                            let _ = v.dot.arm_checkbox(ui);
+                        }
                     });
                 }
                 let strip = nav_rail::reserve_rail_strip(ui, page);
@@ -340,10 +343,7 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
             files.push(save(root, label, scale, &image)?);
         }
         let data = v.studio.lock().map_err(|_poisoned| eyre!("Fixture lock"))?;
-        ensure!(
-            !data.dot_batches.is_armed() && data.dot_batches.unsent_batches() == 0,
-            "Sharing changed"
-        );
+        ensure!(data.sharing_status() == (false, 0), "Sharing changed");
         let document = data.active_document().appendix.id;
         drop(data);
         let editor_size = if scale > 1.0 { [630, 345] } else { [510, 220] };

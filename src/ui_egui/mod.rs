@@ -8,8 +8,11 @@ pub mod command_palette;
 pub mod control_bar;
 pub mod control_bar_state;
 pub mod daemon_bridge;
+#[cfg(feature = "dot")]
 mod dot_delivery;
 pub mod dot_delivery_cursor;
+#[cfg(feature = "dot")]
+mod dot_request_watcher;
 pub mod fonts;
 pub(crate) mod headless;
 pub mod hotkeys;

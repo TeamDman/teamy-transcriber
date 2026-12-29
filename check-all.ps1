@@ -39,6 +39,10 @@ Invoke-Step -Label "format check" -Action {
 	rustup run nightly -- cargo fmt -- --check
 }
 
+Invoke-Step -Label "standalone build and test targets" -Action {
+	cargo check --locked --workspace --all-targets
+}
+
 Invoke-Step -Label "clippy lint check" -Action {
 	cargo clippy --workspace --all-targets --all-features --no-deps -- -D warnings
 }

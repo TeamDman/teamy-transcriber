@@ -12,8 +12,11 @@ use eyre::Result;
 use eyre::eyre;
 use std::process::Stdio;
 use std::time::Duration;
+#[cfg(feature = "dot")]
 use teamy_transcriber::cli::dot_bridge::request_share::DotBridgeRequestShareArgs;
+#[cfg(feature = "dot")]
 use teamy_transcriber::cli::dot_bridge::status::DotBridgeStatus;
+#[cfg(feature = "dot")]
 use teamy_transcriber::cli::dot_bridge::status::DotBridgeStatusArgs;
 use teamy_transcriber::daemon::DaemonStatusReport;
 
@@ -56,6 +59,35 @@ async fn invoke_single_item(
     received
 }
 
+#[cfg(feature = "dot")]
+async fn check_dot_operations(client: &CtmpClient, home: &FixtureHome) -> Result<()> {
+    // Compare the same read-only operation in both entry points.
+    let probe = tokio::process::Command::new(env!("CARGO_BIN_EXE_teamy-transcriber"))
+        .env("TEAMY_TRANSCRIBER_HOME_DIR", &home.0)
+        .args(["--output-format", "json", "dot-bridge", "status"])
+        .output()
+        .await?;
+    assert!(probe.status.success());
+    let expected: DotBridgeStatus = facet_json::from_slice(&probe.stdout)?;
+    let status_json = invoke_single_item(
+        client,
+        &["teamy-transcriber", "dot-bridge", "status"],
+        facet_json::to_string(&DotBridgeStatusArgs {})?,
+    )
+    .await?;
+    let status: DotBridgeStatus = facet_json::from_str(&status_json)?;
+    assert_eq!(status, expected);
+
+    let prompt_json = invoke_single_item(
+        client,
+        &["teamy-transcriber", "dot-bridge", "request-share"],
+        facet_json::to_string(&DotBridgeRequestShareArgs {})?,
+    )
+    .await?;
+    assert!(prompt_json.contains("Requested"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn binary_exports_and_serves_a_read_only_v3_operation() -> Result<()> {
     let exe = env!("CARGO_BIN_EXE_teamy-transcriber");
@@ -77,14 +109,6 @@ async fn binary_exports_and_serves_a_read_only_v3_operation() -> Result<()> {
         let home = std::env::temp_dir().join(format!("teamy-ctmp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&home)?;
         let home = FixtureHome(home);
-        // The app-owned routing selection is shared with the CTMP process.
-        // Compare against a read-only probe instead of assuming a fresh machine.
-        let probe = tokio::process::Command::new(exe)
-            .args(["--output-format", "json", "dot-bridge", "status"])
-            .output()
-            .await?;
-        assert!(probe.status.success());
-        let expected: DotBridgeStatus = facet_json::from_slice(&probe.stdout)?;
         let mut child = tokio::process::Command::new(exe)
             .env("TEAMY_TRANSCRIBER_HOME_DIR", &home.0)
             .arg("--ctmp-serve")
@@ -101,22 +125,8 @@ async fn binary_exports_and_serves_a_read_only_v3_operation() -> Result<()> {
             .map_err(|e| eyre!("Vox: {e:?}"))?;
         assert_eq!(client.describe().await?, manifest.encode()?);
 
-        let status_json = invoke_single_item(
-            &client,
-            &["teamy-transcriber", "dot-bridge", "status"],
-            facet_json::to_string(&DotBridgeStatusArgs {})?,
-        )
-        .await?;
-        let status: DotBridgeStatus = facet_json::from_str(&status_json)?;
-        assert_eq!(status, expected);
-
-        let prompt_json = invoke_single_item(
-            &client,
-            &["teamy-transcriber", "dot-bridge", "request-share"],
-            facet_json::to_string(&DotBridgeRequestShareArgs {})?,
-        )
-        .await?;
-        assert!(prompt_json.contains("Requested"));
+        #[cfg(feature = "dot")]
+        check_dot_operations(&client, &home).await?;
 
         let docs_json = invoke_single_item(
             &client,
@@ -147,8 +157,13 @@ async fn binary_exports_and_serves_a_read_only_v3_operation() -> Result<()> {
         assert!(windows_json.starts_with('['));
 
         let marker = home.0.join("dot-share-request");
+        assert_eq!(marker.exists(), cfg!(feature = "dot"));
+        #[cfg(feature = "dot")]
         assert_eq!(std::fs::read(marker)?, Vec::<u8>::new());
-        assert_eq!(std::fs::read_dir(&home.0)?.count(), 1);
+        assert_eq!(
+            std::fs::read_dir(&home.0)?.count(),
+            usize::from(cfg!(feature = "dot"))
+        );
         drop(client);
         child.kill().await?;
         Ok::<(), eyre::Report>(())

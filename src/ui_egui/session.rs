@@ -34,10 +34,14 @@ use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
 use crate::storage::RecordingStore;
+#[cfg(feature = "dot")]
 use crate::transcript_batcher::CaptureOutcome;
 use crate::transcript_batcher::DeliveryOptions;
+#[cfg(feature = "dot")]
 use crate::transcript_batcher::DisarmReason;
+#[cfg(feature = "dot")]
 use crate::transcript_batcher::ReplayUtterance;
+#[cfg(feature = "dot")]
 use crate::transcript_batcher::TranscriptBatcher;
 use crate::ui_egui::dot_delivery_cursor::DotDeliveryCursor;
 use crate::ui_egui::transcript_directory::TranscriptDirectory;
@@ -490,6 +494,7 @@ pub struct StudioData {
     appendix_writer: crate::composition::DraftWriter,
     pub(crate) active_detailed_transcript: Option<PathBuf>,
     pub(crate) playback_notice: Option<String>,
+    #[cfg(feature = "dot")]
     pub(super) dot_batches: TranscriptBatcher,
     dot_tracking_after_drop: bool,
     dot_delivered_through_seq: Option<u64>,
@@ -528,6 +533,7 @@ impl Default for StudioData {
             appendix_writer: crate::composition::DraftWriter::default(),
             active_detailed_transcript: None,
             playback_notice: None,
+            #[cfg(feature = "dot")]
             dot_batches: TranscriptBatcher::default(),
             dot_tracking_after_drop: false,
             dot_delivered_through_seq: None,
@@ -688,12 +694,14 @@ impl StudioData {
         self.private
     }
 
+    #[cfg(feature = "dot")]
     /// Control whether newly captured microphone utterances are marked `Unsent`
     /// after an unexpected Dot drop so the user can replay them on reconnect.
     pub(crate) fn set_dot_tracking_after_drop(&mut self, active: bool) {
         self.dot_tracking_after_drop = active && !self.private;
     }
 
+    #[cfg(feature = "dot")]
     /// Update the Dot delivery status of one tracked utterance sequence.
     pub(crate) fn set_utterance_dot_state(&mut self, utterance_seq: u64, state: UtteranceDotState) {
         for doc in &mut self.documents {
@@ -710,6 +718,7 @@ impl StudioData {
         }
     }
 
+    #[cfg(feature = "dot")]
     /// Update the Dot delivery status of multiple tracked utterance sequences.
     pub(crate) fn set_utterances_dot_state(
         &mut self,
@@ -721,6 +730,7 @@ impl StudioData {
         }
     }
 
+    #[cfg(feature = "dot")]
     /// Mark acknowledged utterances as `Delivered`, advance the monotonic delivery
     /// cursor, and group them by their owning `.detailed.ndjson` file path.
     pub(crate) fn record_dot_delivered(
@@ -757,6 +767,7 @@ impl StudioData {
         by_file
     }
 
+    #[cfg(feature = "dot")]
     /// Collect all eligible unsent/missed microphone utterances in monotonic order
     /// for explicit user-approved replay to Dot.
     #[must_use]
@@ -781,6 +792,22 @@ impl StudioData {
             .collect();
         unsent.sort_by_key(|item| item.utterance_seq);
         unsent
+    }
+
+    /// State reported by the headless safety checks. Standalone has no delivery queue.
+    pub(super) fn sharing_status(&self) -> (bool, usize) {
+        #[cfg(feature = "dot")]
+        {
+            (
+                self.dot_batches.is_armed(),
+                self.dot_batches.unsent_batches(),
+            )
+        }
+        #[cfg(not(feature = "dot"))]
+        {
+            debug_assert_eq!(self.dot_delivery_cursor(), DotDeliveryCursor::default());
+            (false, 0)
+        }
     }
 
     /// Project the current per-utterance Dot delivery cursor summary for Studio UI.
@@ -832,6 +859,7 @@ impl StudioData {
         cursor
     }
 
+    #[cfg(feature = "dot")]
     /// Finish the current Dot popup window and mark any discarded utterances accurately.
     pub(crate) fn finish_dot_popup(&mut self, commit: bool) -> bool {
         let (discarded_any, discarded_seqs) = self.dot_batches.finish_popup_tracked(commit);
@@ -852,6 +880,7 @@ impl StudioData {
         }
     }
 
+    #[cfg(feature = "dot")]
     /// Read only the current finalized entry on explicit request. Never search
     /// older documents, playback or pre-connection history for a fallback.
     pub(super) fn latest_dot_words(&self, since: DateTime<Utc>) -> Option<(String, String)> {
@@ -1349,6 +1378,7 @@ impl StudioData {
                 let source = StudioSource::from_live(source);
                 let has_text = !snippet.is_empty() || !phoneme_snippet.is_empty();
                 let assigned_seq = has_text.then(|| self.allocate_utterance_seq(utterance_seq));
+                #[cfg(feature = "dot")]
                 let dot_state = if !self.private
                     && source == StudioSource::Microphone
                     && !snippet.trim().is_empty()
@@ -1388,6 +1418,8 @@ impl StudioData {
                 } else {
                     UtteranceDotState::NotTargeted
                 };
+                #[cfg(not(feature = "dot"))]
+                let dot_state = UtteranceDotState::NotTargeted;
                 if let Some(seq) = assigned_seq {
                     let detailed_transcript_path = self.active_detailed_transcript.clone();
                     self.append_utterance(TranscriptUtterance {
@@ -2430,6 +2462,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dot")]
     fn dot_sharing_projects_only_new_microphone_words() {
         let mut studio = StudioData::default();
         let wall = Utc::now();
@@ -2486,6 +2519,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dot")]
     fn dot_out_of_order_microphone_windows_keep_their_own_ipa() {
         let mut studio = StudioData::default();
         let wall = Utc::now();

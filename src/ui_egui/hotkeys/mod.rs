@@ -62,7 +62,7 @@ impl HotkeyAction {
                 "Copy the active transcript to the clipboard, start a fresh document, and paste into the focused app."
             }
             Self::ToggleDictationOverlay => {
-                "First press opens a floating waveform and live transcript near your cursor. Second press finishes dictation using the popup’s paste and Dot settings. × cancels pending dictation."
+                "First press opens a floating waveform and live transcript near your cursor. Second press finishes dictation using the popup’s settings. × cancels pending dictation."
             }
         }
     }
@@ -782,6 +782,7 @@ pub(crate) fn open_dictation_overlay(
             data.new_document();
         }
         data.return_to_live_document();
+        #[cfg(feature = "dot")]
         data.dot_batches.open_popup(opened_at.timestamp_micros());
     }
     if let Ok(mut state) = shared.lock() {

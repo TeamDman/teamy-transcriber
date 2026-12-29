@@ -35,6 +35,7 @@ pub struct StudioPreferencesArgs {
     #[facet(args::named)]
     #[arbitrary(default)]
     pub minimize_to_tray: Option<Switch>,
+    #[cfg(feature = "dot")]
     /// Include matching IPA in shared microphone words (on, off, default). Never arms sharing.
     #[facet(args::named)]
     #[arbitrary(default)]
@@ -45,13 +46,15 @@ pub struct StudioPreferencesArgs {
 struct SavedPreferences {
     theme: StudioThemePreference,
     minimize_to_tray: bool,
+    #[cfg(feature = "dot")]
     send_phonemes: bool,
 }
 
 impl StudioPreferencesArgs {
     pub(crate) fn invoke(self, home: &AppHome) -> eyre::Result<CliOutput> {
-        let write =
-            self.theme.is_some() || self.minimize_to_tray.is_some() || self.send_phonemes.is_some();
+        let write = self.theme.is_some() || self.minimize_to_tray.is_some();
+        #[cfg(feature = "dot")]
+        let write = write || self.send_phonemes.is_some();
         let _guard = write
             .then(|| StudioSettings::lock_home(home, true))
             .transpose()?;
@@ -63,6 +66,7 @@ impl StudioPreferencesArgs {
         if let Some(value) = self.minimize_to_tray {
             saved.minimize_to_tray = value.resolve(defaults.minimize_to_tray);
         }
+        #[cfg(feature = "dot")]
         if let Some(value) = self.send_phonemes {
             saved.delivery.send_phonemes = value.resolve(defaults.delivery.send_phonemes);
         }
@@ -73,6 +77,7 @@ impl StudioPreferencesArgs {
             SavedPreferences {
                 theme: saved.theme,
                 minimize_to_tray: saved.minimize_to_tray,
+                #[cfg(feature = "dot")]
                 send_phonemes: saved.delivery.send_phonemes,
             },
             None,
@@ -92,6 +97,7 @@ fn preferences_preserve_private_settings_and_refuse_live_writes() -> eyre::Resul
     let change = || StudioPreferencesArgs {
         theme: Some(StudioThemePreference::Dark),
         minimize_to_tray: Some(Switch::Off),
+        #[cfg(feature = "dot")]
         send_phonemes: Some(Switch::On),
     };
     let guard = StudioSettings::lock_home(&home, false)?;
@@ -101,10 +107,12 @@ fn preferences_preserve_private_settings_and_refuse_live_writes() -> eyre::Resul
     change().invoke(&home)?;
     let saved = StudioSettings::load(&home)?;
     assert_eq!(saved.theme, StudioThemePreference::Dark);
-    assert!(!saved.minimize_to_tray && saved.delivery.send_phonemes && saved.private);
+    assert!(!saved.minimize_to_tray && saved.private);
+    assert_eq!(saved.delivery.send_phonemes, cfg!(feature = "dot"));
     StudioPreferencesArgs {
         theme: Some(StudioThemePreference::System),
         minimize_to_tray: Some(Switch::Default),
+        #[cfg(feature = "dot")]
         send_phonemes: Some(Switch::Default),
     }
     .invoke(&home)?;

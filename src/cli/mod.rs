@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod decode_token_limit;
 pub mod doctor;
 pub mod document;
+#[cfg(feature = "dot")]
 pub mod dot_bridge;
 pub mod facet_shape;
 pub mod global_args;
@@ -140,6 +141,7 @@ pub enum Command {
     History(history::HistoryArgs),
     /// Inspect saved transcript documents.
     Document(DocumentArgs),
+    #[cfg(feature = "dot")]
     /// Inspect the local opt-in Send to Dot bridge.
     DotBridge(dot_bridge::DotBridgeArgs),
     /// Home-related commands.
@@ -205,6 +207,7 @@ impl Command {
             Command::Composer(args) => args.invoke(app_home, cancellation).await,
             Command::History(args) => args.invoke(app_home, cancellation).await,
             Command::Document(args) => args.invoke(app_home).await,
+            #[cfg(feature = "dot")]
             Command::DotBridge(args) => args.invoke(app_home, cancellation).await,
             Command::Home(args) => args.invoke(app_home).await,
             Command::Gui(args) => args.invoke(app_home, cache_home, cancellation).await,

@@ -475,10 +475,12 @@ fn show_settings_drawer(
         show_session_settings_row(ui, settings, running);
         ui.add_space(4.0);
         show_storage_settings_row(ui, state, settings, session, running);
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-        show_dot_settings(ui, settings, session);
+        if cfg!(feature = "dot") {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            show_dot_settings(ui, settings, session);
+        }
     });
 }
 

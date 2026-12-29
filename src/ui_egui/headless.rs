@@ -3,6 +3,7 @@
 mod preview_theme;
 mod raster;
 mod screenshots;
+#[cfg(feature = "dot")]
 use super::dot_delivery::DotDelivery;
 use super::session::DiagnosticsInfo;
 use super::session::SessionSettings;
@@ -70,6 +71,7 @@ struct Viewport {
     live: LiveViewState,
     settings: SessionSettings,
     diagnostics: DiagnosticsInfo,
+    #[cfg(feature = "dot")]
     dot: DotDelivery,
 }
 
@@ -137,6 +139,7 @@ impl Viewport {
                 vad_present: true,
                 cuda_label: String::new(),
             },
+            #[cfg(feature = "dot")]
             dot: DotDelivery::default(),
         }
     }
@@ -155,11 +158,18 @@ impl Viewport {
         root.outer_rect = Some(rect);
         root.focused = Some(true);
         self.frames += 1;
+        #[cfg(feature = "dot")]
         let mut requested = false;
         let mut output = self.ctx.run_ui(input, |ui| {
             // Render the actual unverified control. Never dispatch its action,
             // even if a regression were to make the checkbox clickable.
-            requested |= self.dot.arm_checkbox(ui).is_some();
+            #[cfg(feature = "dot")]
+            let (ready, armed) = {
+                requested |= self.dot.arm_checkbox(ui).is_some();
+                (self.dot.ready(), self.dot.is_armed())
+            };
+            #[cfg(not(feature = "dot"))]
+            let (ready, armed) = (false, false);
             let _action = live::show(
                 ui,
                 &mut self.live,
@@ -167,11 +177,12 @@ impl Viewport {
                 &self.diagnostics,
                 self.settings.mode,
                 self.settings.listen_only_in_overlay,
-                self.dot.ready(),
-                self.dot.is_armed(),
+                ready,
+                armed,
             );
         });
         output.textures_delta.clear();
+        #[cfg(feature = "dot")]
         ensure!(!requested, "Unverified sharing requested consent");
         ensure!(
             output.platform_output.commands.is_empty(),
@@ -222,7 +233,16 @@ pub(crate) fn run() -> Result<HeadlessReport> {
     let mut viewport = Viewport::fixture();
     viewport.frame(vec![])?;
     let start = viewport.frame(vec![])?;
+    #[cfg(feature = "dot")]
     let guarded = viewport.click(&start, "Send messages to Dot")?;
+    #[cfg(not(feature = "dot"))]
+    let guarded = {
+        ensure!(
+            !start.contains("Send messages to Dot"),
+            "Standalone exposed a sharing control"
+        );
+        viewport.frame(vec![])?
+    };
     let words_only = viewport.click(&guarded, "Show IPA")?;
     viewport.size = vec2(760.0, 520.0);
     viewport.frame(vec![])?;
@@ -232,6 +252,9 @@ pub(crate) fn run() -> Result<HeadlessReport> {
         .studio
         .lock()
         .map_err(|_poisoned| eyre!("Studio fixture unavailable"))?;
+    let (sharing_armed, pending_batches) = data.sharing_status();
+    #[cfg(feature = "dot")]
+    let sharing_armed = sharing_armed || viewport.dot.is_armed();
     let report = HeadlessReport {
         display: "headless",
         view: "live",
@@ -247,8 +270,8 @@ pub(crate) fn run() -> Result<HeadlessReport> {
             .first()
             .and_then(|doc| doc.utterances.first())
             .is_some_and(|line| line.words == WORDS && line.phonemes == IPA),
-        sharing_armed: viewport.dot.is_armed() || data.dot_batches.is_armed(),
-        pending_batches: data.dot_batches.unsent_batches(),
+        sharing_armed,
+        pending_batches,
     };
     ensure!(
         start.contains(PLAIN_PATH) && start.contains(DETAILED_PATH),
