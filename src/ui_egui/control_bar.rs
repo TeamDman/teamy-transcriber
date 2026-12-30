@@ -8,6 +8,7 @@ use crate::live_microphone::ModelComponent;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
 use crate::ui_egui::command_palette::CommandPaletteState;
 use crate::ui_egui::control_bar_state::ControlBarState;
+use crate::ui_egui::daemon_bridge::StudioDaemonBridge;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_button;
 use crate::ui_egui::icons::icon_label_button;
@@ -102,13 +103,16 @@ pub fn show(
     settings: &mut SessionSettings,
     devices: &mut DeviceInventory,
     session: &mut SessionController,
+    daemon: &StudioDaemonBridge,
     palette: &mut CommandPaletteState,
     dot_armed: bool,
     show_dot_settings: impl FnOnce(&mut Ui, &mut SessionSettings, &SessionController),
 ) {
     let colors = StudioTheme::for_ui(ui);
     let telemetry = ControlTelemetry::read(session);
-    show_primary_strip(ui, state, settings, session, palette, &telemetry, dot_armed);
+    show_primary_strip(
+        ui, state, settings, session, daemon, palette, &telemetry, dot_armed,
+    );
 
     if let Some(loading) = &telemetry.loading {
         ui.add_space(4.0);
@@ -128,6 +132,10 @@ pub fn show(
         ui.add_space(4.0);
         ui.colored_label(colors.warning, notice);
     }
+    if let Some(notice) = &state.notice {
+        ui.add_space(4.0);
+        ui.colored_label(colors.success, notice);
+    }
     if let Some(error) = &state.error {
         ui.add_space(4.0);
         ui.colored_label(colors.danger, error);
@@ -139,19 +147,24 @@ pub fn show(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "primary strip coordinates transport, daemon model residency, transcript actions, and palette"
+)]
 fn show_primary_strip(
     ui: &mut Ui,
     state: &mut ControlBarState,
     settings: &SessionSettings,
     session: &mut SessionController,
+    daemon: &StudioDaemonBridge,
     palette: &mut CommandPaletteState,
     telemetry: &ControlTelemetry,
     dot_armed: bool,
 ) {
     let colors = StudioTheme::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
-        show_transport_button(ui, settings, session, telemetry);
-        show_live_status_cue(ui, settings, session, telemetry, dot_armed, state);
+        show_transport_button(ui, state, settings, session, telemetry);
+        show_live_status_cue(ui, settings, session, daemon, telemetry, dot_armed, state);
         ui.separator();
         show_active_transcript_actions(ui, state, settings, session, telemetry);
         ui.separator();
@@ -181,6 +194,7 @@ fn show_primary_strip(
 
 fn show_transport_button(
     ui: &mut Ui,
+    state: &mut ControlBarState,
     settings: &SessionSettings,
     session: &mut SessionController,
     telemetry: &ControlTelemetry,
@@ -206,6 +220,8 @@ fn show_transport_button(
     )
     .clicked()
     {
+        state.notice = None;
+        state.error = None;
         if running {
             session.stop();
         } else if let Err(error) = session.start(settings) {
@@ -218,6 +234,7 @@ fn show_live_status_cue(
     ui: &mut Ui,
     settings: &SessionSettings,
     session: &mut SessionController,
+    daemon: &StudioDaemonBridge,
     telemetry: &ControlTelemetry,
     dot_armed: bool,
     state: &mut ControlBarState,
@@ -260,7 +277,7 @@ fn show_live_status_cue(
         state.settings_open = true;
     }
 
-    show_model_residency(ui, settings, session);
+    show_model_residency(ui, state, settings, session, daemon);
 }
 
 /// Reserve room for every status at the current font scale, keeping adjacent controls still.
@@ -738,9 +755,19 @@ fn idle_timeout(settings: &SessionSettings) -> Option<Duration> {
     (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
 }
 
-fn show_model_residency(ui: &mut Ui, settings: &SessionSettings, session: &mut SessionController) {
+fn show_model_residency(
+    ui: &mut Ui,
+    state: &mut ControlBarState,
+    settings: &SessionSettings,
+    session: &mut SessionController,
+    daemon: &StudioDaemonBridge,
+) {
     let colors = StudioTheme::for_ui(ui);
-    if session.is_running() || !session.models_loaded() {
+    let daemon_status = daemon.status_snapshot();
+    let daemon_has_models = daemon_status.models.whisper_loaded
+        || daemon_status.models.phone_loaded
+        || daemon_status.models.vad_loaded;
+    if session.is_running() || (!session.models_loaded() && !daemon_has_models) {
         return;
     }
     ui.horizontal(|ui| {
@@ -754,12 +781,20 @@ fn show_model_residency(ui: &mut Ui, settings: &SessionSettings, session: &mut S
             },
         );
         ui.label(RichText::new(label).small().color(colors.muted));
+        let button_label = if state.is_unloading_models() {
+            "Unloading..."
+        } else {
+            "Unload"
+        };
         if ui
-            .small_button("Unload")
-            .on_hover_text("Free model memory now")
+            .add_enabled(
+                !state.is_unloading_models(),
+                Button::new(button_label).small(),
+            )
+            .on_hover_text("Free shared daemon and local model memory now")
             .clicked()
         {
-            let _ = session.unload_models();
+            state.start_model_unload(session, daemon, ui.ctx().clone(), true);
         }
     });
 }

@@ -183,9 +183,12 @@ impl DaemonListenSession {
             }
         }
 
-        // Drain any remaining buffered speech before completing the session.
-        if let Some((started_at, sample_rate, remaining)) =
-            window_buffer.take_all(self.keep_recording)
+        // Drain any remaining buffered speech when ending naturally (for example duration elapsed),
+        // skipping drain on explicit stop/shutdown so the lease releases immediately.
+        if !session_token.is_cancelled()
+            && !daemon_cancel.is_cancelled()
+            && let Some((started_at, sample_rate, remaining)) =
+                window_buffer.take_all(self.keep_recording)
         {
             let drain_token = CancellationToken::new();
             let _ = self

@@ -39,6 +39,7 @@ use eframe::egui::Stroke;
 use eframe::egui::StrokeKind;
 use eframe::egui::Ui;
 use eframe::egui::vec2;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Render the top-level Daemon page without blocking the UI paint thread.
@@ -59,6 +60,7 @@ pub fn show(
     let mut refresh_requested = false;
     let mut unload_requested = false;
     let mut observe_toggles: Vec<(SessionId, bool)> = Vec::new();
+    let mut stop_sessions: Vec<SessionId> = Vec::new();
     let mut action = show_snapshot(
         ui,
         state,
@@ -70,6 +72,7 @@ pub fn show(
         &mut refresh_requested,
         &mut unload_requested,
         &mut observe_toggles,
+        &mut stop_sessions,
     );
 
     for (session_id, should_observe) in observe_toggles {
@@ -87,6 +90,16 @@ pub fn show(
             }
         } else {
             state.detach_observer(session_id);
+        }
+    }
+
+    if let Some(session_id) = stop_sessions.into_iter().next() {
+        match daemon.spawn_stop_session(session_id, ui.ctx().clone()) {
+            Ok(handle) => state.set_pending_action(handle),
+            Err(error) => {
+                state.action_error = Some(error);
+                state.action_notice = None;
+            }
         }
     }
 
@@ -142,6 +155,7 @@ pub(crate) fn show_snapshot(
     refresh_requested: &mut bool,
     unload_requested: &mut bool,
     observe_toggles: &mut Vec<(SessionId, bool)>,
+    stop_sessions: &mut Vec<SessionId>,
 ) -> Option<DaemonViewAction> {
     let colors = StudioTheme::for_ui(ui);
     let mut action = None;
@@ -160,11 +174,11 @@ pub(crate) fn show_snapshot(
 
     if let Some(notice) = &state.action_notice {
         ui.add_space(4.0);
-        ui.label(RichText::new(notice).small().color(colors.success));
+        ui.add(Label::new(RichText::new(notice).small().color(colors.success)).wrap());
     }
     if let Some(error) = &state.action_error {
         ui.add_space(4.0);
-        ui.label(RichText::new(error).small().color(colors.danger));
+        ui.add(Label::new(RichText::new(error).small().color(colors.danger)).wrap());
     }
 
     ui.add_space(8.0);
@@ -176,7 +190,14 @@ pub(crate) fn show_snapshot(
             ui.add_space(10.0);
             show_model_residency_section(ui, mode, status, state.memory, studio_models_loaded);
             ui.add_space(10.0);
-            show_activity_section(ui, state, status, observe_toggles, &mut action);
+            show_activity_section(
+                ui,
+                state,
+                status,
+                observe_toggles,
+                stop_sessions,
+                &mut action,
+            );
             if !state.observed_sessions.is_empty() {
                 ui.add_space(10.0);
                 show_observed_session_monitors(ui, state, status, observe_toggles, &mut action);
@@ -226,53 +247,117 @@ fn show_toolbar(
         "Unload idle resident models to reclaim RAM and GPU VRAM without interrupting dictation."
     };
 
-    centered_wrap_row(ui, |ui| {
+    let (mode_color, status_text, status_color) = match (mode, status.running) {
+        (DaemonHostingMode::Embedded, true) => (colors.accent, "RUNNING", colors.success),
+        (DaemonHostingMode::External, true) => (colors.accent, "CONNECTED", colors.success),
+        (DaemonHostingMode::Disconnected, _) => (colors.muted, "DISCONNECTED", colors.muted),
+        (_, false) => (colors.warning, "OFFLINE", colors.warning),
+    };
+
+    let show_title_and_badges = |ui: &mut Ui| {
         ui.label(RichText::new("Resident Daemon").strong().size(16.0));
-        let (mode_color, status_text, status_color) = match (mode, status.running) {
-            (DaemonHostingMode::Embedded, true) => (colors.accent, "RUNNING", colors.success),
-            (DaemonHostingMode::External, true) => (colors.accent, "CONNECTED", colors.success),
-            (DaemonHostingMode::Disconnected, _) => (colors.muted, "DISCONNECTED", colors.muted),
-            (_, false) => (colors.warning, "OFFLINE", colors.warning),
-        };
         badge(ui, mode.label(), mode_color);
         badge(ui, status_text, status_color);
-
         if state.is_busy() {
             ui.spinner();
         }
+    };
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .button("Open Backlog")
-                .on_hover_text("Inspect active sessions and priority transcription queue")
-                .clicked()
-            {
-                *action = Some(DaemonViewAction::OpenBacklog);
-            }
-            if ui
-                .add_enabled(can_unload, Button::new("Unload idle models"))
-                .on_hover_text(unload_tooltip)
-                .on_disabled_hover_text(unload_tooltip)
-                .clicked()
-            {
-                *unload_requested = true;
-            }
-            if icon_label_button(
-                ui,
-                Icon::Refresh,
-                "Refresh",
-                colors.text,
-                Some(colors.panel_alt),
-                vec2(78.0, 22.0),
-                !state.is_busy(),
-            )
-            .on_hover_text("Refresh daemon snapshot and RAM/VRAM telemetry")
-            .clicked()
-            {
-                *refresh_requested = true;
-            }
+    if ui.available_width() >= 780.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            show_title_and_badges(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                show_toolbar_actions(
+                    ui,
+                    state,
+                    can_unload,
+                    unload_tooltip,
+                    true,
+                    refresh_requested,
+                    unload_requested,
+                    action,
+                );
+            });
         });
-    });
+    } else {
+        centered_wrap_row(ui, show_title_and_badges);
+        ui.add_space(4.0);
+        centered_wrap_row(ui, |ui| {
+            show_toolbar_actions(
+                ui,
+                state,
+                can_unload,
+                unload_tooltip,
+                false,
+                refresh_requested,
+                unload_requested,
+                action,
+            );
+        });
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "toolbar action buttons share refresh, unload, and backlog state flags cleanly"
+)]
+fn show_toolbar_actions(
+    ui: &mut Ui,
+    state: &DaemonViewState,
+    can_unload: bool,
+    unload_tooltip: &str,
+    right_to_left: bool,
+    refresh_requested: &mut bool,
+    unload_requested: &mut bool,
+    action: &mut Option<DaemonViewAction>,
+) {
+    let colors = StudioTheme::for_ui(ui);
+    let show_open_backlog = |ui: &mut Ui, action: &mut Option<DaemonViewAction>| {
+        if ui
+            .button("Open Backlog")
+            .on_hover_text("Inspect active sessions and priority transcription queue")
+            .clicked()
+        {
+            *action = Some(DaemonViewAction::OpenBacklog);
+        }
+    };
+    let show_unload = |ui: &mut Ui, unload_requested: &mut bool| {
+        if ui
+            .add_enabled(can_unload, Button::new("Unload idle models"))
+            .on_hover_text(unload_tooltip)
+            .on_disabled_hover_text(unload_tooltip)
+            .clicked()
+        {
+            *unload_requested = true;
+        }
+    };
+    let show_refresh = |ui: &mut Ui, refresh_requested: &mut bool| {
+        if icon_label_button(
+            ui,
+            Icon::Refresh,
+            "Refresh",
+            colors.text,
+            Some(colors.panel_alt),
+            vec2(78.0, 22.0),
+            !state.is_busy(),
+        )
+        .on_hover_text("Refresh daemon snapshot and RAM/VRAM telemetry")
+        .clicked()
+        {
+            *refresh_requested = true;
+        }
+    };
+
+    if right_to_left {
+        show_open_backlog(ui, action);
+        show_unload(ui, unload_requested);
+        show_refresh(ui, refresh_requested);
+    } else {
+        show_refresh(ui, refresh_requested);
+        show_unload(ui, unload_requested);
+        show_open_backlog(ui, action);
+    }
 }
 
 fn show_overview_card(
@@ -286,19 +371,24 @@ fn show_overview_card(
     section_card(ui, |ui| {
         ui.label(RichText::new("Connection & Lifecycle").strong().size(14.0));
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(mode.description())
-                .small()
-                .color(colors.muted),
+        ui.add(
+            Label::new(
+                RichText::new(mode.description())
+                    .small()
+                    .color(colors.muted),
+            )
+            .wrap(),
         );
         ui.add_space(8.0);
 
+        let value_col_width = (ui.available_width() - 156.0).max(140.0);
         Grid::new("daemon-overview-grid")
             .num_columns(2)
             .spacing(vec2(16.0, 6.0))
+            .max_col_width(value_col_width)
             .show(ui, |ui| {
                 ui.label(RichText::new("Hosting mode").small().color(colors.muted));
-                ui.label(RichText::new(mode.label()).strong());
+                ui.add(Label::new(RichText::new(mode.label()).strong()).wrap());
                 ui.end_row();
 
                 ui.label(RichText::new("Process ID").small().color(colors.muted));
@@ -311,13 +401,19 @@ fn show_overview_card(
                 ui.label(RichText::new("IPC endpoint").small().color(colors.muted));
                 if let Some(endpoint) = &status.endpoint {
                     ui.horizontal(|ui| {
-                        ui.add(Label::new(RichText::new(endpoint).small().monospace()).truncate())
-                            .on_hover_text(endpoint);
                         let copy_label = if state.endpoint_recently_copied() {
                             "Copied"
                         } else {
                             "Copy"
                         };
+                        let text_budget = (value_col_width - 58.0).max(80.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(text_budget);
+                            ui.add(
+                                Label::new(RichText::new(endpoint).small().monospace()).truncate(),
+                            )
+                            .on_hover_text(endpoint);
+                        });
                         if ui.small_button(copy_label).clicked() {
                             ui.ctx().copy_text(endpoint.clone());
                             state.mark_endpoint_copied();
@@ -337,7 +433,7 @@ fn show_overview_card(
                     || "—".to_owned(),
                     |started| format_started_and_uptime(started, now),
                 );
-                ui.label(RichText::new(started_text).monospace().small());
+                ui.add(Label::new(RichText::new(started_text).monospace().small()).wrap());
                 ui.end_row();
 
                 ui.label(RichText::new("Idle timeout").small().color(colors.muted));
@@ -351,7 +447,7 @@ fn show_overview_card(
                 } else {
                     colors.text
                 };
-                ui.label(RichText::new(idle_text).color(idle_color));
+                ui.add(Label::new(RichText::new(idle_text).color(idle_color)).wrap());
                 ui.end_row();
 
                 ui.label(
@@ -393,33 +489,25 @@ fn show_model_residency_section(
                 },
             );
             if mode == DaemonHostingMode::Embedded && studio_models_loaded {
-                badge(ui, "Studio live cache active", colors.accent);
+                badge(ui, "Studio fallback cache active", colors.accent);
             }
         });
         ui.add_space(8.0);
 
-        let card_width = ((ui.available_width() - 16.0) / 3.0).clamp(200.0, 420.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            model_residency_card(
-                ui,
-                card_width,
+        let cards = [
+            (
                 "Whisper",
                 status.models.whisper_loaded,
                 status.models.whisper_model_dir.as_deref(),
                 "Shared speech-to-text model (loaded on demand).",
-            );
-            model_residency_card(
-                ui,
-                card_width,
+            ),
+            (
                 "Phone / IPA",
                 status.models.phone_loaded,
                 status.models.phone_model_dir.as_deref(),
                 "PhoneticXeus IPA recognizer (loaded on demand).",
-            );
-            model_residency_card(
-                ui,
-                card_width,
+            ),
+            (
                 "Silero VAD",
                 status.models.vad_loaded,
                 None,
@@ -428,8 +516,33 @@ fn show_model_residency_section(
                 } else {
                     "Standby until Whisper loads a model directory with Silero VAD."
                 },
-            );
-        });
+            ),
+        ];
+
+        let available = ui.available_width();
+        if available >= 760.0 {
+            ui.columns(3, |columns| {
+                for (col, (title, loaded, dir, note)) in columns.iter_mut().zip(cards) {
+                    model_residency_card(col, title, loaded, dir, note);
+                }
+            });
+        } else if available >= 460.0 {
+            ui.columns(2, |columns| {
+                for (col, (title, loaded, dir, note)) in columns.iter_mut().zip(&cards[..2]) {
+                    model_residency_card(col, title, *loaded, *dir, note);
+                }
+            });
+            ui.add_space(8.0);
+            let (title, loaded, dir, note) = cards[2];
+            model_residency_card(ui, title, loaded, dir, note);
+        } else {
+            for (idx, (title, loaded, dir, note)) in cards.into_iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(8.0);
+                }
+                model_residency_card(ui, title, loaded, dir, note);
+            }
+        }
 
         ui.add_space(8.0);
         show_memory_summary_strip(ui, status.running, memory);
@@ -438,7 +551,6 @@ fn show_model_residency_section(
 
 fn model_residency_card(
     ui: &mut Ui,
-    width: f32,
     title: &str,
     loaded: bool,
     model_dir: Option<&str>,
@@ -451,10 +563,12 @@ fn model_residency_card(
         .corner_radius(5.0)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width(width);
-            ui.set_max_width(width);
+            let inner_width = ui.available_width().max(0.0);
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
+            ui.set_min_height(46.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).strong());
+                ui.add(Label::new(RichText::new(title).strong()).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (label, color) = if loaded {
                         ("Loaded", colors.success)
@@ -466,13 +580,19 @@ fn model_residency_card(
             });
             ui.add_space(4.0);
             if let Some(dir) = model_dir {
+                let display_dir = strip_windows_verbatim_prefix(dir);
                 ui.add(
-                    Label::new(RichText::new(dir).small().monospace().color(colors.text))
-                        .truncate(),
+                    Label::new(
+                        RichText::new(display_dir.as_ref())
+                            .small()
+                            .monospace()
+                            .color(colors.text),
+                    )
+                    .truncate(),
                 )
-                .on_hover_text(dir);
+                .on_hover_text(display_dir.as_ref());
             } else {
-                ui.label(RichText::new(fallback_note).small().color(colors.muted));
+                ui.add(Label::new(RichText::new(fallback_note).small().color(colors.muted)).wrap());
             }
         });
 }
@@ -485,7 +605,9 @@ fn show_memory_summary_strip(ui: &mut Ui, running: bool, memory: Option<DaemonPr
         .corner_radius(5.0)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let inner_width = ui.available_width().max(0.0);
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             centered_wrap_row(ui, |ui| {
                 ui.label(
                     RichText::new("Process Memory")
@@ -548,16 +670,38 @@ fn show_activity_section(
     state: &DaemonViewState,
     status: &DaemonStatusReport,
     observe_toggles: &mut Vec<(SessionId, bool)>,
+    stop_sessions: &mut Vec<SessionId>,
     action: &mut Option<DaemonViewAction>,
 ) {
     let colors = StudioTheme::for_ui(ui);
     section_card(ui, |ui| {
+        if ui.available_width() >= 360.0 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Active Leases, Sessions & Backlog")
+                        .strong()
+                        .size(14.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("View Backlog ->").clicked() {
+                        *action = Some(DaemonViewAction::OpenBacklog);
+                    }
+                });
+            });
+        } else {
+            centered_wrap_row(ui, |ui| {
+                ui.label(
+                    RichText::new("Active Leases, Sessions & Backlog")
+                        .strong()
+                        .size(14.0),
+                );
+                if ui.small_button("View Backlog ->").clicked() {
+                    *action = Some(DaemonViewAction::OpenBacklog);
+                }
+            });
+        }
+        ui.add_space(4.0);
         centered_wrap_row(ui, |ui| {
-            ui.label(
-                RichText::new("Active Leases, Sessions & Backlog")
-                    .strong()
-                    .size(14.0),
-            );
             badge(
                 ui,
                 format_count(status.active_leases.len(), "mic lease", "mic leases"),
@@ -590,17 +734,19 @@ fn show_activity_section(
                     colors.muted
                 },
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("View Backlog ->").clicked() {
-                    *action = Some(DaemonViewAction::OpenBacklog);
-                }
-            });
         });
 
         ui.add_space(8.0);
         show_mic_leases_list(ui, &status.active_leases);
         ui.add_space(8.0);
-        show_active_sessions_list(ui, state, &status.active_sessions, observe_toggles, action);
+        show_active_sessions_list(
+            ui,
+            state,
+            &status.active_sessions,
+            observe_toggles,
+            stop_sessions,
+            action,
+        );
     });
 }
 
@@ -644,6 +790,7 @@ fn show_active_sessions_list(
     state: &DaemonViewState,
     sessions: &[SessionInfo],
     observe_toggles: &mut Vec<(SessionId, bool)>,
+    stop_sessions: &mut Vec<SessionId>,
     action: &mut Option<DaemonViewAction>,
 ) {
     let colors = StudioTheme::for_ui(ui);
@@ -684,64 +831,88 @@ fn show_active_sessions_list(
         return;
     }
     for session in sessions {
-        let parsed_id = SessionId::parse(&session.session_id).ok();
-        let is_observing = parsed_id.is_some_and(|id| state.is_observing(id));
-        let saving_path = session
-            .detailed_transcript_path
-            .as_deref()
-            .or(session.plain_transcript_path.as_deref());
-        centered_wrap_row(ui, |ui| {
-            let short_id = &session.session_id[..session.session_id.len().min(8)];
-            ui.label(
-                RichText::new(short_id)
-                    .small()
-                    .monospace()
-                    .color(colors.accent),
-            );
-            badge(ui, session.kind.label(), colors.accent);
-            ui.label(RichText::new(&session.label).strong());
-            ui.label(
-                RichText::new(format!("{} · {}", session.device_key, session.mode))
-                    .small()
-                    .color(colors.muted),
-            );
-            if saving_path.is_some() {
-                badge(ui, "Saving transcript", colors.success);
-            } else {
-                badge(ui, "Not saving", colors.muted);
-            }
-            if session.attuned_subscribers > 0 {
-                badge(
-                    ui,
-                    format_count(
-                        session.attuned_subscribers,
-                        "attuned client",
-                        "attuned clients",
-                    ),
-                    colors.success,
-                );
-            }
-            if let Some(path) = saving_path
-                && ui.small_button("Open file").on_hover_text(path).clicked()
-            {
-                *action = Some(DaemonViewAction::OpenPathInVsCode(PathBuf::from(path)));
-            }
-            if let Some(id) = parsed_id {
-                let button_label = if is_observing { "Observing" } else { "Observe" };
-                if ui
-                    .small_button(button_label)
-                    .on_hover_text(if is_observing {
-                        "Stop observing this session's live waveform and transcript"
-                    } else {
-                        "Open a read-only live waveform & transcript monitor for this session"
-                    })
-                    .clicked()
-                {
-                    observe_toggles.push((id, !is_observing));
-                }
-            }
-        });
+        show_active_session_row(ui, state, session, observe_toggles, stop_sessions, action);
     }
+}
+
+fn show_active_session_row(
+    ui: &mut Ui,
+    state: &DaemonViewState,
+    session: &SessionInfo,
+    observe_toggles: &mut Vec<(SessionId, bool)>,
+    stop_sessions: &mut Vec<SessionId>,
+    action: &mut Option<DaemonViewAction>,
+) {
+    let colors = StudioTheme::for_ui(ui);
+    let parsed_id = SessionId::parse(&session.session_id).ok();
+    let is_observing = parsed_id.is_some_and(|id| state.is_observing(id));
+    let saving_path = session
+        .detailed_transcript_path
+        .as_deref()
+        .or(session.plain_transcript_path.as_deref());
+    centered_wrap_row(ui, |ui| {
+        let short_id = &session.session_id[..session.session_id.len().min(8)];
+        ui.label(
+            RichText::new(short_id)
+                .small()
+                .monospace()
+                .color(colors.accent),
+        );
+        badge(ui, session.kind.label(), colors.accent);
+        ui.label(RichText::new(&session.label).strong());
+        ui.label(
+            RichText::new(format!("{} · {}", session.device_key, session.mode))
+                .small()
+                .color(colors.muted),
+        );
+        if saving_path.is_some() {
+            badge(ui, "Saving transcript", colors.success);
+        } else {
+            badge(ui, "Not saving", colors.muted);
+        }
+        if session.attuned_subscribers > 0 {
+            badge(
+                ui,
+                format_count(
+                    session.attuned_subscribers,
+                    "attuned client",
+                    "attuned clients",
+                ),
+                colors.success,
+            );
+        }
+        if let Some(path) = saving_path
+            && ui.small_button("Open file").on_hover_text(path).clicked()
+        {
+            *action = Some(DaemonViewAction::OpenPathInVsCode(PathBuf::from(path)));
+        }
+        if let Some(id) = parsed_id {
+            let button_label = if is_observing { "Observing" } else { "Observe" };
+            if ui
+                .small_button(button_label)
+                .on_hover_text(if is_observing {
+                    "Stop observing this session's live waveform and transcript"
+                } else {
+                    "Open a read-only live waveform & transcript monitor for this session"
+                })
+                .clicked()
+            {
+                observe_toggles.push((id, !is_observing));
+            }
+            if ui
+                .add_enabled(
+                    !state.action_in_flight(),
+                    Button::new(RichText::new("Stop").color(colors.danger)).small(),
+                )
+                .on_hover_text(
+                    "Stop this active daemon session without disturbing sibling sessions",
+                )
+                .clicked()
+            {
+                stop_sessions.push(id);
+            }
+        }
+    });
 }
 
 fn show_observed_session_monitors(
@@ -753,29 +924,54 @@ fn show_observed_session_monitors(
 ) {
     let colors = StudioTheme::for_ui(ui);
     section_card(ui, |ui| {
-        centered_wrap_row(ui, |ui| {
-            ui.label(
-                RichText::new("Live Session Monitors (Read-Only)")
-                    .strong()
-                    .size(14.0),
-            );
-            badge(
-                ui,
-                format_count(
-                    state.observed_sessions.len(),
-                    "observed session",
-                    "observed sessions",
-                ),
-                colors.accent,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.available_width() >= 480.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new("Live Session Monitors (Read-Only)")
+                        .strong()
+                        .size(14.0),
+                );
+                badge(
+                    ui,
+                    format_count(
+                        state.observed_sessions.len(),
+                        "observed session",
+                        "observed sessions",
+                    ),
+                    colors.accent,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Close all monitors").clicked() {
+                        for &id in state.observed_sessions.keys() {
+                            observe_toggles.push((id, false));
+                        }
+                    }
+                });
+            });
+        } else {
+            centered_wrap_row(ui, |ui| {
+                ui.label(
+                    RichText::new("Live Session Monitors (Read-Only)")
+                        .strong()
+                        .size(14.0),
+                );
+                badge(
+                    ui,
+                    format_count(
+                        state.observed_sessions.len(),
+                        "observed session",
+                        "observed sessions",
+                    ),
+                    colors.accent,
+                );
                 if ui.small_button("Close all monitors").clicked() {
                     for &id in state.observed_sessions.keys() {
                         observe_toggles.push((id, false));
                     }
                 }
             });
-        });
+        }
         ui.add_space(6.0);
 
         for (&session_id, feed) in &state.observed_sessions {
@@ -805,7 +1001,9 @@ fn show_single_session_monitor(
         .corner_radius(5.0)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let inner_width = ui.available_width().max(0.0);
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             show_session_monitor_header(ui, session_id, feed, info, observe_toggles);
             if let Some(session) = info {
                 ui.add_space(4.0);
@@ -845,48 +1043,53 @@ fn show_session_monitor_header(
     let colors = StudioTheme::for_ui(ui);
     let sid_text = session_id.to_string();
     let short_id = &sid_text[..sid_text.len().min(8)];
-    centered_wrap_row(ui, |ui| {
-        ui.label(RichText::new(info.map_or("Ended session", |s| s.label.as_str())).strong());
-        ui.label(
-            RichText::new(short_id)
-                .small()
-                .monospace()
-                .color(colors.accent),
-        );
-        if let Some(session) = info {
-            badge(ui, session.kind.label(), colors.accent);
+    let title = info.map_or("Ended session", |s| s.label.as_str());
+    let transcript_copy = feed.transcript_text();
+
+    if ui.available_width() >= 440.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(RichText::new(title).strong());
             ui.label(
-                RichText::new(format!("{} · {}", session.device_key, session.mode))
-                    .small()
-                    .color(colors.muted),
-            );
-        }
-        if feed.is_live() {
-            badge(ui, "LIVE", colors.success);
-        } else {
-            badge(ui, "ENDED", colors.muted);
-        }
-        if let Some(peak) = feed.latest_peak_dbfs {
-            ui.label(
-                RichText::new(format_dbfs("Peak", peak))
+                RichText::new(short_id)
                     .small()
                     .monospace()
-                    .color(colors.muted),
+                    .color(colors.accent),
             );
-        }
-        if let Some(rms) = feed.latest_rms_dbfs {
-            ui.label(
-                RichText::new(format_dbfs("RMS", rms))
-                    .small()
-                    .monospace()
-                    .color(colors.muted),
-            );
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("Detach").clicked() {
-                observe_toggles.push((session_id, false));
+            if feed.is_live() {
+                badge(ui, "LIVE", colors.success);
+            } else {
+                badge(ui, "ENDED", colors.muted);
             }
-            let transcript_copy = feed.transcript_text();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Detach").clicked() {
+                    observe_toggles.push((session_id, false));
+                }
+                if ui
+                    .add_enabled(
+                        !transcript_copy.is_empty(),
+                        Button::new("Copy lines").small(),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(transcript_copy.clone());
+                }
+            });
+        });
+    } else {
+        centered_wrap_row(ui, |ui| {
+            ui.label(RichText::new(title).strong());
+            ui.label(
+                RichText::new(short_id)
+                    .small()
+                    .monospace()
+                    .color(colors.accent),
+            );
+            if feed.is_live() {
+                badge(ui, "LIVE", colors.success);
+            } else {
+                badge(ui, "ENDED", colors.muted);
+            }
             if ui
                 .add_enabled(
                     !transcript_copy.is_empty(),
@@ -894,10 +1097,43 @@ fn show_session_monitor_header(
                 )
                 .clicked()
             {
-                ui.ctx().copy_text(transcript_copy);
+                ui.ctx().copy_text(transcript_copy.clone());
+            }
+            if ui.small_button("Detach").clicked() {
+                observe_toggles.push((session_id, false));
             }
         });
-    });
+    }
+
+    if info.is_some() || feed.latest_peak_dbfs.is_some() || feed.latest_rms_dbfs.is_some() {
+        ui.add_space(3.0);
+        centered_wrap_row(ui, |ui| {
+            if let Some(session) = info {
+                badge(ui, session.kind.label(), colors.accent);
+                ui.label(
+                    RichText::new(format!("{} · {}", session.device_key, session.mode))
+                        .small()
+                        .color(colors.muted),
+                );
+            }
+            if let Some(peak) = feed.latest_peak_dbfs {
+                ui.label(
+                    RichText::new(format_dbfs("Peak", peak))
+                        .small()
+                        .monospace()
+                        .color(colors.muted),
+                );
+            }
+            if let Some(rms) = feed.latest_rms_dbfs {
+                ui.label(
+                    RichText::new(format_dbfs("RMS", rms))
+                        .small()
+                        .monospace()
+                        .color(colors.muted),
+                );
+            }
+        });
+    }
 }
 
 fn show_session_transcript_box(ui: &mut Ui, session_id: SessionId, feed: &DaemonSessionFeed) {
@@ -908,7 +1144,9 @@ fn show_session_transcript_box(ui: &mut Ui, session_id: SessionId, feed: &Daemon
         .corner_radius(4.0)
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let inner_width = ui.available_width().max(0.0);
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             ScrollArea::vertical()
                 .id_salt(("daemon-session-transcript", session_id))
                 .max_height(115.0)
@@ -954,6 +1192,7 @@ fn show_session_transcript_files_row(
         let Some(path) = maybe_path else {
             continue;
         };
+        let display_path = strip_windows_verbatim_prefix(path);
         centered_wrap_row(ui, |ui| {
             ui.label(
                 RichText::new(format!("Saving {kind_label}:"))
@@ -961,8 +1200,8 @@ fn show_session_transcript_files_row(
                     .strong()
                     .color(colors.success),
             );
-            ui.add(Label::new(RichText::new(path).small().monospace()).truncate())
-                .on_hover_text(path);
+            ui.add(Label::new(RichText::new(display_path.as_ref()).small().monospace()).truncate())
+                .on_hover_text(display_path.as_ref());
             if ui.small_button("Open").clicked() {
                 *action = Some(DaemonViewAction::OpenPathInVsCode(PathBuf::from(path)));
             }
@@ -970,7 +1209,7 @@ fn show_session_transcript_files_row(
                 *action = Some(DaemonViewAction::OpenPathInExplorer(PathBuf::from(path)));
             }
             if ui.small_button("Copy path").clicked() {
-                ui.ctx().copy_text(path.to_owned());
+                ui.ctx().copy_text(display_path.into_owned());
             }
         });
     }
@@ -984,9 +1223,24 @@ fn section_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
         .corner_radius(6.0)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let inner_width = ui.available_width().max(0.0);
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             contents(ui);
         });
+}
+
+/// Strip leading Windows extended-length verbatim path prefixes (`\\?\` or `\\?\UNC\`)
+/// for clean UI display without mutating underlying filesystem paths.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(path: &str) -> Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 fn badge(ui: &mut Ui, text: impl Into<String>, color: Color32) {
@@ -1126,10 +1380,13 @@ mod tests {
 
     struct DaemonTestFrame {
         texts: Vec<(String, Rect)>,
+        max_shape_right: f32,
+        content_right: f32,
         action: Option<DaemonViewAction>,
         refresh_requested: bool,
         unload_requested: bool,
         observe_toggles: Vec<(SessionId, bool)>,
+        stop_sessions: Vec<SessionId>,
     }
 
     impl DaemonTestFrame {
@@ -1146,6 +1403,92 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test frame helper forwards viewport width and pure snapshot inputs directly"
+    )]
+    fn run_frame_at_width(
+        ctx: &Context,
+        viewport_width: f32,
+        state: &mut DaemonViewState,
+        mode: DaemonHostingMode,
+        status: &DaemonStatusReport,
+        studio_capturing: bool,
+        studio_models_loaded: bool,
+        events: Vec<Event>,
+    ) -> DaemonTestFrame {
+        use eframe::egui::CentralPanel;
+
+        let now = DateTime::parse_from_rfc3339("2026-12-30T08:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut action = None;
+        let mut refresh_requested = false;
+        let mut unload_requested = false;
+        let mut observe_toggles = Vec::new();
+        let mut stop_sessions = Vec::new();
+        let mut content_right = 0.0_f32;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(viewport_width, 1800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                CentralPanel::default()
+                    .frame(
+                        Frame::new()
+                            .fill(StudioTheme::for_ui(ui).panel)
+                            .inner_margin(Margin::symmetric(14, 10)),
+                    )
+                    .show(ui, |ui| {
+                        action = show_snapshot(
+                            ui,
+                            state,
+                            mode,
+                            status,
+                            now,
+                            studio_capturing,
+                            studio_models_loaded,
+                            &mut refresh_requested,
+                            &mut unload_requested,
+                            &mut observe_toggles,
+                            &mut stop_sessions,
+                        );
+                        content_right = ui.min_rect().right();
+                    });
+            },
+        );
+        output.textures_delta.clear();
+        let mut max_shape_right = 0.0_f32;
+        let mut texts = Vec::new();
+        for item in &output.shapes {
+            let bounds = item.shape.visual_bounding_rect();
+            if bounds.is_finite() {
+                max_shape_right = max_shape_right.max(bounds.right());
+            }
+            if let Shape::Text(text) = &item.shape {
+                texts.push((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                ));
+            }
+        }
+        DaemonTestFrame {
+            texts,
+            max_shape_right,
+            content_right,
+            action,
+            refresh_requested,
+            unload_requested,
+            observe_toggles,
+            stop_sessions,
+        }
+    }
+
     fn run_frame(
         ctx: &Context,
         state: &mut DaemonViewState,
@@ -1155,55 +1498,16 @@ mod tests {
         studio_models_loaded: bool,
         events: Vec<Event>,
     ) -> DaemonTestFrame {
-        let now = DateTime::parse_from_rfc3339("2026-12-30T08:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let mut action = None;
-        let mut refresh_requested = false;
-        let mut unload_requested = false;
-        let mut observe_toggles = Vec::new();
-        let mut output = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140.0, 1800.0))),
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                action = show_snapshot(
-                    ui,
-                    state,
-                    mode,
-                    status,
-                    now,
-                    studio_capturing,
-                    studio_models_loaded,
-                    &mut refresh_requested,
-                    &mut unload_requested,
-                    &mut observe_toggles,
-                );
-            },
-        );
-        output.textures_delta.clear();
-        let texts = output
-            .shapes
-            .iter()
-            .filter_map(|item| {
-                let Shape::Text(text) = &item.shape else {
-                    return None;
-                };
-                Some((
-                    text.galley.text().to_owned(),
-                    Rect::from_min_size(text.pos, text.galley.size()),
-                ))
-            })
-            .collect();
-        DaemonTestFrame {
-            texts,
-            action,
-            refresh_requested,
-            unload_requested,
-            observe_toggles,
-        }
+        run_frame_at_width(
+            ctx,
+            1140.0,
+            state,
+            mode,
+            status,
+            studio_capturing,
+            studio_models_loaded,
+            events,
+        )
     }
 
     fn click_button(
@@ -1437,6 +1741,18 @@ mod tests {
         assert_eq!(stopped_all.observe_toggles.len(), 2);
         assert!(stopped_all.observe_toggles.iter().all(|(_, obs)| !obs));
 
+        // Clicking "Stop" emits the corresponding active session ID.
+        let stopped_session = click_button(
+            &ctx,
+            &mut state,
+            DaemonHostingMode::Embedded,
+            &status,
+            false,
+            true,
+            "Stop",
+        );
+        assert_eq!(stopped_session.stop_sessions, vec![studio_id]);
+
         // While active sessions/backlog exist, clicking "Unload idle models" must NOT fire.
         let blocked_unload = click_button(
             &ctx,
@@ -1494,5 +1810,104 @@ mod tests {
         assert!(disconnected.contains("DISCONNECTED"));
         assert!(disconnected.contains("No active microphone leases."));
         assert!(disconnected.contains("No active live sessions."));
+    }
+
+    #[test]
+    fn daemon_view_strips_windows_verbatim_prefix_and_never_clips_horizontally() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\example\.cache\huggingface"),
+            r"C:\Users\example\.cache\huggingface"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\models\whisper"),
+            r"\\server\share\models\whisper"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("models/whisper-large-v3"),
+            "models/whisper-large-v3"
+        );
+
+        let mut status = populated_status();
+        status.endpoint =
+            Some(r"\\.\pipe\teamy-transcriber-very-long-instance-identifier-1234567890".into());
+        status.models.whisper_model_dir = Some(
+            r"\\?\C:\Users\example\.cache\huggingface\hub\models--openai--whisper-large-v3-turbo\snapshots\abcdef0123456789"
+                .into(),
+        );
+        status.models.phone_model_dir = Some(
+            r"\\?\C:\Users\example\AppData\Local\teamy-transcriber\models\phonetic-xeus-v1".into(),
+        );
+
+        let studio_id = SessionId::parse("11111111-2222-3333-4444-555555555555").unwrap();
+        for width in [880.0_f32, 640.0, 420.0] {
+            let ctx = Context::default();
+            StudioTheme::apply_visuals(&ctx);
+            let mut state = DaemonViewState::fixture(Some(DaemonProcessMemory {
+                pid: 4242,
+                working_set_bytes: Some(512 * 1024 * 1024),
+                dedicated_vram_bytes: Some(7 * 1024 * 1024 * 1024),
+                shared_vram_bytes: Some(128 * 1024 * 1024),
+            }));
+            state.observed_sessions.insert(
+                studio_id,
+                DaemonSessionFeed::fixture(
+                    studio_id,
+                    &[0.15, 0.55, 0.35],
+                    &["[08:20:05.000Z] Zero horizontal clipping check"],
+                ),
+            );
+
+            // Run two frames so egui layout converges completely.
+            let _ = run_frame_at_width(
+                &ctx,
+                width,
+                &mut state,
+                DaemonHostingMode::Embedded,
+                &status,
+                false,
+                false,
+                vec![],
+            );
+            let frame = run_frame_at_width(
+                &ctx,
+                width,
+                &mut state,
+                DaemonHostingMode::Embedded,
+                &status,
+                false,
+                false,
+                vec![],
+            );
+
+            assert!(
+                frame.content_right <= width + 0.5,
+                "width={width}: content_right={} exceeded viewport right edge",
+                frame.content_right
+            );
+            assert!(
+                frame.max_shape_right <= width + 0.5,
+                "width={width}: painted shape right={} exceeded viewport right edge",
+                frame.max_shape_right
+            );
+
+            // Every section and key control must stay cleanly inside the viewport width.
+            for required in ["Silero VAD", "View Backlog ->", "Stop"] {
+                let rect = frame.find_rect(required);
+                assert!(
+                    rect.right() <= width + 0.5,
+                    "width={width}: {required:?} rect {rect:?} clipped past viewport right"
+                );
+            }
+
+            // Raw Windows verbatim prefixes must never be shown in the UI.
+            assert!(
+                !frame.contains(r"\\?\"),
+                "width={width}: raw Windows verbatim prefix should be stripped"
+            );
+            assert!(
+                frame.contains(r"C:\Users\example"),
+                "width={width}: stripped drive path should remain visible"
+            );
+        }
     }
 }

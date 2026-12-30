@@ -645,7 +645,7 @@ impl StudioApp {
                     &mut self.views.daemon,
                     &self.daemon,
                     self.session.is_running(),
-                    self.session.models_loaded(),
+                    self.session.has_local_cached_models(),
                 ) {
                     let ctx = ui.ctx().clone();
                     match action {
@@ -653,7 +653,7 @@ impl StudioApp {
                             self.active_page = PageKind::Backlog;
                         }
                         DaemonViewAction::UnloadStudioModels => {
-                            let _ = self.session.unload_models();
+                            let _ = self.session.unload_local_models();
                         }
                         DaemonViewAction::OpenPathInExplorer(path) => {
                             self.control_bar.open_in_explorer(path, ctx);
@@ -891,13 +891,24 @@ impl StudioApp {
             now,
         );
         self.session.poll();
+        self.control_bar
+            .poll(&mut self.settings, &mut self.session, ctx);
         #[cfg(feature = "dot")]
         self.sync_dot_delivery();
         #[cfg(not(feature = "dot"))]
         let _ = self
             .hotkeys
             .sync_delivery(&mut self.settings.delivery, false, false, false);
-        self.session.poll_idle_unload(self.model_idle_timeout());
+        if self.session.is_idle_unload_due(self.model_idle_timeout())
+            && !self.control_bar.is_unloading_models()
+        {
+            self.control_bar.start_model_unload(
+                &mut self.session,
+                &self.daemon,
+                ctx.clone(),
+                false,
+            );
+        }
         let overlay = self.hotkeys.overlay_state();
         let overlay_active = matches!(
             overlay.phase,
@@ -1030,7 +1041,6 @@ impl eframe::App for StudioApp {
             self.views.hotkeys.cancel_capture();
             self.hotkeys.set_paused(false);
         }
-        self.control_bar.poll(&mut self.settings, &ctx);
         let mut data = self.session.lock();
         data.ingest_logs(&self.log_buffer, &mut self.log_cursor);
         drop(data);
@@ -1054,6 +1064,7 @@ impl eframe::App for StudioApp {
                 &mut self.settings,
                 &mut self.devices,
                 &mut self.session,
+                &self.daemon,
                 &mut self.command_palette,
                 #[cfg(feature = "dot")]
                 dot_armed,

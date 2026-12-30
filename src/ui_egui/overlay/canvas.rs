@@ -385,7 +385,7 @@ impl OverlayRenderer {
                 if !enabled {
                     input.colors.muted
                 } else if selected {
-                    input.colors.bg
+                    input.colors.contrast_ink(fill)
                 } else {
                     input.colors.text
                 },

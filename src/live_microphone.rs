@@ -1,6 +1,10 @@
 //! Persist bounded audio windows, transcribe concurrently, and drain on capture stop.
 use crate::capture::LiveAudioSource;
 use crate::capture::live as live_capture;
+use crate::daemon::BacklogJobKind;
+use crate::daemon::InferencePriority;
+use crate::daemon::PriorityInferenceScheduler;
+use crate::daemon::SharedModelHost;
 use crate::domain::AppState;
 use crate::domain::AssetKind;
 use crate::domain::Command;
@@ -45,6 +49,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
+use teamy_cancellation::CancellationToken;
 use teamy_whisper_native::CudaDeviceIndex;
 
 mod capture_input;
@@ -160,6 +165,11 @@ pub(crate) fn transcribe(
 struct LoadedModels {
     session: TranscriptionSession,
     phone_model: Option<PhoneModelWorker>,
+}
+
+enum LiveConsumerBackend {
+    Local(LoadedModels),
+    Shared(Arc<PriorityInferenceScheduler<SharedModelHost>>),
 }
 
 /// Key identifying the models a live session needs.
@@ -401,6 +411,42 @@ pub fn run_live_session(
     )
 }
 
+/// Run a live capture session backed by the daemon's shared GPU model scheduler.
+///
+/// Whisper and `PhoneticXeus` inference execute directly on the daemon's single
+/// [`SharedModelHost`] at [`InferencePriority::Live`], eliminating duplicate GPU VRAM
+/// allocations across Studio, CLI, and CTMP callers. Never populates [`LiveModelCache`].
+///
+/// # Errors
+///
+/// Returns an error when capture, model warm-up, transcription, or output fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "live session coordinates store, model dir, recognition mode, options, cancellation, captures, output sink, and shared scheduler"
+)]
+pub fn run_live_session_with_shared_scheduler(
+    store: &RecordingStore,
+    model_dir: &WhisperModelDir,
+    recognition: &Recognition,
+    options: &LiveTranscriptionOptions,
+    cancellation: &CancellationScope,
+    captures: Vec<CaptureInput<'_>>,
+    output: &mut (dyn Write + Send),
+    shared_scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
+) -> Result<()> {
+    run_live_session_inner(
+        store,
+        model_dir,
+        recognition,
+        options,
+        cancellation,
+        captures,
+        output,
+        None,
+        Some(shared_scheduler),
+    )
+}
+
 /// Run a live capture session, reusing models from `model_cache` when they match.
 ///
 /// # Errors
@@ -408,8 +454,7 @@ pub fn run_live_session(
 /// Returns an error when capture, model loading, transcription, or output fails.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "the live session keeps parallel model loading, capture, output routing, cache handoff, and telemetry ordering visible in one place"
+    reason = "the live session keeps model, capture, output routing, and cache handoff explicit"
 )]
 pub fn run_live_session_with_cache(
     store: &RecordingStore,
@@ -421,6 +466,40 @@ pub fn run_live_session_with_cache(
     output: &mut (dyn Write + Send),
     model_cache: Option<&LiveModelCache>,
 ) -> Result<()> {
+    run_live_session_inner(
+        store,
+        model_dir,
+        recognition,
+        options,
+        cancellation,
+        captures,
+        output,
+        model_cache,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the live session keeps parallel model loading, capture, output routing, backend handoff, and telemetry ordering visible in one place"
+)]
+fn run_live_session_inner(
+    store: &RecordingStore,
+    model_dir: &WhisperModelDir,
+    recognition: &Recognition,
+    options: &LiveTranscriptionOptions,
+    cancellation: &CancellationScope,
+    captures: Vec<CaptureInput<'_>>,
+    output: &mut (dyn Write + Send),
+    model_cache: Option<&LiveModelCache>,
+    shared_scheduler: Option<&Arc<PriorityInferenceScheduler<SharedModelHost>>>,
+) -> Result<()> {
+    let model_cache = if shared_scheduler.is_some() {
+        None
+    } else {
+        model_cache
+    };
     let telemetry = options.telemetry.as_ref();
     let playback_control = captures
         .iter()
@@ -532,10 +611,18 @@ pub fn run_live_session_with_cache(
                 cancellation,
                 captures,
                 || {
+                    if let Some(scheduler) = shared_scheduler {
+                        warm_up_shared_models(scheduler, model_dir, recognition, options, telemetry)?;
+                        return Ok(LiveConsumerBackend::Shared(Arc::clone(scheduler)));
+                    }
                     cached_models
-                        .map_or_else(|| load_recognition_models(model_dir, recognition, options, telemetry), Ok)
+                        .map_or_else(
+                            || load_recognition_models(model_dir, recognition, options, telemetry),
+                            Ok,
+                        )
+                        .map(LiveConsumerBackend::Local)
                 },
-                |models, window, queue| {
+                |backend, window, queue| {
                 let id = window.id;
                 let source = window.source;
                 let started_at = window.started_at;
@@ -589,68 +676,53 @@ pub fn run_live_session_with_cache(
                 let run = (|| -> Result<()> {
                     if !recognition.is_monitor_only() {
                         let audio = prepare_recording(store, id)?;
-                        if let Some(model) = &models.phone_model {
-                            telemetry::emit(
+                        if let Some(phone_dir) = recognition.phone_model_dir() {
+                            let chunks = run_phone_recognition_on_backend(
+                                backend,
+                                phone_dir,
+                                &audio.normalized_path,
+                                id,
                                 telemetry,
-                                LiveTelemetryEvent::ModelStage {
-                                    component: ModelComponent::Phone,
-                                    stage: ModelLoadStage::Transcribing { recording_id: id },
-                                },
-                            );
-                            let started = Instant::now();
-                            let chunks = model.recognize(&audio.normalized_path)?;
-                            phones_ms = Some(elapsed_millis(started.elapsed()));
-                            telemetry::emit(
-                                telemetry,
-                                LiveTelemetryEvent::ModelStage {
-                                    component: ModelComponent::Phone,
-                                    stage: ModelLoadStage::Idle,
-                                },
-                            );
-                            std::fs::write(
-                                store.recording_dir(id).join("phones.json"),
-                                facet_json::to_string_pretty(&chunks)?,
+                                &mut phones_ms,
                             )?;
-                            for chunk in chunks {
-                                if !chunk.ipa.is_empty() {
-                                    emit(EmitKind::Phonemes, phoneme_stream, &chunk.ipa, TimeDelta::milliseconds(i64::try_from(chunk.start_ms)?))?;
+                            if let Some(chunks) = chunks {
+                                std::fs::write(
+                                    store.recording_dir(id).join("phones.json"),
+                                    facet_json::to_string_pretty(&chunks)?,
+                                )?;
+                                for chunk in chunks {
+                                    if !chunk.ipa.is_empty() {
+                                        emit(
+                                            EmitKind::Phonemes,
+                                            phoneme_stream,
+                                            &chunk.ipa,
+                                            TimeDelta::milliseconds(i64::try_from(chunk.start_ms)?),
+                                        )?;
+                                    }
                                 }
                             }
                         }
                         if recognition.includes_words() {
-                            telemetry::emit(
-                                telemetry,
-                                LiveTelemetryEvent::ModelStage {
-                                    component: ModelComponent::Whisper,
-                                    stage: ModelLoadStage::Transcribing { recording_id: id },
-                                },
-                            );
-                            let started = Instant::now();
-                            let report = models.session.transcribe(
+                            let report = run_whisper_transcription_on_backend(
+                                backend,
                                 store,
                                 id,
-                                TranscriptionOptions {
-                                    cuda: options.cuda,
-                                    model_dir: model_dir.to_path_buf(),
-                                    max_decode_tokens: 448,
-                                    chunk_duration_us: None,
-                                    profile: AudioProfile::Original,
-                                },
-                                None,
-                                None,
-                            )?;
-                            whisper_ms = Some(elapsed_millis(started.elapsed()));
-                            telemetry::emit(
+                                model_dir,
+                                options.cuda,
                                 telemetry,
-                                LiveTelemetryEvent::ModelStage {
-                                    component: ModelComponent::Whisper,
-                                    stage: ModelLoadStage::Idle,
-                                },
-                            );
+                                &mut whisper_ms,
+                            )?;
                             for chunk in report.chunks {
                                 let text = chunk.text.trim();
                                 if options.inactivity.is_none() || !text.is_empty() {
-                                    emit(EmitKind::Words, word_stream, text, TimeDelta::microseconds(i64::try_from(chunk.source_range.start_us)?))?;
+                                    emit(
+                                        EmitKind::Words,
+                                        word_stream,
+                                        text,
+                                        TimeDelta::microseconds(i64::try_from(
+                                            chunk.source_range.start_us,
+                                        )?),
+                                    )?;
                                 }
                             }
                         }
@@ -784,7 +856,11 @@ pub fn run_live_session_with_cache(
                     Recognition::MonitorOnly => format!("Monitor-only recording {id} was retained."),
                 })
             },
-                |models| returned_models = Some(models),
+                |backend| {
+                    if let LiveConsumerBackend::Local(models) = backend {
+                        returned_models = Some(models);
+                    }
+                },
             );
             if model_cache.is_some() && !cache_hit {
                 loaded_detector =
@@ -809,6 +885,226 @@ pub fn run_live_session_with_cache(
     }
     telemetry::emit(telemetry, LiveTelemetryEvent::SessionStopped);
     result
+}
+
+fn warm_up_shared_models(
+    scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
+    model_dir: &WhisperModelDir,
+    recognition: &Recognition,
+    options: &LiveTranscriptionOptions,
+    telemetry: Option<&LiveTelemetrySink>,
+) -> Result<()> {
+    if recognition.is_monitor_only() {
+        return Ok(());
+    }
+    if let Some(phone_dir) = recognition.phone_model_dir().cloned() {
+        run_shared_model_warmup(
+            scheduler,
+            ModelComponent::Phone,
+            "Studio phone warm-up",
+            telemetry,
+            move |model_host, progress| model_host.warm_up_phones(&phone_dir, progress),
+        )?;
+    }
+    if recognition.includes_words() {
+        let whisper_options = TranscriptionOptions {
+            cuda: options.cuda,
+            model_dir: model_dir.to_path_buf(),
+            max_decode_tokens: 448,
+            chunk_duration_us: None,
+            profile: AudioProfile::Original,
+        };
+        run_shared_model_warmup(
+            scheduler,
+            ModelComponent::Whisper,
+            "Studio Whisper warm-up",
+            telemetry,
+            move |model_host, progress| model_host.warm_up_whisper(&whisper_options, progress),
+        )?;
+    }
+    Ok(())
+}
+
+fn run_shared_model_warmup<F>(
+    scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
+    component: ModelComponent,
+    label: &'static str,
+    telemetry: Option<&LiveTelemetrySink>,
+    warm_up: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut SharedModelHost, Option<LoadProgressCallback>) -> Result<Duration>
+        + Send
+        + 'static,
+{
+    telemetry::emit(
+        telemetry,
+        LiveTelemetryEvent::ModelStage {
+            component,
+            stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(0.0, "starting")),
+        },
+    );
+    let progress = telemetry.cloned().map(|sink| {
+        Arc::new(move |step: teamy_whisper_native::LoadProgress| {
+            LiveTelemetryEvent::ModelStage {
+                component,
+                stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(
+                    step.fraction,
+                    step.stage,
+                )),
+            }
+            .send(Some(&sink));
+        }) as LoadProgressCallback
+    });
+    let (_job_id, reply_rx) = scheduler.submit(
+        InferencePriority::Live,
+        BacklogJobKind::LiveUtterance,
+        label,
+        CancellationToken::new(),
+        move |model_host, _scope| warm_up(model_host, progress),
+    )?;
+    match reply_rx
+        .recv()
+        .map_err(|_disconnected| eyre::eyre!("daemon inference scheduler stopped"))?
+    {
+        Ok(elapsed) => {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component,
+                    stage: ModelLoadStage::Ready {
+                        elapsed_ms: elapsed_millis(elapsed),
+                    },
+                },
+            );
+            Ok(())
+        }
+        Err(error) => {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component,
+                    stage: ModelLoadStage::Failed(format!("{error:#}")),
+                },
+            );
+            Err(error)
+        }
+    }
+}
+
+fn run_phone_recognition_on_backend(
+    backend: &LiveConsumerBackend,
+    phone_dir: &PhoneModelDir,
+    normalized_path: &Path,
+    id: RecordingId,
+    telemetry: Option<&LiveTelemetrySink>,
+    phones_ms: &mut Option<u64>,
+) -> Result<Option<Vec<PhoneChunk>>> {
+    let started = Instant::now();
+    let chunks = match backend {
+        LiveConsumerBackend::Local(models) => {
+            let Some(model) = &models.phone_model else {
+                return Ok(None);
+            };
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Phone,
+                    stage: ModelLoadStage::Transcribing { recording_id: id },
+                },
+            );
+            model.recognize(normalized_path)?
+        }
+        LiveConsumerBackend::Shared(scheduler) => {
+            telemetry::emit(
+                telemetry,
+                LiveTelemetryEvent::ModelStage {
+                    component: ModelComponent::Phone,
+                    stage: ModelLoadStage::Transcribing { recording_id: id },
+                },
+            );
+            let phone_dir_owned = phone_dir.clone();
+            let wav_path_owned = normalized_path.to_path_buf();
+            let (_job_id, reply_rx) = scheduler.submit(
+                InferencePriority::Live,
+                BacklogJobKind::LiveUtterance,
+                "Studio live (phones)",
+                CancellationToken::new(),
+                move |model_host, scope| {
+                    model_host.recognize_phones(&phone_dir_owned, &wav_path_owned, scope)
+                },
+            )?;
+            reply_rx
+                .recv()
+                .map_err(|_disconnected| eyre::eyre!("daemon inference scheduler stopped"))??
+        }
+    };
+    *phones_ms = Some(elapsed_millis(started.elapsed()));
+    telemetry::emit(
+        telemetry,
+        LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Phone,
+            stage: ModelLoadStage::Idle,
+        },
+    );
+    Ok(Some(chunks))
+}
+
+fn run_whisper_transcription_on_backend(
+    backend: &mut LiveConsumerBackend,
+    store: &RecordingStore,
+    id: RecordingId,
+    model_dir: &WhisperModelDir,
+    cuda: CudaWhisperOptions,
+    telemetry: Option<&LiveTelemetrySink>,
+    whisper_ms: &mut Option<u64>,
+) -> Result<crate::workflow::TranscriptionReport> {
+    telemetry::emit(
+        telemetry,
+        LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Whisper,
+            stage: ModelLoadStage::Transcribing { recording_id: id },
+        },
+    );
+    let started = Instant::now();
+    let whisper_options = TranscriptionOptions {
+        cuda,
+        model_dir: model_dir.to_path_buf(),
+        max_decode_tokens: 448,
+        chunk_duration_us: None,
+        profile: AudioProfile::Original,
+    };
+    let report = match backend {
+        LiveConsumerBackend::Local(models) => {
+            models
+                .session
+                .transcribe(store, id, whisper_options, None, None)?
+        }
+        LiveConsumerBackend::Shared(scheduler) => {
+            let store_owned = RecordingStore::new(store.root());
+            let (_job_id, reply_rx) = scheduler.submit(
+                InferencePriority::Live,
+                BacklogJobKind::LiveUtterance,
+                "Studio live",
+                CancellationToken::new(),
+                move |model_host, scope| {
+                    model_host.transcribe_whisper(&store_owned, id, whisper_options, false, scope)
+                },
+            )?;
+            reply_rx
+                .recv()
+                .map_err(|_disconnected| eyre::eyre!("daemon inference scheduler stopped"))??
+        }
+    };
+    *whisper_ms = Some(elapsed_millis(started.elapsed()));
+    telemetry::emit(
+        telemetry,
+        LiveTelemetryEvent::ModelStage {
+            component: ModelComponent::Whisper,
+            stage: ModelLoadStage::Idle,
+        },
+    );
+    Ok(report)
 }
 
 fn load_recognition_models(
@@ -1737,7 +2033,6 @@ mod tests {
     use crate::paths::AppHome;
     use std::io::Error;
     use std::sync::mpsc;
-    use teamy_cancellation::CancellationToken;
 
     struct Fixture(PathBuf);
     impl Fixture {
@@ -2460,6 +2755,92 @@ mod tests {
         })?;
         ensure!(!std::str::from_utf8(&output.bytes)?.trim().is_empty());
         assert_eq!(store.list_recordings()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_scheduler_live_session_never_populates_local_cache_and_stops_on_lease_cancel()
+    -> Result<()> {
+        use crate::daemon::AudioChunkPublisher;
+        use crate::daemon::CapturedAudioChunk;
+        use crate::daemon::MicCaptureDriver;
+        use crate::daemon::MicDeviceKey;
+        use crate::daemon::MicSessionKind;
+        use crate::daemon::MicrophoneMultiplexer;
+        use crate::daemon::ModelResidencySummary;
+
+        struct SilentTestDriver;
+        impl MicCaptureDriver for SilentTestDriver {
+            fn start_capture(
+                &self,
+                _device_key: MicDeviceKey,
+                cancellation: CancellationToken,
+                publish: AudioChunkPublisher,
+            ) -> Result<JoinHandle<()>> {
+                Ok(std::thread::spawn(move || {
+                    while !cancellation.is_cancelled() {
+                        publish(CapturedAudioChunk {
+                            samples: Arc::from([0.0_f32; 160]),
+                            sample_rate: 16_000,
+                            captured_at: Utc::now(),
+                        });
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }))
+            }
+        }
+
+        let fixture = Fixture::new();
+        let store = RecordingStore::new(&fixture.0);
+        let residency = Arc::new(Mutex::new(ModelResidencySummary::default()));
+        let scheduler = Arc::new(PriorityInferenceScheduler::start_shared(Arc::clone(
+            &residency,
+        ))?);
+        let multiplexer = MicrophoneMultiplexer::with_driver(Arc::new(SilentTestDriver));
+        let local_cache = LiveModelCache::new();
+        let token = CancellationToken::new();
+
+        let lease = multiplexer.acquire_session(
+            MicDeviceKey::new(None),
+            MicSessionKind::Studio,
+            "Studio test",
+            "monitor-only",
+        )?;
+        let session_id = lease.session_id();
+        let capture = CaptureInput::from_multiplexed_lease(lease, Some(token.clone()));
+
+        let stop_mux = Arc::clone(&multiplexer);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(stop_mux.stop_session(session_id));
+        });
+
+        let mut output = Vec::new();
+        let model_dir = WhisperModelDir::from(fixture.0.join("unused-whisper"));
+        token.with_scope(|cancellation| {
+            run_live_session_inner(
+                &store,
+                &model_dir,
+                &Recognition::MonitorOnly,
+                &pipeline_options(false),
+                &cancellation,
+                vec![capture],
+                &mut output,
+                Some(&local_cache),
+                Some(&scheduler),
+            )
+        })?;
+        stopper.join().expect("stopper thread joined");
+
+        assert!(
+            token.is_cancelled(),
+            "stopping the daemon session lease must cancel the Studio capture token"
+        );
+        assert!(
+            !local_cache.is_loaded(),
+            "shared-scheduler live sessions must never populate LiveModelCache"
+        );
+        scheduler.shutdown();
         Ok(())
     }
 }

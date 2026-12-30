@@ -318,8 +318,75 @@ impl StudioDaemonBridge {
     /// Stop one active daemon session without disturbing sibling sessions.
     pub fn stop_session(&self, session_id: SessionId) {
         if let Some(runtime) = &self.in_process {
-            let _ = runtime.host().multiplexer().stop_session(session_id);
+            let _ = runtime.host().stop_session(session_id);
+            return;
         }
+        let Some(app_home) = self.external_app_home.clone() else {
+            return;
+        };
+        let refresh = Arc::clone(&self.external_refresh);
+        let sid = session_id.to_string();
+        let _ = std::thread::Builder::new()
+            .name("studio-daemon-stop-session".to_owned())
+            .spawn(move || {
+                let _ = DaemonClient::block_on(async move {
+                    if let Some(mut client) = DaemonClient::connect_if_running(&app_home).await? {
+                        let _ = client.stop_session(&sid).await;
+                    }
+                    Ok(())
+                });
+                refresh.store(true, Ordering::Release);
+            });
+    }
+
+    /// Spawn an off-UI-thread request to stop one active daemon session without blocking painting.
+    ///
+    /// Works for both embedded in-process daemons and attached external resident daemons.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no daemon is connected or the worker thread cannot be spawned.
+    pub fn spawn_stop_session(
+        &self,
+        session_id: SessionId,
+        ctx: Context,
+    ) -> std::result::Result<JoinHandle<std::result::Result<String, String>>, String> {
+        let sid_text = session_id.to_string();
+        if let Some(runtime) = &self.in_process {
+            let host = Arc::clone(runtime.host());
+            return std::thread::Builder::new()
+                .name("studio-daemon-stop-session".to_owned())
+                .spawn(move || {
+                    let message = if host.stop_session(session_id) {
+                        format!("Requested stop for session {sid_text}.")
+                    } else {
+                        format!("Session {sid_text} is no longer active.")
+                    };
+                    ctx.request_repaint();
+                    Ok(message)
+                })
+                .map_err(|error| format!("Could not start stop-session worker: {error}"));
+        }
+        let Some(app_home) = self.external_app_home.clone() else {
+            return Err("No resident daemon is connected.".to_owned());
+        };
+        let refresh = Arc::clone(&self.external_refresh);
+        std::thread::Builder::new()
+            .name("studio-daemon-stop-session".to_owned())
+            .spawn(move || {
+                let result = DaemonClient::block_on(async move {
+                    let Some(mut client) = DaemonClient::connect_if_running(&app_home).await?
+                    else {
+                        eyre::bail!("Resident daemon is no longer reachable.");
+                    };
+                    client.stop_session(&sid_text).await
+                })
+                .map_err(|error| format!("{error:#}"));
+                refresh.store(true, Ordering::Release);
+                ctx.request_repaint();
+                result
+            })
+            .map_err(|error| format!("Could not start stop-session worker: {error}"))
     }
 
     /// Subscribe to live [`SessionEvent`]s for an active in-process daemon session.

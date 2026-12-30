@@ -4,8 +4,11 @@
 //! render thread so `update()` / `ui()` never performs synchronous filesystem I/O.
 
 use crate::paths::AppHome;
+use crate::ui_egui::daemon_bridge::StudioDaemonBridge;
+use crate::ui_egui::session::SessionController;
 use crate::ui_egui::session::SessionSettings;
 use crate::ui_egui::transcript_directory::TranscriptDirectory;
+use crate::ui_egui::views::daemon_hosting_mode::DaemonHostingMode;
 use eframe::egui::Context;
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,9 +27,11 @@ const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1_500);
 #[derive(Debug)]
 pub struct ControlBarState {
     pub settings_open: bool,
+    pub notice: Option<String>,
     pub error: Option<String>,
     copied_plain_path_at: Option<Instant>,
     folder_picker: Option<JoinHandle<Option<PathBuf>>>,
+    pending_model_unload: Option<(JoinHandle<Result<String, String>>, bool)>,
     external_op_tx: Sender<Result<(), String>>,
     external_op_rx: Receiver<Result<(), String>>,
 }
@@ -36,9 +41,11 @@ impl Default for ControlBarState {
         let (external_op_tx, external_op_rx) = mpsc::channel();
         Self {
             settings_open: false,
+            notice: None,
             error: None,
             copied_plain_path_at: None,
             folder_picker: None,
+            pending_model_unload: None,
             external_op_tx,
             external_op_rx,
         }
@@ -70,8 +77,67 @@ impl ControlBarState {
         self.folder_picker.is_some()
     }
 
-    /// Poll completed background folder-picker and external-launch results without blocking.
-    pub fn poll(&mut self, settings: &mut SessionSettings, ctx: &Context) {
+    /// Whether an asynchronous model-unload request is currently in flight.
+    #[must_use]
+    pub const fn is_unloading_models(&self) -> bool {
+        self.pending_model_unload.is_some()
+    }
+
+    /// Unload any local fallback cache and request the connected daemon to unload idle models
+    /// off the UI thread, surfacing clear feedback when active sessions block unloading.
+    pub fn start_model_unload(
+        &mut self,
+        session: &mut SessionController,
+        daemon: &StudioDaemonBridge,
+        ctx: Context,
+        user_initiated: bool,
+    ) {
+        if self.pending_model_unload.is_some() {
+            return;
+        }
+        if user_initiated {
+            self.notice = None;
+            self.error = None;
+        }
+        let local_unloaded = session.unload_local_models();
+        let status = daemon.status_snapshot();
+        let daemon_has_models =
+            status.models.whisper_loaded || status.models.phone_loaded || status.models.vad_loaded;
+        let daemon_connected = daemon.hosting_mode(&status) != DaemonHostingMode::Disconnected;
+
+        if daemon_connected && daemon_has_models {
+            match daemon.spawn_unload_idle_models(ctx) {
+                Ok(handle) => {
+                    self.pending_model_unload = Some((handle, user_initiated));
+                }
+                Err(error) => {
+                    if user_initiated {
+                        self.error = Some(error);
+                        self.notice = None;
+                    } else {
+                        tracing::debug!(%error, "Deferred automatic idle daemon model unload");
+                        session.touch_activity();
+                    }
+                }
+            }
+        } else if local_unloaded {
+            if user_initiated {
+                self.notice = Some("Unloaded idle models.".to_owned());
+                self.error = None;
+            }
+        } else if user_initiated {
+            self.notice = Some("No models were loaded.".to_owned());
+            self.error = None;
+        }
+    }
+
+    /// Poll completed background folder-picker, model-unload, and external-launch results without blocking.
+    pub fn poll(
+        &mut self,
+        settings: &mut SessionSettings,
+        session: &mut SessionController,
+        ctx: &Context,
+    ) {
         if let Some(handle) = self.folder_picker.take() {
             if handle.is_finished() {
                 if let Ok(Some(path)) = handle.join() {
@@ -83,8 +149,45 @@ impl ControlBarState {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
+        if let Some((handle, user_initiated)) = self.pending_model_unload.take() {
+            if handle.is_finished() {
+                match handle.join() {
+                    Ok(Ok(message)) => {
+                        session.mark_models_unloaded();
+                        if user_initiated {
+                            self.notice = Some(message);
+                            self.error = None;
+                        } else {
+                            tracing::info!(%message, "Unloaded idle daemon models after inactivity");
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        session.touch_activity();
+                        if user_initiated {
+                            self.error = Some(error);
+                            self.notice = None;
+                        } else {
+                            tracing::debug!(%error, "Deferred automatic idle daemon model unload");
+                        }
+                    }
+                    Err(_) => {
+                        session.touch_activity();
+                        if user_initiated {
+                            self.error = Some("Background model-unload worker stopped.".to_owned());
+                            self.notice = None;
+                        }
+                    }
+                }
+            } else {
+                self.pending_model_unload = Some((handle, user_initiated));
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
         while let Ok(result) = self.external_op_rx.try_recv() {
             self.error = result.err();
+            if self.error.is_some() {
+                self.notice = None;
+            }
         }
     }
 

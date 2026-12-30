@@ -1,4 +1,5 @@
 use super::model_residency_summary::ModelResidencySummary;
+use crate::native_whisper::cuda::LoadProgressCallback;
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
 use crate::paths::PhoneModelDir;
 use crate::paths::WhisperModelDir;
@@ -16,6 +17,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_whisper_native::CudaDeviceIndex;
 
@@ -44,19 +47,35 @@ impl std::fmt::Debug for DaemonPhoneWorker {
 
 impl DaemonPhoneWorker {
     fn load(model_dir: &PhoneModelDir) -> Result<Self> {
+        Self::load_with_progress(model_dir, None)
+    }
+
+    fn load_with_progress(
+        model_dir: &PhoneModelDir,
+        progress: Option<LoadProgressCallback>,
+    ) -> Result<Self> {
         let (ready_tx, ready_rx) = channel::<std::result::Result<(), String>>();
         let (requests, request_rx) = channel();
         let dir_clone = model_dir.clone();
         let join = std::thread::Builder::new()
             .name("daemon-phone-model".to_owned())
-            .spawn(move || match dir_clone.load(CudaDeviceIndex::FIRST) {
-                Ok(model) => {
-                    if ready_tx.send(Ok(())).is_ok() {
-                        serve_phone_requests(&model, &request_rx);
+            .spawn(move || {
+                let loaded = if let Some(callback) = progress {
+                    dir_clone.load_with_progress(CudaDeviceIndex::FIRST, &mut |step| {
+                        callback(step);
+                    })
+                } else {
+                    dir_clone.load(CudaDeviceIndex::FIRST)
+                };
+                match loaded {
+                    Ok(model) => {
+                        if ready_tx.send(Ok(())).is_ok() {
+                            serve_phone_requests(&model, &request_rx);
+                        }
                     }
-                }
-                Err(error) => {
-                    let _ = ready_tx.send(Err(format!("{error:#}")));
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("{error:#}")));
+                    }
                 }
             })
             .map_err(|error| eyre::eyre!("could not start daemon phone model thread: {error}"))?;
@@ -138,6 +157,62 @@ impl SharedModelHost {
         }
     }
 
+    /// Eagerly warm up the shared resident Whisper model with optional progress reporting.
+    ///
+    /// Returns immediately without reallocating VRAM when the matching model is already resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if model validation or CUDA initialization fails.
+    pub fn warm_up_whisper(
+        &mut self,
+        options: &TranscriptionOptions,
+        progress: Option<LoadProgressCallback>,
+    ) -> Result<Duration> {
+        let dir = WhisperModelDir::from(options.model_dir.clone());
+        match self.whisper.warm_up_with_progress(options, progress) {
+            Ok(elapsed) => {
+                self.whisper_model_dir = Some(dir);
+                self.publish_residency();
+                Ok(elapsed)
+            }
+            Err(error) => {
+                self.whisper_model_dir = None;
+                self.publish_residency();
+                Err(error)
+            }
+        }
+    }
+
+    /// Eagerly warm up the shared resident `PhoneticXeus` model with optional progress reporting.
+    ///
+    /// Returns immediately without reallocating VRAM when `model_dir` is already resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading the phone checkpoint fails.
+    pub(crate) fn warm_up_phones(
+        &mut self,
+        model_dir: &PhoneModelDir,
+        progress: Option<LoadProgressCallback>,
+    ) -> Result<Duration> {
+        if self
+            .phone
+            .as_ref()
+            .is_some_and(|worker| &worker.model_dir == model_dir)
+        {
+            return Ok(Duration::ZERO);
+        }
+        self.phone = None;
+        self.publish_residency();
+        let started = Instant::now();
+        let loaded = DaemonPhoneWorker::load_with_progress(model_dir, progress)?;
+        let elapsed = started.elapsed();
+        self.phone = Some(loaded);
+        self.publish_residency();
+        Ok(elapsed)
+    }
+
     /// Transcribe a recording using the shared resident Whisper model.
     ///
     /// # Errors
@@ -203,6 +278,12 @@ impl SharedModelHost {
         self.phone = None;
         self.publish_residency();
         had_any
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_whisper_loaded_for_test(&mut self, dir: WhisperModelDir) {
+        self.whisper_model_dir = Some(dir);
+        self.publish_residency();
     }
 
     fn publish_residency(&self) {

@@ -22,6 +22,7 @@ use crate::live_microphone::Recognition;
 use crate::live_microphone::SpeechFlushSignal;
 use crate::live_microphone::TranscriptRotateSignal;
 use crate::live_microphone::run_live_session_with_cache;
+use crate::live_microphone::run_live_session_with_shared_scheduler;
 use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
 use crate::logging_init::shared_log_buffer;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
@@ -1910,38 +1911,103 @@ impl SessionController {
         self.thread.is_some()
     }
 
-    /// Whether live models are resident in memory even if the microphone is closed.
+    /// Whether live models are resident in memory (either in the embedded daemon's shared
+    /// model host or in Studio's non-daemon fallback cache) even if the microphone is closed.
     #[must_use]
     pub fn models_loaded(&self) -> bool {
+        self.daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.has_loaded_models())
+            || self.model_cache.is_loaded()
+    }
+
+    /// Whether Studio's standalone non-daemon fallback cache holds resident models.
+    #[must_use]
+    pub fn has_local_cached_models(&self) -> bool {
         self.model_cache.is_loaded()
     }
 
-    /// Remaining time before idle models unload, or `None` when not applicable.
+    /// Remaining time before idle models unload, or `None` when not applicable
+    /// (for example while Studio or another daemon session/job is active).
     #[must_use]
     pub fn idle_unload_remaining(&self, idle_timeout: Duration) -> Option<Duration> {
-        if self.is_running() || !self.models_loaded() {
+        if self.is_running()
+            || !self.models_loaded()
+            || self
+                .daemon
+                .as_ref()
+                .is_some_and(|daemon| daemon.has_active_work())
+        {
             return None;
         }
         let last_activity_at = self.last_activity_at?;
         Some(idle_timeout.saturating_sub(last_activity_at.elapsed()))
     }
 
-    /// Drop resident models when the microphone is stopped.
-    ///
-    /// Returns `true` when models were unloaded.
+    /// Whether automatic idle model unloading should trigger now.
     #[must_use]
-    pub fn unload_models(&mut self) -> bool {
+    pub fn is_idle_unload_due(&self, idle_timeout: Option<Duration>) -> bool {
+        let Some(idle_timeout) = idle_timeout else {
+            return false;
+        };
+        if self.is_running()
+            || !self.models_loaded()
+            || self
+                .daemon
+                .as_ref()
+                .is_some_and(|daemon| daemon.has_active_work())
+        {
+            return false;
+        }
+        self.last_activity_at
+            .is_some_and(|last| last.elapsed() >= idle_timeout)
+    }
+
+    /// Reset the inactivity timer (for example after an idle unload was deferred by concurrent work).
+    pub fn touch_activity(&mut self) {
+        self.last_activity_at = Some(Instant::now());
+    }
+
+    /// Clear Studio's displayed model residency badges and inactivity timer after models unload.
+    pub fn mark_models_unloaded(&mut self) {
+        let mut data = self.lock();
+        data.whisper = ModelStatus::Unknown;
+        data.phone = ModelStatus::Unknown;
+        data.vad = ModelStatus::Unknown;
+        drop(data);
+        self.last_activity_at = None;
+    }
+
+    /// Drop only Studio's non-daemon fallback cache when capture is stopped.
+    #[must_use]
+    pub fn unload_local_models(&mut self) -> bool {
         if self.is_running() {
             return false;
         }
         let unloaded = self.model_cache.unload();
         if unloaded {
-            let mut data = self.lock();
-            data.whisper = ModelStatus::Unknown;
-            data.phone = ModelStatus::Unknown;
-            data.vad = ModelStatus::Unknown;
-            drop(data);
-            self.last_activity_at = None;
+            self.mark_models_unloaded();
+            tracing::info!("Unloaded standalone Studio fallback models");
+        }
+        unloaded
+    }
+
+    /// Drop resident models (shared daemon models and any local fallback cache) when idle.
+    ///
+    /// Returns `true` when at least one model was unloaded.
+    #[must_use]
+    pub fn unload_models(&mut self) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        let local_unloaded = self.model_cache.unload();
+        let shared_unloaded = self
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.unload_idle_models().unwrap_or(false));
+        let unloaded = local_unloaded || shared_unloaded;
+        if unloaded {
+            self.mark_models_unloaded();
             tracing::info!("Unloaded live models");
         }
         unloaded
@@ -2019,7 +2085,8 @@ impl SessionController {
             validate_prepared(&model).map_err(|error| format!("{error:#}"))?;
         }
         self.apply_playback(settings);
-        let (captures, daemon_event_mirror) = self.build_capture_inputs(settings)?;
+        let token = CancellationToken::new();
+        let (captures, daemon_event_mirror) = self.build_capture_inputs(settings, &token)?;
         let (home, directory) = settings.destination(&self.app_home);
         let labels = settings.labels();
         let studio_transcript_dir = ((settings.keep_transcripts || settings.keep_recording)
@@ -2031,7 +2098,6 @@ impl SessionController {
         })
         .transpose()
         .map_err(|error| format!("{error:#}"))?;
-        let token = CancellationToken::new();
         self.token = Some(token.clone());
         let studio = Arc::clone(&self.studio);
         let flush_signal = Arc::clone(&self.flush_signal);
@@ -2039,6 +2105,7 @@ impl SessionController {
         rotate_signal.clear();
         let utterance_sequence = Arc::clone(&self.utterance_sequence);
         let model_cache = Arc::clone(&self.model_cache);
+        let daemon = self.daemon.clone();
         let cuda = self.cuda;
         let chunk_ms = settings.chunk_ms;
         let keep_recording = settings.keep_recording;
@@ -2065,6 +2132,7 @@ impl SessionController {
             rotate_signal,
             utterance_sequence,
             model_cache,
+            daemon,
             cuda,
             chunk_ms,
             keep_recording,
@@ -2084,6 +2152,7 @@ impl SessionController {
     fn build_capture_inputs(
         &self,
         settings: &SessionSettings,
+        session_token: &CancellationToken,
     ) -> Result<(Vec<CaptureInput<'static>>, Option<DaemonEventMirror>), String> {
         let (mic_capture, daemon_event_mirror) = if let Some(daemon) = &self.daemon {
             let lease = daemon
@@ -2100,7 +2169,10 @@ impl SessionController {
                 lease.event_sender(),
                 Arc::clone(daemon.multiplexer()),
             );
-            (CaptureInput::from_multiplexed_lease(lease), Some(mirror))
+            (
+                CaptureInput::from_multiplexed_lease(lease, Some(session_token.clone())),
+                Some(mirror),
+            )
         } else {
             (
                 CaptureInput::device(
@@ -2132,10 +2204,19 @@ impl SessionController {
         }
     }
 
-    /// Reap a finished worker thread.
+    /// Reap a finished worker thread and synchronize activity timestamps with shared daemon work.
     pub fn poll(&mut self) {
-        if self.is_running() {
+        let daemon_busy = self
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.has_active_work());
+        if self.is_running()
+            || daemon_busy
+            || (self.models_loaded() && self.last_activity_at.is_none())
+        {
             self.last_activity_at = Some(Instant::now());
+        } else if !self.models_loaded() {
+            self.last_activity_at = None;
         }
         let finished = self.thread.as_ref().is_some_and(JoinHandle::is_finished);
         if finished {
@@ -2149,15 +2230,10 @@ impl SessionController {
 
     /// Unload resident models once the configured idle timeout has elapsed.
     pub fn poll_idle_unload(&mut self, idle_timeout: Option<Duration>) {
-        let Some(idle_timeout) = idle_timeout else {
-            return;
-        };
-        if self.is_running() || !self.models_loaded() {
+        if !self.is_idle_unload_due(idle_timeout) {
             return;
         }
-        if self
-            .last_activity_at
-            .is_some_and(|last| last.elapsed() >= idle_timeout)
+        if let Some(idle_timeout) = idle_timeout
             && self.unload_models()
         {
             tracing::info!(
@@ -2204,6 +2280,7 @@ struct LiveSessionThreadConfig {
     rotate_signal: Arc<TranscriptRotateSignal>,
     utterance_sequence: Arc<AtomicU64>,
     model_cache: Arc<LiveModelCache>,
+    daemon: Option<Arc<DaemonHost>>,
     cuda: CudaWhisperOptions,
     chunk_ms: MicrophoneChunkMilliseconds,
     keep_recording: bool,
@@ -2322,16 +2399,29 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                 "Studio live session starting"
             );
             let result = config.token.with_scope(|cancellation| {
-                run_live_session_with_cache(
-                    &config.store,
-                    &config.model,
-                    &config.recognition,
-                    &options,
-                    &cancellation,
-                    config.captures,
-                    &mut std::io::sink(),
-                    Some(config.model_cache.as_ref()),
-                )
+                if let Some(daemon) = &config.daemon {
+                    run_live_session_with_shared_scheduler(
+                        &config.store,
+                        &config.model,
+                        &config.recognition,
+                        &options,
+                        &cancellation,
+                        config.captures,
+                        &mut std::io::sink(),
+                        daemon.scheduler(),
+                    )
+                } else {
+                    run_live_session_with_cache(
+                        &config.store,
+                        &config.model,
+                        &config.recognition,
+                        &options,
+                        &cancellation,
+                        config.captures,
+                        &mut std::io::sink(),
+                        Some(config.model_cache.as_ref()),
+                    )
+                }
             });
             config.flush_signal.clear_recorders();
             config.rotate_signal.clear();
@@ -2345,7 +2435,10 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                     }
                 }
             }
-            let models_cached = config.model_cache.is_loaded();
+            let models_cached = config.daemon.as_ref().map_or_else(
+                || config.model_cache.is_loaded(),
+                |daemon| daemon.has_loaded_models(),
+            );
             if let Ok(mut data) = config.studio.lock() {
                 data.active_transcript = None;
                 data.active_detailed_transcript = None;
@@ -3054,5 +3147,101 @@ mod tests {
         );
         let peaks: Vec<f32> = studio.waveform_bins.iter().map(|bin| bin.peak).collect();
         assert_eq!(peaks, vec![0.0, 0.0, 0.0, 1.0, 0.4]);
+    }
+
+    #[tokio::test]
+    async fn daemon_backed_session_controller_shares_residency_without_populating_local_cache() {
+        use crate::daemon::CapturedAudioChunk;
+        use crate::daemon::MicCaptureDriver;
+
+        struct SilentDriver;
+        impl MicCaptureDriver for SilentDriver {
+            fn start_capture(
+                &self,
+                _device_key: MicDeviceKey,
+                cancellation: CancellationToken,
+                publish: crate::daemon::AudioChunkPublisher,
+            ) -> eyre::Result<JoinHandle<()>> {
+                Ok(std::thread::spawn(move || {
+                    while !cancellation.is_cancelled() {
+                        publish(CapturedAudioChunk {
+                            samples: Arc::from([0.0_f32; 160]),
+                            sample_rate: 16_000,
+                            captured_at: Utc::now(),
+                        });
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }))
+            }
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let app_home = AppHome(root.path().join("app"));
+        let cache_home = CacheHome(root.path().join("cache"));
+        let daemon = DaemonHost::start_with_driver(
+            app_home.clone(),
+            cache_home.clone(),
+            15,
+            CancellationToken::new(),
+            Arc::new(SilentDriver),
+        )
+        .await
+        .expect("start daemon host");
+
+        let mut controller = SessionController::with_daemon(
+            app_home,
+            cache_home,
+            CudaWhisperOptions::default(),
+            Arc::clone(&daemon),
+        );
+        assert!(!controller.models_loaded());
+        assert!(!controller.has_local_cached_models());
+
+        // Populate SharedModelHost directly (simulating Whisper loaded by Studio or CTMP).
+        daemon
+            .scheduler()
+            .run_when_idle(|model_host| {
+                model_host.mark_whisper_loaded_for_test(WhisperModelDir::from(PathBuf::from(
+                    "shared-whisper",
+                )));
+            })
+            .expect("mark shared whisper loaded");
+
+        controller.poll();
+        assert!(controller.models_loaded());
+        assert!(
+            !controller.has_local_cached_models(),
+            "Studio must not populate LiveModelCache when backed by an embedded daemon"
+        );
+
+        // While an external CTMP session holds a lease, idle countdown pauses and unload refuses.
+        let ctmp_lease = daemon
+            .multiplexer()
+            .acquire_session(
+                MicDeviceKey::new(None),
+                MicSessionKind::CtmpListen,
+                "CTMP listen",
+                "words",
+            )
+            .expect("acquire ctmp lease");
+        let ctmp_id = ctmp_lease.session_id();
+        let timeout = Duration::from_mins(15);
+        controller.poll();
+        assert_eq!(controller.idle_unload_remaining(timeout), None);
+        assert!(!controller.unload_models());
+        assert!(daemon.has_loaded_models());
+
+        // Stopping the CTMP session unblocks unified unload cleanly.
+        assert!(daemon.stop_session(ctmp_id));
+        assert!(ctmp_lease.cancellation_token().is_cancelled());
+        ctmp_lease.release("stopped");
+        controller.poll();
+        assert!(controller.idle_unload_remaining(timeout).is_some());
+        assert!(controller.unload_models());
+        assert!(!controller.models_loaded());
+        assert!(!daemon.has_loaded_models());
+
+        daemon.request_shutdown("test complete");
+        daemon.wait_for_shutdown().await;
     }
 }

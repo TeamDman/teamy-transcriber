@@ -270,6 +270,26 @@ impl DaemonHost {
         }
     }
 
+    /// Whether any shared Whisper, `PhoneticXeus`, or VAD models are currently resident.
+    #[must_use]
+    pub fn has_loaded_models(&self) -> bool {
+        self.residency
+            .lock()
+            .is_ok_and(|guard| guard.whisper_loaded || guard.phone_loaded || guard.vad_loaded)
+    }
+
+    /// Whether any live sessions or transcription backlog jobs are currently active.
+    #[must_use]
+    pub fn has_active_work(&self) -> bool {
+        self.multiplexer.active_session_count() > 0 || self.scheduler.pending_count() > 0
+    }
+
+    /// Request cooperative cancellation of one active session without affecting siblings.
+    #[must_use]
+    pub fn stop_session(&self, session_id: SessionId) -> bool {
+        self.multiplexer.stop_session(session_id)
+    }
+
     /// Safely unload resident shared models when no live sessions or backlog jobs are active.
     ///
     /// Returns `Ok(true)` when at least one model was unloaded, `Ok(false)` when none were loaded,
@@ -596,7 +616,7 @@ impl DaemonHost {
         W: AsyncWrite + Unpin,
     {
         let parsed = SessionId::parse(session_id)?;
-        let stopped = self.multiplexer.stop_session(parsed);
+        let stopped = self.stop_session(parsed);
         write_json_line(
             writer,
             &DaemonResponse::Ack {
@@ -1167,6 +1187,61 @@ mod tests {
         let restored = host.status_snapshot();
         assert_eq!(restored.studio_windows, 1);
         assert_eq!(restored.idle_remaining_secs, None);
+
+        host.request_shutdown("test complete");
+        host.wait_for_shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_session_cancels_active_session_and_unblocks_unload_idle_models() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().join("app"));
+        let cache_home = CacheHome(root.path().join("cache"));
+        let cancel = CancellationToken::new();
+        let host = DaemonHost::start_with_driver(
+            app_home.clone(),
+            cache_home,
+            15,
+            cancel,
+            Arc::new(SilentTestDriver),
+        )
+        .await?;
+
+        // Simulate a resident Whisper model loaded in SharedModelHost.
+        host.scheduler().run_when_idle(|model_host| {
+            model_host.mark_whisper_loaded_for_test(crate::paths::WhisperModelDir::from(
+                std::path::PathBuf::from("test-whisper-model"),
+            ));
+        })?;
+        assert!(host.has_loaded_models());
+
+        // Acquire an active CTMP listen session lease; unloading must be blocked while active.
+        let lease = host.multiplexer().acquire_session(
+            MicDeviceKey::new(None),
+            MicSessionKind::CtmpListen,
+            "CTMP listen",
+            "words",
+        )?;
+        let session_id = lease.session_id();
+        let session_token = lease.cancellation_token().clone();
+        assert!(host.has_active_work());
+        assert!(host.unload_idle_models().is_err());
+
+        // Stop the session over IPC (same path used by external Studio Daemon view).
+        let mut client = DaemonClient::connect_if_running(&app_home)
+            .await?
+            .expect("daemon reachable for stop_session");
+        let ack = client.stop_session(&session_id.to_string()).await?;
+        assert!(ack.contains("Requested stop"));
+        assert!(session_token.is_cancelled());
+
+        // Releasing the cancelled lease immediately allows unload_idle_models to succeed.
+        lease.release("stopped by daemon");
+        assert!(!host.has_active_work());
+        assert!(host.unload_idle_models()?);
+        assert!(!host.has_loaded_models());
+        assert!(!host.status_snapshot().models.whisper_loaded);
 
         host.request_shutdown("test complete");
         host.wait_for_shutdown().await;

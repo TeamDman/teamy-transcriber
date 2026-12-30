@@ -202,6 +202,24 @@ impl DaemonClient {
         }
     }
 
+    /// Ask the running daemon to stop one active live session by ID without affecting siblings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure, invalid session ID, or unexpected framing.
+    pub async fn stop_session(&mut self, session_id: &str) -> Result<String> {
+        match self
+            .request_once(&DaemonRequest::StopSession {
+                session_id: session_id.to_owned(),
+            })
+            .await?
+        {
+            DaemonResponse::Ack { message } => Ok(message),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!("unexpected daemon stop-session response: {other:?}")),
+        }
+    }
+
     /// Ask the running daemon to focus an open Studio window (or report that none is open).
     ///
     /// # Errors

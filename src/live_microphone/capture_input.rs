@@ -11,6 +11,7 @@ use eyre::Result;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
+use teamy_cancellation::CancellationToken;
 use tokio::sync::broadcast::error::TryRecvError;
 
 type Capture<'a> = dyn FnOnce(
@@ -89,7 +90,13 @@ impl CaptureInput<'static> {
     ///
     /// Multiple sessions (for example Studio + a CTMP Notebook `listen`) share the
     /// underlying OS microphone listener while each session keeps its own lifecycle.
-    pub(crate) fn from_multiplexed_lease(mut lease: MicSessionLease) -> Self {
+    /// When `on_lease_stopped` is provided, stopping this session through the daemon
+    /// also cancels that token so sibling capture inputs (such as playback loopback)
+    /// stop together cleanly.
+    pub(crate) fn from_multiplexed_lease(
+        mut lease: MicSessionLease,
+        on_lease_stopped: Option<CancellationToken>,
+    ) -> Self {
         Self::from_capture(
             LiveAudioSource::Microphone,
             Box::new(move |cancellation, sink, telemetry_sink, vad_level| {
@@ -163,6 +170,11 @@ impl CaptureInput<'static> {
                         Err(TryRecvError::Lagged(_)) => {}
                         Err(TryRecvError::Closed) => break,
                     }
+                }
+                if session_cancel.is_cancelled()
+                    && let Some(token) = on_lease_stopped
+                {
+                    token.request_cancel("daemon session stopped");
                 }
                 lease.release("Studio live session stopped");
                 Ok(())

@@ -123,12 +123,89 @@ impl StudioTheme {
         }
     }
 
-    /// Keep the user's DWM accent only if both the label and selected control
-    /// remain legible. Some Windows accents are almost white or almost black.
+    /// Adapt the user's DWM accent for overlay chrome while preserving its hue.
+    ///
+    /// Returns an opaque chromatic accent unchanged when it already meets WCAG AA
+    /// contrast against `panel_alt`, or smoothly lifts/darkens its luminance in-hue
+    /// until it reaches legible contrast. Falls back to `self.accent` only when no
+    /// usable accent is present (`None`, translucent, or achromatic with low contrast).
     pub(crate) fn overlay_accent(&self, color: Option<Color32>) -> Color32 {
-        color
-            .filter(|&ink| ink.a() == 255 && contrast(ink, self.panel_alt) >= 6.0)
-            .unwrap_or(self.accent)
+        const MIN_CONTRAST: f32 = 4.5;
+        let Some(ink) = color.filter(|&ink| ink.a() == 255) else {
+            return self.accent;
+        };
+        if contrast(ink, self.panel_alt) >= MIN_CONTRAST {
+            return ink;
+        }
+        if ink.r() == ink.g() && ink.g() == ink.b() {
+            return self.accent;
+        }
+        self.adjust_accent_luminance(ink, MIN_CONTRAST)
+    }
+
+    /// Pick the higher-contrast foreground ink (`bg` or `text`) for text placed on `surface`.
+    #[must_use]
+    pub(crate) fn contrast_ink(&self, surface: Color32) -> Color32 {
+        if contrast(self.bg, surface) >= contrast(self.text, surface) {
+            self.bg
+        } else {
+            self.text
+        }
+    }
+
+    fn adjust_accent_luminance(&self, ink: Color32, target_contrast: f32) -> Color32 {
+        let lift_lighter = relative_luminance(self.text) > relative_luminance(self.panel_alt);
+        if lift_lighter {
+            let max_channel = ink.r().max(ink.g()).max(ink.b());
+            if max_channel > 0 {
+                let max_scale = 255.0 / f32::from(max_channel);
+                let ceiling = scale_rgb(ink, max_scale);
+                if contrast(ceiling, self.panel_alt) >= target_contrast {
+                    let mut lo = 1.0_f32;
+                    let mut hi = max_scale;
+                    for _ in 0..16 {
+                        let mid = f32::midpoint(lo, hi);
+                        if contrast(scale_rgb(ink, mid), self.panel_alt) >= target_contrast {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    return scale_rgb(ink, hi);
+                }
+                return self.lerp_toward_text_until_contrast(ceiling, target_contrast);
+            }
+            return self.lerp_toward_text_until_contrast(ink, target_contrast);
+        }
+
+        if contrast(Color32::BLACK, self.panel_alt) >= target_contrast {
+            let mut lo = 0.0_f32;
+            let mut hi = 1.0_f32;
+            for _ in 0..16 {
+                let mid = f32::midpoint(lo, hi);
+                if contrast(scale_rgb(ink, mid), self.panel_alt) >= target_contrast {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return scale_rgb(ink, lo);
+        }
+        self.lerp_toward_text_until_contrast(ink, target_contrast)
+    }
+
+    fn lerp_toward_text_until_contrast(&self, base: Color32, target_contrast: f32) -> Color32 {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..16 {
+            let mid = f32::midpoint(lo, hi);
+            if contrast(base.lerp_to_gamma(self.text, mid), self.panel_alt) >= target_contrast {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        base.lerp_to_gamma(self.text, hi)
     }
 
     /// Install the studio visuals and typography.
@@ -226,14 +303,26 @@ impl StudioTheme {
     }
 }
 
+/// WCAG relative luminance in linear sRGB.
+fn relative_luminance(color: Color32) -> f32 {
+    let linear = Rgba::from(color);
+    0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+}
+
 /// WCAG contrast uses relative luminance in linear sRGB.
 fn contrast(a: Color32, b: Color32) -> f32 {
-    let luminance = |color| {
-        let linear = Rgba::from(color);
-        0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
-    };
-    let (a, b) = (luminance(a), luminance(b));
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "scaled RGB channels are clamped to 0.0..=255.0 before converting to u8"
+)]
+fn scale_rgb(color: Color32, factor: f32) -> Color32 {
+    let scale = |channel: u8| (f32::from(channel) * factor).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(scale(color.r()), scale(color.g()), scale(color.b()))
 }
 
 fn text_styles() -> std::collections::BTreeMap<TextStyle, FontId> {
@@ -476,6 +565,7 @@ mod tests {
             assert_eq!(c.overlay_accent(Some(c.success)), c.success);
             for accent in [
                 None,
+                Some(Color32::from_rgb(0x22, 0x83, 0x57)),
                 Some(Color32::from_rgb(0, 120, 212)),
                 Some(Color32::from_gray(5)),
                 Some(Color32::from_gray(250)),
@@ -484,10 +574,69 @@ mod tests {
                 Some(c.panel),
             ] {
                 let usable = c.overlay_accent(accent);
-                assert!(contrast(usable, c.panel_alt) >= 6.0);
-                assert!(contrast(usable, c.bg) >= 4.5);
+                assert!(
+                    contrast(usable, c.panel_alt) >= 4.5,
+                    "{theme:?} accent {accent:?} -> {usable:?} had insufficient panel_alt contrast"
+                );
+                assert!(
+                    contrast(usable, c.bg) >= 4.5,
+                    "{theme:?} accent {accent:?} -> {usable:?} had insufficient bg contrast"
+                );
+                let highlight = usable.lerp_to_gamma(c.text, 0.22);
+                assert!(
+                    contrast(c.contrast_ink(highlight), highlight) >= 4.5,
+                    "{theme:?} accent {accent:?} highlight {highlight:?} had insufficient pill ink contrast"
+                );
             }
         }
+    }
+
+    #[test]
+    fn overlay_accent_preserves_green_and_blue_windows_accents_with_legible_contrast() {
+        let windows_green = Color32::from_rgb(0x22, 0x83, 0x57);
+        let windows_blue = Color32::from_rgb(0, 120, 212);
+        for theme in [Theme::Dark, Theme::Light] {
+            let colors = StudioTheme::for_theme(theme);
+
+            let green = colors.overlay_accent(Some(windows_green));
+            assert!(
+                green.g() > green.r() && green.g() > green.b(),
+                "{theme:?}: expected green hue preserved for #228357, got {green:?}"
+            );
+            assert!(
+                contrast(green, colors.panel_alt) >= 4.5,
+                "{theme:?}: green {green:?} contrast vs panel_alt was {}",
+                contrast(green, colors.panel_alt)
+            );
+            assert!(contrast(green, colors.bg) >= 4.5);
+            let green_pill = green.lerp_to_gamma(colors.text, 0.22);
+            assert!(contrast(colors.contrast_ink(green_pill), green_pill) >= 4.5);
+
+            let blue = colors.overlay_accent(Some(windows_blue));
+            assert!(
+                blue.b() > blue.r() && blue.b() > blue.g(),
+                "{theme:?}: expected blue hue preserved for #0078d4, got {blue:?}"
+            );
+            assert!(contrast(blue, colors.panel_alt) >= 4.5);
+        }
+
+        // Unreadable achromatic accents still fall back to the palette accent.
+        assert_eq!(
+            StudioTheme::DARK.overlay_accent(Some(Color32::BLACK)),
+            StudioTheme::DARK.accent
+        );
+        assert_eq!(
+            StudioTheme::DARK.overlay_accent(Some(Color32::from_gray(5))),
+            StudioTheme::DARK.accent
+        );
+        assert_eq!(
+            StudioTheme::LIGHT.overlay_accent(Some(Color32::WHITE)),
+            StudioTheme::LIGHT.accent
+        );
+        assert_eq!(
+            StudioTheme::LIGHT.overlay_accent(Some(Color32::from_gray(250))),
+            StudioTheme::LIGHT.accent
+        );
     }
 
     #[test]
