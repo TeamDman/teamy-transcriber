@@ -37,6 +37,17 @@ impl ConsoleLogBuffer {
         }
     }
 
+    /// Return a lossy UTF-8 snapshot of the buffered console logs without clearing them.
+    #[must_use]
+    pub fn snapshot_lossy(&self) -> String {
+        let snapshot = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8_lossy(&snapshot).into_owned()
+    }
+
     /// Write the buffered log lines into `writer`, framed with replay markers.
     ///
     /// # Errors
@@ -212,5 +223,6 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("INFO starting studio"));
         assert!(text.contains("WARN teamy broker unavailable"));
+        assert!(buffer.snapshot_lossy().contains("INFO starting studio"));
     }
 }

@@ -12,8 +12,8 @@
         <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
 </application>
-<!-- when using task dialog stuff from use windows::Win32::UI::Controls -->
-<!-- <dependency>
+<!-- Enable Common Controls v6 so Win32 TaskDialogIndirect renders native crash dialogs. -->
+<dependency>
     <dependentAssembly>
         <assemblyIdentity
             type="win32"
@@ -25,5 +25,4 @@
         />
     </dependentAssembly>
 </dependency>
--->
 </assembly>

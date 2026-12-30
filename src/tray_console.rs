@@ -47,7 +47,7 @@ pub(crate) enum ConsoleMode {
     Owned,
 }
 
-fn console_process_count() -> u32 {
+pub(crate) fn console_process_count() -> u32 {
     let mut pids = [0_u32; 4];
     // SAFETY: `pids` is a live writable slice for `GetConsoleProcessList`.
     unsafe { GetConsoleProcessList(&mut pids) }

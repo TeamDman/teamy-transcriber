@@ -6,6 +6,7 @@ pub mod capture;
 pub mod cli;
 mod composition;
 pub mod console_log_buffer;
+pub mod crash_report;
 #[cfg(feature = "ctmp-provider")]
 mod ctmp_provider;
 pub mod daemon;
@@ -45,6 +46,7 @@ pub mod workflow;
 
 use crate::cli::Cli;
 use crate::cli::Command;
+use crate::cli::daemon::DaemonCommand;
 use crate::cli::microphone::MicrophoneCommand;
 use crate::cli::output::OutputFormat;
 use crate::cli::playback::PlaybackCommand;
@@ -55,6 +57,7 @@ use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
 use std::ffi::OsString;
+use std::process::ExitCode;
 use std::time::Instant;
 use teamy_cancellation::CtrlCHandler;
 
@@ -84,6 +87,18 @@ fn version() -> String {
     )
 }
 
+/// Binary entrypoint wrapper that writes crash reports and displays the native
+/// crash dialog in detached GUI mode when [`main`] returns a fatal error.
+pub fn run_cli_entrypoint() -> ExitCode {
+    match main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            crash_report::handle_main_error(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Entrypoint for the program.
 ///
 /// # Errors
@@ -105,8 +120,16 @@ pub fn main() -> eyre::Result<()> {
     {
         return crate::ctmp_provider::run(&flag);
     }
-    // Install color_eyre for better error reports
+
+    let version = version();
+    let launched_as_bare_gui = std::env::args_os().nth(1).is_none();
+    crash_report::init_process_context(version.clone(), launched_as_bare_gui);
+
+    // Install color_eyre for better error reports, then wrap its panic hook so
+    // panics always write a structured crash report and present the crash dialog
+    // when running in detached interactive GUI mode.
     color_eyre::install()?;
+    crash_report::install_panic_hook();
     let cancellation_token = CtrlCHandler::default().install()?;
 
     #[cfg(windows)]
@@ -125,8 +148,8 @@ pub fn main() -> eyre::Result<()> {
     // it exits with proper codes for --help/--version/completions/parse-errors.
     let command_line_arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     let app_home = AppHome::resolve()?;
+    crash_report::set_crash_reports_dir(app_home.file_path("crash-reports"));
     let cache_home = CacheHome::resolve()?;
-    let version = version();
 
     let cli: Cli = figue::Driver::new(
         figue::builder::<Cli>()
@@ -144,6 +167,22 @@ pub fn main() -> eyre::Result<()> {
     )
     .run()
     .unwrap();
+
+    let command_name = cli.command.as_ref().map_or(Ok("gui"), Command::name)?;
+    let is_interactive_gui = match cli.command.as_ref() {
+        None => true,
+        Some(Command::Gui(gui)) => !gui.headless,
+        Some(_) => false,
+    };
+    let is_daemon_start = matches!(
+        cli.command.as_ref(),
+        Some(Command::Daemon(daemon)) if matches!(daemon.command, DaemonCommand::Start(_))
+    );
+    crash_report::set_command_context(
+        command_name,
+        is_interactive_gui,
+        is_interactive_gui || is_daemon_start,
+    );
 
     // For live transcription cancellation stops the producers; the
     // consumer must finish queued audio and return success after draining.
@@ -171,7 +210,6 @@ pub fn main() -> eyre::Result<()> {
     // Initialize logging
     logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
-    let command_name = cli.command.as_ref().map_or(Ok("gui"), Command::name)?;
     tracing::debug!(command = command_name, "Dispatching command");
     let result = cancellation_token.with_scope(|cancellation| -> eyre::Result<()> {
         let _span = tracing::info_span!("command", command = command_name).entered();
