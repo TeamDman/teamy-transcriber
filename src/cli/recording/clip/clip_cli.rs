@@ -27,12 +27,13 @@ pub enum ClipCommand {
     Add(ClipAddArgs),
 }
 
+/// Summary of a newly added recording clip.
 #[derive(Facet, Debug)]
-struct ClipAddReport {
-    recording_id: String,
-    clip_id: String,
-    start_us: u64,
-    end_us: u64,
+pub struct ClipAddReport {
+    pub recording_id: String,
+    pub clip_id: String,
+    pub start_us: u64,
+    pub end_us: u64,
 }
 
 /// Add an immutable source-time clip to a persisted recording.

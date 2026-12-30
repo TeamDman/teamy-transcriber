@@ -5,9 +5,10 @@ use eyre::Result;
 use facet::Facet;
 use std::time::Duration;
 
+/// Reported application home directory path.
 #[derive(Facet, Debug)]
-struct HomeShowReport {
-    path: String,
+pub struct HomeShowReport {
+    pub path: String,
 }
 
 /// Show the home path.

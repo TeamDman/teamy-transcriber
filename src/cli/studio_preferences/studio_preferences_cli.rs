@@ -42,12 +42,13 @@ pub struct StudioPreferencesArgs {
     pub send_phonemes: Option<Switch>,
 }
 
-#[derive(Facet)]
-struct SavedPreferences {
-    theme: StudioThemePreference,
-    minimize_to_tray: bool,
+/// Persisted Studio UI preferences returned by `studio-preferences`.
+#[derive(Facet, Debug)]
+pub struct SavedPreferences {
+    pub theme: StudioThemePreference,
+    pub minimize_to_tray: bool,
     #[cfg(feature = "dot")]
-    send_phonemes: bool,
+    pub send_phonemes: bool,
 }
 
 impl StudioPreferencesArgs {

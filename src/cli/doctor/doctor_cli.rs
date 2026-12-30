@@ -15,22 +15,23 @@ use eyre::Result;
 use facet::Facet;
 use std::time::Duration;
 
+/// Local paths and transcription-runtime readiness summary.
 #[derive(Facet, Debug)]
-struct DoctorReport {
-    app_home: String,
-    app_home_exists: bool,
-    cache_home: String,
-    cache_home_exists: bool,
-    model_home: String,
-    model_home_exists: bool,
-    model_file_count: usize,
-    native_backend: String,
-    model_status: RuntimeAssetStatus,
-    weights_status: RuntimeAssetStatus,
-    dims_status: RuntimeAssetStatus,
-    tokenizer_status: RuntimeAssetStatus,
-    ffmpeg_executable: String,
-    ffprobe_executable: String,
+pub struct DoctorReport {
+    pub app_home: String,
+    pub app_home_exists: bool,
+    pub cache_home: String,
+    pub cache_home_exists: bool,
+    pub model_home: String,
+    pub model_home_exists: bool,
+    pub model_file_count: usize,
+    pub native_backend: String,
+    pub model_status: RuntimeAssetStatus,
+    pub weights_status: RuntimeAssetStatus,
+    pub dims_status: RuntimeAssetStatus,
+    pub tokenizer_status: RuntimeAssetStatus,
+    pub ffmpeg_executable: String,
+    pub ffprobe_executable: String,
 }
 
 /// Report local application paths and native Rust Whisper readiness.

@@ -5,9 +5,10 @@ use eyre::Result;
 use facet::Facet;
 use std::time::Duration;
 
+/// Reported cache directory path.
 #[derive(Facet, Debug)]
-struct CacheShowReport {
-    path: String,
+pub struct CacheShowReport {
+    pub path: String,
 }
 
 /// Show the cache path.

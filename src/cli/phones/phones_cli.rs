@@ -31,8 +31,9 @@ pub struct PhonesArgs {
     #[facet(args::named)]
     pub model_dir: Option<String>,
 }
-#[derive(Facet)]
-struct Report {
+/// IPA phone recognition report for a media file.
+#[derive(Facet, Debug)]
+pub struct PhonesReport {
     recording_id: String,
     chunks: Vec<PhoneChunk>,
 }
@@ -67,7 +68,7 @@ impl PhonesArgs {
                 &audio.normalized_path,
                 Some(cancellation),
             )?;
-            let report = Report {
+            let report = PhonesReport {
                 recording_id: id.to_string(),
                 chunks,
             };
@@ -83,7 +84,7 @@ impl PhonesArgs {
         run.wrap_err_with(||format!("Phone recognition failed; recording {id} was retained if created. Retry the source file; find saved audio with recording list."))
     }
 }
-impl CliOutputValue for Report {
+impl CliOutputValue for PhonesReport {
     fn default_format(&self) -> Option<OutputFormat> {
         Some(OutputFormat::Text)
     }

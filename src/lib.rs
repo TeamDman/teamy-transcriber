@@ -143,30 +143,18 @@ pub fn main() -> eyre::Result<()> {
         windows_startup::warn_if_utf8_not_enabled();
     };
 
-    // Parse command line arguments using figue
+    // Parse command line arguments using figue.
     // unwrap() is figue's intended CLI entry behavior:
-    // it exits with proper codes for --help/--version/completions/parse-errors.
+    // it exits with proper codes for --help/--version/--completions/--shape/shape/parse-errors
+    // before initializing logging, Studio/daemon processes, or GPU models.
     let command_line_arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     let app_home = AppHome::resolve()?;
     crash_report::set_crash_reports_dir(app_home.file_path("crash-reports"));
     let cache_home = CacheHome::resolve()?;
 
-    let cli: Cli = figue::Driver::new(
-        figue::builder::<Cli>()
-            .expect("schema should be valid")
-            .cli(move |cli| cli.args_os(command_line_arguments).strict())
-            .help(move |help| {
-                help.version(version)
-                    .include_implementation_source_file(true)
-                    .include_implementation_github_url(
-                        "TeamDman/teamy-transcriber",
-                        env!("GIT_REVISION"),
-                    )
-            })
-            .build(),
-    )
-    .run()
-    .unwrap();
+    let cli: Cli = figue::Driver::new(Cli::driver_config(command_line_arguments, version))
+        .run()
+        .unwrap();
 
     let command_name = cli.command.as_ref().map_or(Ok("gui"), Command::name)?;
     let is_interactive_gui = match cli.command.as_ref() {

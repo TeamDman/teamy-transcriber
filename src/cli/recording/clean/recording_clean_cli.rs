@@ -18,12 +18,13 @@ pub struct RecordingCleanArgs {
     pub dry_run: bool,
 }
 
+/// Summary of completed recordings removed or eligible for cleanup.
 #[derive(Facet, Debug)]
-struct RecordingCleanReport {
-    dry_run: bool,
-    eligible: usize,
-    removed: usize,
-    preserved: usize,
+pub struct RecordingCleanReport {
+    pub dry_run: bool,
+    pub eligible: usize,
+    pub removed: usize,
+    pub preserved: usize,
 }
 
 impl RecordingCleanArgs {

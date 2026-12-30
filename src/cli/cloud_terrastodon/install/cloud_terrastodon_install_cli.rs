@@ -17,10 +17,11 @@ pub struct CloudTerrastodonInstallArgs {
     pub in_place: bool,
 }
 
+/// Registration result returned by `cloud-terrastodon install`.
 #[derive(Facet, Debug)]
-struct CloudTerrastodonInstallReport {
-    executable: String,
-    in_place: bool,
+pub struct CloudTerrastodonInstallReport {
+    pub executable: String,
+    pub in_place: bool,
 }
 
 impl CloudTerrastodonInstallArgs {

@@ -13,14 +13,15 @@ use facet::Facet;
 use figue as args;
 use std::path::Path;
 
+/// Metadata for normalized 16 kHz mono recording audio.
 #[derive(Facet, Debug)]
-struct RecordingPrepareReport {
-    recording_id: String,
-    normalized_path: String,
-    duration_us: u64,
-    sample_rate_hz: u32,
-    channels: u16,
-    frame_count: u64,
+pub struct RecordingPrepareReport {
+    pub recording_id: String,
+    pub normalized_path: String,
+    pub duration_us: u64,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub frame_count: u64,
 }
 
 /// Normalize a persisted WAV source into mono 16 kHz audio.

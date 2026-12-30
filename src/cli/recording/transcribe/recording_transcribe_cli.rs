@@ -17,24 +17,26 @@ use facet::Facet;
 use figue as args;
 use std::path::PathBuf;
 
+/// Summary of a recording transcription run and its transcribed clips.
 #[derive(Facet, Debug)]
-struct RecordingTranscribeReport {
-    recording_id: String,
-    backend_id: String,
-    chunk_count: usize,
-    cancelled: bool,
-    no_speech: bool,
-    chunks: Vec<TranscribedChunkReport>,
+pub struct RecordingTranscribeReport {
+    pub recording_id: String,
+    pub backend_id: String,
+    pub chunk_count: usize,
+    pub cancelled: bool,
+    pub no_speech: bool,
+    pub chunks: Vec<TranscribedChunkReport>,
 }
 
+/// Transcription result for one clip within a recording.
 #[derive(Facet, Debug)]
-struct TranscribedChunkReport {
-    clip_id: String,
-    transcript_id: String,
-    start_us: u64,
-    end_us: u64,
-    audio_path: String,
-    text: String,
+pub struct TranscribedChunkReport {
+    pub clip_id: String,
+    pub transcript_id: String,
+    pub start_us: u64,
+    pub end_us: u64,
+    pub audio_path: String,
+    pub text: String,
 }
 
 /// Run the local pure-Rust Whisper backend against a prepared recording clip.

@@ -100,6 +100,9 @@ tracy = ["extended_observability", "dep:tracing-tracy"]
 [build-dependencies]
 embed-resource = "3.0.6"
 
+[patch.crates-io]
+teamy-figue = { git = "https://github.com/TeamDman/figue", rev = "a4502929ab79bfc2a90e8212d8532bffc57826c5" }
+
 [lints.rust]
 ambiguous_negative_literals = "warn"
 unfulfilled_lint_expectations = "deny"

@@ -51,9 +51,10 @@ pub struct MicrophoneRecordArgs {
     pub output: Option<String>,
 }
 
+/// Active Windows Core Audio capture endpoints.
 #[derive(Facet, Debug)]
-struct MicrophoneListReport {
-    devices: Vec<AudioInputDevice>,
+pub struct MicrophoneListReport {
+    pub devices: Vec<AudioInputDevice>,
 }
 
 impl MicrophoneArgs {
@@ -74,11 +75,12 @@ impl MicrophoneArgs {
     }
 }
 
+/// Summary of a persisted microphone recording capture.
 #[derive(Facet, Debug)]
-struct MicrophoneRecordReport {
-    recording_id: String,
-    device_id: Option<String>,
-    capture: AudioCaptureReport,
+pub struct MicrophoneRecordReport {
+    pub recording_id: String,
+    pub device_id: Option<String>,
+    pub capture: AudioCaptureReport,
 }
 
 impl MicrophoneRecordArgs {

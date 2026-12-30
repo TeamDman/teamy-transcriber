@@ -13,15 +13,16 @@ use facet::Facet;
 use std::io::Write;
 use std::time::Duration;
 
+/// Summary row for a persisted recording.
 #[derive(Facet, Debug)]
-struct RecordingListEntry {
-    recording_id: String,
-    source_path: String,
-    source_kind: AssetKind,
-    status: RecordingStatus,
-    failure: Option<String>,
-    clip_count: usize,
-    transcript_count: usize,
+pub struct RecordingListEntry {
+    pub recording_id: String,
+    pub source_path: String,
+    pub source_kind: AssetKind,
+    pub status: RecordingStatus,
+    pub failure: Option<String>,
+    pub clip_count: usize,
+    pub transcript_count: usize,
 }
 
 /// List saved recordings in UUID order without decoding audio or loading a model.

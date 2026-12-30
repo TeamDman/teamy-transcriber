@@ -12,13 +12,14 @@ use figue as args;
 use std::path::Path;
 use std::path::PathBuf;
 
+/// Summary of a prepared local Whisper model directory.
 #[derive(Facet, Debug)]
-struct ModelPrepareReport {
-    source_dir: String,
-    output_dir: String,
-    layout: String,
-    dimensions: Vec<String>,
-    acquisition_policy: String,
+pub struct ModelPrepareReport {
+    pub source_dir: String,
+    pub output_dir: String,
+    pub layout: String,
+    pub dimensions: Vec<String>,
+    pub acquisition_policy: String,
 }
 
 /// Prepare a local canonical Hugging Face Whisper model for source-defined CUDA inference.

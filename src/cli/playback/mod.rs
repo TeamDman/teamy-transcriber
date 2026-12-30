@@ -1,4 +1,4 @@
-mod list;
+pub(crate) mod list;
 mod playback_cli;
 pub(crate) mod transcribe;
 

@@ -34,11 +34,12 @@ impl RecordingKind {
     }
 }
 
+/// Manifest and event log paths for a newly created recording.
 #[derive(Facet, Debug)]
-struct RecordingCreateReport {
-    recording_id: String,
-    manifest_path: String,
-    events_path: String,
+pub struct RecordingCreateReport {
+    pub recording_id: String,
+    pub manifest_path: String,
+    pub events_path: String,
 }
 
 /// Create a durable recording manifest without decoding or transcribing the source yet.

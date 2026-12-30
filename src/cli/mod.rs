@@ -19,6 +19,7 @@ pub mod live_transcribe_mode;
 pub mod microphone;
 pub mod model;
 pub mod output;
+pub mod output_shape;
 pub mod phones;
 pub mod playback;
 pub mod positive_milliseconds;
@@ -58,6 +59,7 @@ use eyre::Context;
 use facet::Facet;
 use figue::FigueBuiltins;
 use figue::{self as args};
+use std::ffi::OsString;
 use teamy_cancellation::CancellationScope;
 use tokio::runtime::Builder as RuntimeBuilder;
 
@@ -91,6 +93,30 @@ impl PartialEq for Cli {
 }
 
 impl Cli {
+    /// Build the configured [`figue::Config`] for `teamy-transcriber`, including
+    /// strict CLI parsing, help metadata, `--shape`, and the top-level `shape`
+    /// command.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `Cli` Facet schema is invalid.
+    #[must_use]
+    pub fn driver_config(args: Vec<OsString>, version: String) -> figue::Config<Self> {
+        figue::builder::<Self>()
+            .expect("schema should be valid")
+            .cli(move |cli| cli.args_os(args).strict())
+            .help(move |help| {
+                help.version(version)
+                    .include_implementation_source_file(true)
+                    .include_implementation_github_url(
+                        "TeamDman/teamy-transcriber",
+                        env!("GIT_REVISION"),
+                    )
+            })
+            .shape(output_shape::configure_shape)
+            .build()
+    }
+
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.

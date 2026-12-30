@@ -10,12 +10,13 @@ use facet::Facet;
 use figue as args;
 use std::path::PathBuf;
 
+/// Summary of an exported recording transcript file.
 #[derive(Facet, Debug)]
-struct RecordingExportReport {
-    recording_id: String,
-    output_path: String,
-    transcript_count: usize,
-    byte_count: usize,
+pub struct RecordingExportReport {
+    pub recording_id: String,
+    pub output_path: String,
+    pub transcript_count: usize,
+    pub byte_count: usize,
 }
 
 /// Export the latest committed transcript for each active clip.

@@ -9,9 +9,10 @@ use std::time::Duration;
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct PlaybackListArgs;
 
+/// Active Windows playback audio endpoints.
 #[derive(Facet, Debug)]
-struct PlaybackListReport {
-    devices: Vec<AudioOutputDevice>,
+pub struct PlaybackListReport {
+    pub devices: Vec<AudioOutputDevice>,
 }
 
 impl PlaybackListArgs {
