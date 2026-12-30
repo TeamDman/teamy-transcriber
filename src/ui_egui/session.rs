@@ -785,7 +785,9 @@ impl StudioData {
             .filter(|utterance| {
                 utterance.source == StudioSource::Microphone
                     && utterance.dot_state == UtteranceDotState::Unsent
-                    && !utterance.words.trim().is_empty()
+                    && self
+                        .dot_batches
+                        .has_shareable_content(&utterance.words, &utterance.phonemes)
             })
             .map(|utterance| ReplayUtterance {
                 utterance_seq: utterance.utterance_seq,
@@ -893,7 +895,9 @@ impl StudioData {
         let last = self.active_document().utterances.last()?;
         (last.source == StudioSource::Microphone
             && last.at >= since
-            && !last.words.trim().is_empty())
+            && self
+                .dot_batches
+                .has_shareable_content(&last.words, &last.phonemes))
         .then(|| (last.words.clone(), last.phonemes.clone()))
     }
 
@@ -1364,7 +1368,9 @@ impl StudioData {
                 #[cfg(feature = "dot")]
                 let dot_state = if !self.private
                     && source == StudioSource::Microphone
-                    && !snippet.trim().is_empty()
+                    && self
+                        .dot_batches
+                        .has_shareable_content(&snippet, &phoneme_snippet)
                 {
                     if self.dot_batches.is_armed() {
                         let was_popup_only = self.dot_batches.popup_only();
@@ -2653,13 +2659,14 @@ mod tests {
     #[test]
     #[cfg(feature = "dot")]
     fn dot_out_of_order_microphone_windows_keep_their_own_ipa() {
+        use crate::transcript::TranscriptTextMode;
         let mut studio = StudioData::default();
         let wall = Utc::now();
         let now = Instant::now();
         let since = wall - TimeDelta::seconds(7);
         studio.dot_batches.configure(DeliveryOptions {
             continuous: true,
-            send_phonemes: true,
+            text_mode: TranscriptTextMode::WordsAndIpa,
             ..Default::default()
         });
         assert!(studio.dot_batches.arm(

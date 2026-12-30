@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 /// Logical dimensions of the floating card itself (excluding outer drop-shadow margin).
-pub(crate) const CARD_LOGICAL_WIDTH: f32 = 436.0;
+pub(crate) const CARD_LOGICAL_WIDTH: f32 = 468.0;
 pub(crate) const CARD_LOGICAL_HEIGHT: f32 = 214.0;
 /// Outer shadow padding on every edge of the layered surface.
 pub(crate) const SHADOW_MARGIN_LOGICAL: f32 = 10.0;
@@ -341,7 +341,11 @@ impl OverlayRenderer {
         let dot_available = state.dot_ready || state.dot_armed;
         for (i, (label, selected, width)) in [
             ("Paste on close", state.delivery.paste_on_close, 104.0),
-            ("IPA", state.show_phonemes, 44.0),
+            (
+                state.text_mode.overlay_label(),
+                state.text_mode.includes_ipa(),
+                76.0,
+            ),
             #[cfg(feature = "dot")]
             (armed, state.dot_armed, 88.0),
             #[cfg(feature = "dot")]
@@ -1423,6 +1427,7 @@ impl PremulSurface<'_> {
 mod tests {
     use super::*;
     use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
+    use crate::transcript::TranscriptTextMode;
     use std::time::Duration;
 
     #[test]
@@ -1443,67 +1448,73 @@ mod tests {
             controls: OverlayState::default(),
         };
         input.controls.dot_ready = true;
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            let frame = renderer.render(&input, scale);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "bounded overlay card pixel bounds fit in i32"
-            )]
-            let card_left = (SHADOW_MARGIN_LOGICAL * scale).round() as i32;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "bounded overlay card pixel bounds fit in i32"
-            )]
-            let card_right = ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_WIDTH) * scale).round() as i32;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "bounded overlay card pixel bounds fit in i32"
-            )]
-            let card_bottom =
-                ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_HEIGHT) * scale).round() as i32;
+        for text_mode in TranscriptTextMode::ALL {
+            input.controls.text_mode = text_mode;
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let frame = renderer.render(&input, scale);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bounded overlay card pixel bounds fit in i32"
+                )]
+                let card_left = (SHADOW_MARGIN_LOGICAL * scale).round() as i32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bounded overlay card pixel bounds fit in i32"
+                )]
+                let card_right =
+                    ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_WIDTH) * scale).round() as i32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "bounded overlay card pixel bounds fit in i32"
+                )]
+                let card_bottom =
+                    ((SHADOW_MARGIN_LOGICAL + CARD_LOGICAL_HEIGHT) * scale).round() as i32;
 
-            let mut previous = card_left;
-            let count = if cfg!(feature = "dot") { 5 } else { 2 };
-            assert!(
-                frame.buttons[count..]
-                    .iter()
-                    .all(|rect| *rect == PixelRect::default())
-            );
-            for &hit in &frame.buttons[..count] {
+                let mut previous = card_left;
+                let count = if cfg!(feature = "dot") { 5 } else { 2 };
                 assert!(
-                    hit.x > previous && hit.width > 0 && hit.height > 0,
-                    "button rect {hit:?} overlapped or preceded {previous} at scale {scale}"
+                    frame.buttons[count..]
+                        .iter()
+                        .all(|rect| *rect == PixelRect::default())
                 );
-                previous = hit.x + hit.width;
-                assert!(
-                    previous <= card_right,
-                    "button right edge {previous} exceeded card right {card_right} at scale {scale}"
-                );
-                assert!(hit.y > frame.close_rect.y + frame.close_rect.height);
-                assert!(
-                    hit.y + hit.height <= card_bottom,
-                    "button bottom {} exceeded card bottom {card_bottom} at scale {scale}",
-                    hit.y + hit.height
-                );
-                assert!(hit.contains(hit.x + hit.width / 2, hit.y + hit.height / 2));
-            }
-            // Verify every button label fits inside its button width without clipping.
-            let label_size = 11.5 * scale;
-            for (label, logical_width) in [
-                ("Paste on close", 104.0),
-                ("IPA", 44.0),
-                ("Send to Dot", 88.0),
-                ("Dot on", 88.0),
-                ("Arming…", 88.0),
-                ("On close", 68.0),
-                ("Continuous", 88.0),
-            ] {
-                let text_w = renderer.measure_text(label, label_size);
-                let button_w = logical_width * scale;
-                assert!(
-                    text_w <= button_w - 4.0 * scale,
-                    "label {label:?} width {text_w} clips button width {button_w} at scale {scale}"
-                );
+                for &hit in &frame.buttons[..count] {
+                    assert!(
+                        hit.x > previous && hit.width > 0 && hit.height > 0,
+                        "button rect {hit:?} overlapped or preceded {previous} at scale {scale} mode {text_mode:?}"
+                    );
+                    previous = hit.x + hit.width;
+                    assert!(
+                        previous <= card_right,
+                        "button right edge {previous} exceeded card right {card_right} at scale {scale} mode {text_mode:?}"
+                    );
+                    assert!(hit.y > frame.close_rect.y + frame.close_rect.height);
+                    assert!(
+                        hit.y + hit.height <= card_bottom,
+                        "button bottom {} exceeded card bottom {card_bottom} at scale {scale} mode {text_mode:?}",
+                        hit.y + hit.height
+                    );
+                    assert!(hit.contains(hit.x + hit.width / 2, hit.y + hit.height / 2));
+                }
+                // Verify every button label fits inside its button width without clipping.
+                let label_size = 11.5 * scale;
+                for (label, logical_width) in [
+                    ("Paste on close", 104.0),
+                    ("Words", 76.0),
+                    ("Words+IPA", 76.0),
+                    ("IPA only", 76.0),
+                    ("Send to Dot", 88.0),
+                    ("Dot on", 88.0),
+                    ("Arming…", 88.0),
+                    ("On close", 68.0),
+                    ("Continuous", 88.0),
+                ] {
+                    let text_w = renderer.measure_text(label, label_size);
+                    let button_w = logical_width * scale;
+                    assert!(
+                        text_w <= button_w - 4.0 * scale,
+                        "label {label:?} width {text_w} clips button width {button_w} at scale {scale}"
+                    );
+                }
             }
         }
         input.phase = OverlayPhase::Finishing;

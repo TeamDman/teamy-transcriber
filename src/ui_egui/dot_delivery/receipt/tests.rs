@@ -5,6 +5,7 @@ use super::super::MonitorUpdate;
 use super::super::tests::fixture;
 use super::super::tests::test_monitor;
 use super::*;
+use crate::transcript::TranscriptTextMode;
 use crate::transcript_batcher::DeliveryOptions;
 use crate::transcript_batcher::TranscriptBatcher;
 use crate::ui_egui::session::StudioData;
@@ -49,7 +50,7 @@ fn draw_with(
     ctx: &Context,
     panel: &mut DotDelivery,
     events: Vec<Event>,
-    live: Option<(&StudioData, bool)>,
+    live: Option<(&StudioData, TranscriptTextMode)>,
 ) -> Frame {
     let mut frame = Frame::default();
     let input = RawInput {
@@ -63,7 +64,7 @@ fn draw_with(
             &DotBatcherSnapshot::default(),
             false,
             &mut DeliveryOptions {
-                send_phonemes: live.is_some_and(|(_, ipa)| ipa),
+                text_mode: live.map_or(TranscriptTextMode::Words, |(_, mode)| mode),
                 ..Default::default()
             },
             |since| match live {
@@ -91,7 +92,7 @@ fn click_with(
     ctx: &Context,
     panel: &mut DotDelivery,
     label: &str,
-    live: Option<(&StudioData, bool)>,
+    live: Option<(&StudioData, TranscriptTextMode)>,
 ) -> Frame {
     let pos = draw_with(ctx, panel, vec![], live).center(label);
     let button = |pressed| Event::PointerButton {
@@ -193,12 +194,16 @@ fn preview_freezes_completed_window_across_matching_offsets_and_multiple_phone_s
     use chrono::TimeDelta;
     use chrono::Utc;
     use teamy_dot_bridge_protocol::ExcerptState;
-    for enabled in [false, true] {
+    for mode in TranscriptTextMode::ALL {
         let ctx = Context::default();
         let mut panel = DotDelivery::default();
         let mut data = StudioData::default();
+        data.dot_batches.configure(DeliveryOptions {
+            text_mode: mode,
+            ..Default::default()
+        });
         panel.connected = Some(fixture(RelayState::DeliveryReady));
-        let _initial = draw_with(&ctx, &mut panel, vec![], Some((&data, enabled)));
+        let _initial = draw_with(&ctx, &mut panel, vec![], Some((&data, mode)));
         let started_at = Utc::now();
         let complete = |source, words: &str, first: &str, second: &str| {
             LiveTelemetryEvent::WindowTranscribed {
@@ -226,10 +231,22 @@ fn preview_freezes_completed_window_across_matching_offsets_and_multiple_phone_s
             "bluː",
             "bɜːd",
         ));
-        click_with(&ctx, &mut panel, "Use latest words", Some((&data, enabled)));
-        let preview = draw_with(&ctx, &mut panel, vec![], Some((&data, enabled)));
-        assert!(preview.contains("blue bird"));
-        assert_eq!(preview.contains("IPA: bluː bɜːd"), enabled);
+        click_with(&ctx, &mut panel, "Use latest words", Some((&data, mode)));
+        let preview = draw_with(&ctx, &mut panel, vec![], Some((&data, mode)));
+        match mode {
+            TranscriptTextMode::Words => {
+                assert!(preview.contains("blue bird"));
+                assert!(!preview.contains("IPA: bluː bɜːd"));
+            }
+            TranscriptTextMode::WordsAndIpa => {
+                assert!(preview.contains("blue bird"));
+                assert!(preview.contains("IPA: bluː bɜːd"));
+            }
+            TranscriptTextMode::IpaOnly => {
+                assert!(preview.contains("/bluː bɜːd/"));
+                assert!(!preview.contains("blue bird"));
+            }
+        }
         data.apply(complete(
             LiveAudioSource::Playback,
             "other source",
@@ -237,33 +254,32 @@ fn preview_freezes_completed_window_across_matching_offsets_and_multiple_phone_s
             "phones",
         ));
         assert!(data.latest_dot_words(started_at).is_none());
-        let reviewed = click_with(
-            &ctx,
-            &mut panel,
-            "Share this message",
-            Some((&data, enabled)),
-        );
-        assert!(reviewed.contains("blue bird") && !reviewed.contains("other"));
-        assert_eq!(reviewed.contains("IPA: bluː bɜːd"), enabled);
-        panel.manual.fake_dispatch = Some(if enabled {
-            |msg| {
-                assert_eq!(msg.into_fixture().text, "blue bird\nIPA: bluː bɜːd");
-                let (tx, rx) = oneshot::channel();
-                tx.send(Some(ExcerptState::Delivered)).unwrap();
-                rx
-            }
-        } else {
-            |msg| {
+        let reviewed = click_with(&ctx, &mut panel, "Share this message", Some((&data, mode)));
+        assert!(!reviewed.contains("other"));
+        panel.manual.fake_dispatch = Some(match mode {
+            TranscriptTextMode::Words => |msg| {
                 assert_eq!(msg.into_fixture().text, "blue bird");
                 let (tx, rx) = oneshot::channel();
                 tx.send(Some(ExcerptState::Delivered)).unwrap();
                 rx
-            }
+            },
+            TranscriptTextMode::WordsAndIpa => |msg| {
+                assert_eq!(msg.into_fixture().text, "blue bird\nIPA: bluː bɜːd");
+                let (tx, rx) = oneshot::channel();
+                tx.send(Some(ExcerptState::Delivered)).unwrap();
+                rx
+            },
+            TranscriptTextMode::IpaOnly => |msg| {
+                assert_eq!(msg.into_fixture().text, "/bluː bɜːd/");
+                let (tx, rx) = oneshot::channel();
+                tx.send(Some(ExcerptState::Delivered)).unwrap();
+                rx
+            },
         });
-        click_with(&ctx, &mut panel, "Send to Dot", Some((&data, enabled)));
+        click_with(&ctx, &mut panel, "Send to Dot", Some((&data, mode)));
         panel.tick(&mut data.dot_batches, false);
         assert!(
-            draw_with(&ctx, &mut panel, vec![], Some((&data, enabled)))
+            draw_with(&ctx, &mut panel, vec![], Some((&data, mode)))
                 .contains("Message accepted by Dot")
         );
         assert!(!panel.is_armed() && !data.dot_batches.is_armed());
@@ -388,7 +404,7 @@ fn reconnect_drops_stale_receipts_and_uses_current_listener_state() {
 }
 
 #[test]
-fn send_phonemes_checkbox_toggles_off_on_and_on_off_while_dot_sharing_is_armed() {
+fn text_mode_radios_switch_between_words_words_and_ipa_and_ipa_only_while_dot_sharing_is_armed() {
     use super::super::tests::arm_mock_session_for_ui_test;
     use std::time::Instant;
 
@@ -397,7 +413,7 @@ fn send_phonemes_checkbox_toggles_off_on_and_on_off_while_dot_sharing_is_armed()
     let mut batcher = TranscriptBatcher::default();
     let mut options = DeliveryOptions {
         continuous: true,
-        send_phonemes: false,
+        text_mode: TranscriptTextMode::Words,
         ..Default::default()
     };
     let _harness = arm_mock_session_for_ui_test(&mut panel, &mut batcher, Instant::now(), 0);
@@ -445,17 +461,23 @@ fn send_phonemes_checkbox_toggles_off_on_and_on_off_while_dot_sharing_is_armed()
             run(ctx, panel, options, vec![button(false)])
         };
 
-    // Open Dictation settings menu while armed and toggle off -> on.
+    // Open Dictation settings menu while armed and switch Words -> Words + IPA -> IPA only -> Words.
     click_label(&ctx, &mut panel, &mut options, "Dictation settings");
-    click_label(&ctx, &mut panel, &mut options, "Send phonemes with words");
-    assert!(options.send_phonemes);
+    click_label(&ctx, &mut panel, &mut options, "Words + IPA");
+    assert_eq!(options.text_mode, TranscriptTextMode::WordsAndIpa);
     assert!(panel.is_armed());
 
-    // Re-open Dictation settings menu if it closed on click, then toggle on -> off while still armed.
-    if !run(&ctx, &mut panel, &mut options, vec![]).contains("Send phonemes with words") {
+    if !run(&ctx, &mut panel, &mut options, vec![]).contains("IPA only") {
         click_label(&ctx, &mut panel, &mut options, "Dictation settings");
     }
-    click_label(&ctx, &mut panel, &mut options, "Send phonemes with words");
-    assert!(!options.send_phonemes);
+    click_label(&ctx, &mut panel, &mut options, "IPA only");
+    assert_eq!(options.text_mode, TranscriptTextMode::IpaOnly);
+    assert!(panel.is_armed());
+
+    if !run(&ctx, &mut panel, &mut options, vec![]).contains("Words") {
+        click_label(&ctx, &mut panel, &mut options, "Dictation settings");
+    }
+    click_label(&ctx, &mut panel, &mut options, "Words");
+    assert_eq!(options.text_mode, TranscriptTextMode::Words);
     assert!(panel.is_armed());
 }

@@ -3,6 +3,7 @@ use crate::composition::ComposerCommand;
 use crate::composition::MAX_TYPED_BYTES;
 use crate::composition::compose;
 use crate::history::TranscriptFolder;
+use crate::transcript::TranscriptTextMode;
 use crate::ui_egui::hotkeys::TranscriptCopyOptions;
 use crate::ui_egui::hotkeys::copy_active_transcript_and_start_new_doc;
 use eyre::Result;
@@ -463,7 +464,7 @@ fn interwoven_copy_places_timestamped_blocks_chronologically_and_preserves_creat
 
     let shared = Arc::new(Mutex::new(studio));
     let options = TranscriptCopyOptions::default();
-    options.set_show_phonemes(false);
+    options.set_text_mode(TranscriptTextMode::Words);
     let mut copied = String::new();
     let outcome = copy_active_transcript_and_start_new_doc(&shared, &options, |text| {
         copied = text.to_owned();

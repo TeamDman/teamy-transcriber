@@ -97,9 +97,9 @@ fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> e
         }
     }
     for (scale, size, margin) in [
-        ("1x", (456, 234), 10),
-        ("1.25x", (570, 293), 12),
-        ("1.5x", (684, 351), 15),
+        ("1x", (488, 234), 10),
+        ("1.25x", (610, 293), 12),
+        ("1.5x", (732, 351), 15),
     ] {
         let name = format!("dictation-{scale}.png");
         assert!(report.contains(&name));
@@ -160,6 +160,8 @@ fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()
         minimize_to_tray: bool,
         #[cfg(feature = "dot")]
         send_phonemes: bool,
+        #[cfg(feature = "dot")]
+        dot_text_mode: String,
     }
     let temp = tempfile::tempdir()?;
     let prefs = |args: &[&str]| {
@@ -188,6 +190,14 @@ fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()
     };
     assert_eq!(read()?.theme, "system");
     assert_eq!(
+        prefs(&["--dot-text-mode", "ipa-only"])?.status.success(),
+        cfg!(feature = "dot")
+    );
+    #[cfg(feature = "dot")]
+    let ipa_only = read()?;
+    #[cfg(feature = "dot")]
+    assert!(ipa_only.send_phonemes && ipa_only.dot_text_mode == "ipa-only");
+    assert_eq!(
         prefs(&["--send-phonemes", "off"])?.status.success(),
         cfg!(feature = "dot")
     );
@@ -202,12 +212,12 @@ fn studio_theme_cli_round_trips_and_rejects_bad_preferences() -> eyre::Result<()
         assert_eq!(saved.theme, theme);
         assert!(saved.minimize_to_tray);
         #[cfg(feature = "dot")]
-        assert!(!saved.send_phonemes);
+        assert!(!saved.send_phonemes && saved.dot_text_mode == "words");
         assert!(prefs(&["--minimize-to-tray", "off"])?.status.success());
         let partial = read()?;
         assert!(!partial.minimize_to_tray);
         #[cfg(feature = "dot")]
-        assert!(!partial.send_phonemes);
+        assert!(!partial.send_phonemes && partial.dot_text_mode == "words");
         assert_eq!(partial.theme, theme);
         assert!(prefs(&["--minimize-to-tray", "default"])?.status.success());
         assert!(!prefs(&["--theme", "invalid"])?.status.success());

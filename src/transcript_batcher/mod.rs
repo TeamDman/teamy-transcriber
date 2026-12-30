@@ -6,6 +6,7 @@ mod batcher;
 #[cfg(feature = "dot")]
 mod capture_outcome;
 mod delivery_options;
+mod delivery_options_wire;
 #[cfg(feature = "dot")]
 mod disarm_reason;
 #[cfg(feature = "dot")]

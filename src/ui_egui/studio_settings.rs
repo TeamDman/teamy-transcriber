@@ -274,6 +274,7 @@ impl StudioSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::TranscriptTextMode;
     use std::env;
 
     #[test]
@@ -286,7 +287,7 @@ mod tests {
             theme: StudioThemePreference::Light,
             minimize_to_tray: false,
             delivery: DeliveryOptions {
-                send_phonemes: true,
+                text_mode: TranscriptTextMode::IpaOnly,
                 continuous: true,
                 paste_on_close: false,
                 quiet_secs: 7,
@@ -335,8 +336,42 @@ mod tests {
         assert!(v3.private && v3.delivery.continuous && !v3.delivery.paste_on_close);
         for migrated in [v1, v2, v3] {
             assert_eq!(migrated.theme, StudioThemePreference::System);
-            assert!(migrated.minimize_to_tray && !migrated.delivery.send_phonemes);
+            assert!(
+                migrated.minimize_to_tray
+                    && migrated.delivery.text_mode == TranscriptTextMode::Words
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v4_migrates_legacy_send_phonemes_and_persists_text_mode() -> Result<()> {
+        let legacy_true = StudioSettings::decode(
+            br#"{"schema_version":4,"minimize_to_tray":true,"delivery":{"send_phonemes":true,"paste_on_close":true,"continuous":false,"quiet_secs":5,"maximum_secs":20,"minimum_gap_secs":3},"listen_only_in_overlay":false,"model_idle_unload_minutes":15,"keep_transcripts":false,"transcript_directory":"Default","private":false}"#,
+        )?;
+        assert_eq!(
+            legacy_true.delivery.text_mode,
+            TranscriptTextMode::WordsAndIpa
+        );
+
+        let legacy_false = StudioSettings::decode(
+            br#"{"schema_version":4,"minimize_to_tray":true,"delivery":{"send_phonemes":false,"paste_on_close":true,"continuous":false,"quiet_secs":5,"maximum_secs":20,"minimum_gap_secs":3},"listen_only_in_overlay":false,"model_idle_unload_minutes":15,"keep_transcripts":false,"transcript_directory":"Default","private":false}"#,
+        )?;
+        assert_eq!(legacy_false.delivery.text_mode, TranscriptTextMode::Words);
+
+        let ipa_only = StudioSettings::decode(
+            br#"{"schema_version":4,"minimize_to_tray":true,"delivery":{"text_mode":"ipa-only","paste_on_close":true,"continuous":false,"quiet_secs":5,"maximum_secs":20,"minimum_gap_secs":3},"listen_only_in_overlay":false,"model_idle_unload_minutes":15,"keep_transcripts":false,"transcript_directory":"Default","private":false}"#,
+        )?;
+        assert_eq!(ipa_only.delivery.text_mode, TranscriptTextMode::IpaOnly);
+        assert_eq!(
+            StudioSettings::decode(ipa_only.encode()?.as_bytes())?,
+            ipa_only
+        );
+
+        let invalid = StudioSettings::decode(
+            br#"{"schema_version":4,"minimize_to_tray":true,"delivery":{"text_mode":"invalid","paste_on_close":true,"continuous":false,"quiet_secs":5,"maximum_secs":20,"minimum_gap_secs":3},"listen_only_in_overlay":false,"model_idle_unload_minutes":15,"keep_transcripts":false,"transcript_directory":"Default","private":false}"#,
+        );
+        let _err = invalid.unwrap_err();
         Ok(())
     }
 

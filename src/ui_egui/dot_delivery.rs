@@ -8,6 +8,7 @@ use crate::dot_bridge::BridgeConfig;
 use crate::dot_bridge::ConnectError;
 use crate::dot_bridge::{self};
 use crate::live_microphone::StudioTranscriptEvent;
+use crate::transcript::TranscriptTextMode;
 use crate::transcript_batcher::ARM_GUARD;
 use crate::transcript_batcher::DeliveryOptions;
 use crate::transcript_batcher::DisarmReason;
@@ -605,8 +606,10 @@ impl DotDelivery {
         let in_flight_sequence = self.pending_submit.as_ref().map(|batch| batch.sequence);
         tracing::info!(
             transition = transition.label(),
-            previous_send_phonemes = transition.previous(),
-            send_phonemes = transition.enabled,
+            previous_text_mode = transition.previous.log_token(),
+            text_mode = transition.current.log_token(),
+            previous_send_phonemes = transition.previous.includes_ipa(),
+            send_phonemes = transition.current.includes_ipa(),
             armed = transition.armed,
             popup_only = transition.popup_only,
             queued_batches = transition.queued_batches,
@@ -768,7 +771,11 @@ impl DotDelivery {
             && self.delivery_phase == DeliveryPhase::Idle
             && let Some(batch) = batcher.due(Instant::now())
         {
-            let includes_ipa = batch.text.contains("\nIPA: ");
+            let includes_ipa = batch.text.contains("\nIPA: ")
+                || batch.text.lines().any(|line| {
+                    let trimmed = line.trim();
+                    trimmed.len() >= 2 && trimmed.starts_with('/') && trimmed.ends_with('/')
+                });
             let text_bytes = batch.text.len();
             let request = SubmitExcerpt {
                 batch_id: Uuid::new_v4().to_string(),
@@ -1009,8 +1016,22 @@ impl DotDelivery {
             action = self.controls(ui, snapshot, is_private);
             ui.menu_button("Dictation settings", |ui| {
                 ui.checkbox(&mut options.paste_on_close, "Paste on close");
-                ui.checkbox(&mut options.send_phonemes, "Send phonemes with words")
-                    .on_hover_text("Include IPA from the same microphone window when it fits. Changes apply immediately to subsequent utterances without altering already-queued messages. Choose Words + Phonemes for recognition.");
+                ui.separator();
+                ui.strong("Text to send to Dot");
+                for mode in TranscriptTextMode::ALL {
+                    let tooltip = match mode {
+                        TranscriptTextMode::Words => "Send spoken English words only.",
+                        TranscriptTextMode::WordsAndIpa => {
+                            "Include IPA from the same microphone window when it fits. Choose Words + Phonemes for recognition."
+                        }
+                        TranscriptTextMode::IpaOnly => {
+                            "Send IPA phonemes only (/{ipa}/), omitting English words. Choose Words + Phonemes or Phonemes for recognition."
+                        }
+                    };
+                    ui.radio_value(&mut options.text_mode, mode, mode.studio_label())
+                        .on_hover_text(tooltip);
+                }
+                ui.weak("Changes apply immediately to subsequent utterances without altering already-queued messages.");
                 ui.separator();
                 ui.strong("When Send messages to Dot is on");
                 ui.radio_value(&mut options.continuous, false, "Send on popup close");
@@ -1711,7 +1732,7 @@ pub(super) mod tests {
             .unwrap();
         batcher.configure(DeliveryOptions {
             continuous: true,
-            send_phonemes: true,
+            text_mode: TranscriptTextMode::WordsAndIpa,
             ..Default::default()
         });
         assert!(batcher.captured_microphone_window(
@@ -1827,7 +1848,7 @@ pub(super) mod tests {
             let mut batcher = TranscriptBatcher::default();
             let mut options = DeliveryOptions {
                 continuous: true,
-                send_phonemes: false,
+                text_mode: TranscriptTextMode::Words,
                 minimum_gap_secs: 1,
                 ..Default::default()
             };
@@ -1865,12 +1886,12 @@ pub(super) mod tests {
                 "kjuːd",
             );
 
-            // Toggle IPA off -> on live while armed; no capture stop or reconnect.
-            options.send_phonemes = true;
+            // Switch Words -> WordsAndIpa live while armed; no capture stop or reconnect.
+            options.text_mode = TranscriptTextMode::WordsAndIpa;
             let transition = delivery
                 .configure_batcher(&mut batcher, options)
-                .expect("off->on transition should be logged");
-            assert_eq!(transition.label(), "off->on");
+                .expect("words->words+ipa transition should be logged");
+            assert_eq!(transition.label(), "words->words+ipa");
             assert!(delivery.is_armed());
             assert_eq!(delivery.session.as_ref().unwrap().id, session_id);
 
@@ -1881,6 +1902,23 @@ pub(super) mod tests {
                 armed_wall,
                 "live with ipa",
                 "aɪpiːeɪ",
+            );
+
+            // Switch WordsAndIpa -> IpaOnly live while armed; queued batches stay verbatim.
+            options.text_mode = TranscriptTextMode::IpaOnly;
+            let to_ipa_only = delivery
+                .configure_batcher(&mut batcher, options)
+                .expect("words+ipa->ipa transition should be logged");
+            assert_eq!(to_ipa_only.label(), "words+ipa->ipa");
+            assert!(delivery.is_armed());
+            assert_eq!(delivery.session.as_ref().unwrap().id, session_id);
+
+            capture_and_flush(
+                &mut batcher,
+                armed_at,
+                armed_wall,
+                "do not send english",
+                "oʊnli",
             );
 
             delivery.retry_pending();
@@ -1900,6 +1938,11 @@ pub(super) mod tests {
                 (batch_three.sequence, batch_three.text.as_str()),
                 (3, "live with ipa\nIPA: aɪpiːeɪ")
             );
+            let batch_four = batcher.next_batch().unwrap();
+            assert_eq!(
+                (batch_four.sequence, batch_four.text.as_str()),
+                (4, "/oʊnli/")
+            );
         });
 
         let mut cursor = 0;
@@ -1908,13 +1951,19 @@ pub(super) mod tests {
             .iter()
             .filter(|r| r.level == LogLevel::Info && r.message.contains("Dot IPA sharing changed"))
             .collect();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(log_field(logs[0], "transition"), Some("off->on"));
+        assert_eq!(logs.len(), 2);
+        assert_eq!(log_field(logs[0], "transition"), Some("words->words+ipa"));
+        assert_eq!(log_field(logs[0], "previous_text_mode"), Some("words"));
+        assert_eq!(log_field(logs[0], "text_mode"), Some("words+ipa"));
         assert_eq!(log_field(logs[0], "previous_send_phonemes"), Some("false"));
         assert_eq!(log_field(logs[0], "send_phonemes"), Some("true"));
         assert_eq!(log_field(logs[0], "armed"), Some("true"));
         assert_eq!(log_field(logs[0], "queued_batches"), Some("1"));
         assert_ne!(log_field(logs[0], "in_flight_batch_id"), Some("none"));
+
+        assert_eq!(log_field(logs[1], "transition"), Some("words+ipa->ipa"));
+        assert_eq!(log_field(logs[1], "previous_text_mode"), Some("words+ipa"));
+        assert_eq!(log_field(logs[1], "text_mode"), Some("ipa"));
     }
 
     #[test]
@@ -1934,7 +1983,7 @@ pub(super) mod tests {
             let mut batcher = TranscriptBatcher::default();
             let mut options = DeliveryOptions {
                 continuous: true,
-                send_phonemes: true,
+                text_mode: TranscriptTextMode::WordsAndIpa,
                 minimum_gap_secs: 1,
                 ..Default::default()
             };
@@ -1955,12 +2004,12 @@ pub(super) mod tests {
                 "stɪl",
             );
 
-            // Toggle IPA on -> off while still armed.
-            options.send_phonemes = false;
+            // Switch WordsAndIpa -> Words while still armed.
+            options.text_mode = TranscriptTextMode::Words;
             let transition = delivery
                 .configure_batcher(&mut batcher, options)
-                .expect("on->off transition should be logged");
-            assert_eq!(transition.label(), "on->off");
+                .expect("words+ipa->words transition should be logged");
+            assert_eq!(transition.label(), "words+ipa->words");
             assert!(delivery.is_armed());
             assert_eq!(delivery.session.as_ref().unwrap().id, session_id);
 
@@ -1991,7 +2040,7 @@ pub(super) mod tests {
             .filter(|r| r.level == LogLevel::Info && r.message.contains("Dot IPA sharing changed"))
             .collect();
         assert_eq!(logs.len(), 1);
-        assert_eq!(log_field(logs[0], "transition"), Some("on->off"));
+        assert_eq!(log_field(logs[0], "transition"), Some("words+ipa->words"));
         assert_eq!(log_field(logs[0], "previous_send_phonemes"), Some("true"));
         assert_eq!(log_field(logs[0], "send_phonemes"), Some("false"));
         assert_eq!(log_field(logs[0], "armed"), Some("true"));
@@ -2004,7 +2053,7 @@ pub(super) mod tests {
         let mut batcher = TranscriptBatcher::default();
         let mut options = DeliveryOptions {
             continuous: true,
-            send_phonemes: false,
+            text_mode: TranscriptTextMode::Words,
             minimum_gap_secs: 1,
             ..Default::default()
         };
@@ -2016,8 +2065,8 @@ pub(super) mod tests {
         let armed_wall = 1_000_000_i64;
         let _initial = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
 
-        // Enable IPA live while armed, then simulate a relay drop + fresh reconnect.
-        options.send_phonemes = true;
+        // Enable IPA-only live while armed, then simulate a relay drop + fresh reconnect.
+        options.text_mode = TranscriptTextMode::IpaOnly;
         assert!(delivery.configure_batcher(&mut batcher, options).is_some());
 
         let (tx_drop, monitor_drop) = test_monitor();
@@ -2040,7 +2089,7 @@ pub(super) mod tests {
         delivery.tick(&mut batcher, false);
         assert!(delivery.ready());
 
-        // Re-arm and confirm toggled-on IPA applies immediately after reconnect.
+        // Re-arm and confirm IPA-only mode applies immediately after reconnect.
         let _rearmed = arm_mock_session(&mut delivery, &mut batcher, armed_at, armed_wall);
         capture_and_flush(
             &mut batcher,
@@ -2052,11 +2101,11 @@ pub(super) mod tests {
         let post_reconnect = batcher.next_batch().unwrap();
         assert_eq!(
             (post_reconnect.sequence, post_reconnect.text.as_str()),
-            (1, "after reconnect\nIPA: ɹiːkənɛkt")
+            (1, "/ɹiːkənɛkt/")
         );
 
-        // Manual disconnect + reconnect also retains an on -> off toggle.
-        options.send_phonemes = false;
+        // Manual disconnect + reconnect also retains switching back to Words.
+        options.text_mode = TranscriptTextMode::Words;
         assert!(delivery.configure_batcher(&mut batcher, options).is_some());
         delivery.disconnect(&mut batcher);
         assert!(!delivery.is_armed());
@@ -2163,7 +2212,7 @@ pub(super) mod tests {
             &mut studio,
             DeliveryOptions {
                 continuous: true,
-                send_phonemes: true,
+                text_mode: TranscriptTextMode::WordsAndIpa,
                 minimum_gap_secs: 1,
                 quiet_secs: 1,
                 maximum_secs: 5,

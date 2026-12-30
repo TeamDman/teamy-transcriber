@@ -243,7 +243,12 @@ pub(crate) fn run() -> Result<HeadlessReport> {
         );
         viewport.frame(vec![])?
     };
-    let words_only = viewport.click(&guarded, "Show IPA")?;
+    let ipa_only = viewport.click(&guarded, "IPA only")?;
+    ensure!(
+        ipa_only.contains(IPA) && !ipa_only.contains(WORDS),
+        "IPA-only display mode must show phonemes without English words"
+    );
+    let words_only = viewport.click(&ipa_only, "Words")?;
     viewport.size = vec2(760.0, 520.0);
     viewport.frame(vec![])?;
     let compact = viewport.frame(vec![])?;

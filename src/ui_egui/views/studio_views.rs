@@ -44,8 +44,12 @@ mod tests {
 
     #[test]
     fn studio_views_default_lands_on_live_with_ipa_enabled() {
+        use crate::transcript::TranscriptTextMode;
         let views = StudioViews::default();
-        assert!(views.live.transcript.show_phonemes);
+        assert_eq!(
+            views.live.transcript.text_mode,
+            TranscriptTextMode::WordsAndIpa
+        );
         assert!(StudioViews::page_shows_waveform(PageKind::Live));
         assert!(StudioViews::page_shows_waveform(PageKind::Waveforms));
         assert!(!StudioViews::page_shows_waveform(PageKind::Timeline));

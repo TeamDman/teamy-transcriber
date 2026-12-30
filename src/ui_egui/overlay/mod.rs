@@ -103,7 +103,7 @@ mod platform {
     use crate::ui_egui::hotkeys::OverlayPhase;
     use crate::ui_egui::hotkeys::SharedHotkeyState;
     use crate::ui_egui::hotkeys::TranscriptCopyOptions;
-    use crate::ui_egui::hotkeys::toggle_overlay_ipa;
+    use crate::ui_egui::hotkeys::cycle_overlay_text_mode;
     use crate::ui_egui::session::SessionStatus;
     use crate::ui_egui::session::StudioData;
     use crate::ui_egui::theme::StudioTheme;
@@ -681,7 +681,7 @@ mod platform {
             phase: OverlayPhase,
             hotkey_label: String,
         ) -> OverlayFrameInput {
-            let show_phonemes = self.copy_options.show_phonemes();
+            let text_mode = self.copy_options.text_mode();
             let show_timestamps = self.copy_options.show_timestamps();
             let (
                 is_live,
@@ -695,7 +695,7 @@ mod platform {
                 Ok(data) => {
                     let transcript = format_transcript(
                         &data.active_document().utterances,
-                        show_phonemes,
+                        text_mode,
                         show_timestamps,
                     );
                     (
@@ -718,7 +718,7 @@ mod platform {
                 .shared
                 .lock()
                 .map_or_default(|state| state.overlay.clone());
-            controls.show_phonemes = show_phonemes;
+            controls.text_mode = text_mode;
             controls.appendix_available = available;
             controls.has_appendix = has_appendix;
 
@@ -769,7 +769,7 @@ mod platform {
                 .position(|r| r.contains(client_x, client_y))
             {
                 let handled = if index == 1 {
-                    toggle_overlay_ipa(&self.shared, &self.copy_options, self.seen_generation)
+                    cycle_overlay_text_mode(&self.shared, &self.copy_options, self.seen_generation)
                         .is_some()
                 } else if let Ok(mut s) = self.shared.lock() {
                     let o = &mut s.overlay;

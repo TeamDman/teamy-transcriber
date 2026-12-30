@@ -7,6 +7,7 @@ use crate::cli::window::capture::write_png_atomic_no_clobber;
 use crate::composition::compose;
 use crate::history::Entry;
 use crate::history::Preview;
+use crate::transcript::TranscriptTextMode;
 use crate::ui_egui::control_bar;
 use crate::ui_egui::control_bar_state::ControlBarState;
 use crate::ui_egui::hotkeys::HotkeyAction;
@@ -247,7 +248,7 @@ fn overlay(scale: f32, colors: &'static StudioTheme) -> Result<ColorImage> {
             close_hovered: false,
             controls: OverlayState {
                 phase: OverlayPhase::Listening,
-                show_phonemes: false,
+                text_mode: TranscriptTextMode::Words,
                 appendix_available: true,
                 has_appendix: true,
                 ..Default::default()
@@ -279,8 +280,8 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
         let mut events = event_log::EventLogViewState::default();
         let buffer = log_fixture();
         // The bundled fallback lacks several IPA glyphs. The semantic Live check
-        // exercises IPA independently, screenshots show the words-only toggle.
-        v.live.transcript.show_phonemes = false;
+        // exercises IPA independently, screenshots show the words-only mode.
+        v.live.transcript.text_mode = TranscriptTextMode::Words;
         let mut browser = history(false);
         let mut controls = ControlBarState::default();
         let mut rail = NavRailState::default();

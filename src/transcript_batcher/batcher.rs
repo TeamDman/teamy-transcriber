@@ -57,17 +57,17 @@ impl TranscriptBatcher {
         transition
     }
 
-    /// Update delivery options, returning any IPA transition and any utterance
+    /// Update delivery options, returning any text-mode transition and any utterance
     /// sequences discarded when narrowing an armed session back to popup-only.
     pub(crate) fn configure_tracked(
         &mut self,
         options: DeliveryOptions,
     ) -> (Option<IpaSharingTransition>, Vec<u64>) {
         let normalized = options.normalized();
-        let previous_send_phonemes = self.options.map(|prev| prev.send_phonemes).or_else(|| {
-            self.armed
-                .then_some(DeliveryOptions::default().send_phonemes)
-        });
+        let previous_text_mode = self
+            .options
+            .map(|prev| prev.text_mode)
+            .or_else(|| self.armed.then_some(DeliveryOptions::default().text_mode));
         let mut discarded = Vec::new();
         // Once the user narrows an armed session, timing changes must not
         // silently restore access to microphone words outside a popup.
@@ -82,9 +82,10 @@ impl TranscriptBatcher {
             self.queue_full = false;
         }
         self.options = Some(normalized);
-        let transition = previous_send_phonemes.and_then(|previous| {
-            (previous != normalized.send_phonemes).then_some(IpaSharingTransition {
-                enabled: normalized.send_phonemes,
+        let transition = previous_text_mode.and_then(|previous| {
+            (previous != normalized.text_mode).then_some(IpaSharingTransition {
+                previous,
+                current: normalized.text_mode,
                 armed: self.armed,
                 popup_only: self.popup_only,
                 queued_batches: self.ready.len(),
@@ -93,6 +94,15 @@ impl TranscriptBatcher {
             })
         });
         (transition, discarded)
+    }
+
+    /// Whether one finalized microphone window produces non-empty text under the
+    /// active delivery text mode.
+    #[must_use]
+    pub(crate) fn has_shareable_content(&self, words: &str, ipa: &str) -> bool {
+        self.options
+            .unwrap_or_default()
+            .has_shareable_content(words, ipa)
     }
 
     pub(crate) fn restrict_to_popup(&mut self) {
@@ -807,6 +817,7 @@ mod tests {
 
     #[test]
     fn single_opt_in_delivers_nine_ten_eleven_twenty_five_and_long_run() {
+        use crate::transcript::TranscriptTextMode;
         let now = Instant::now();
         let mut batcher = TranscriptBatcher::default();
         batcher.configure(DeliveryOptions {
@@ -815,7 +826,7 @@ mod tests {
             maximum_secs: 10,
             minimum_gap_secs: 1,
             paste_on_close: false,
-            send_phonemes: false,
+            text_mode: TranscriptTextMode::Words,
         });
         assert!(batcher.arm(now, 0));
 
@@ -845,12 +856,14 @@ mod tests {
 
     #[test]
     fn ipa_is_opt_in_atomic_and_dropped_on_cancel_even_across_rearm() {
+        use crate::transcript::TranscriptTextMode;
         let now = Instant::now();
         let mut batcher = TranscriptBatcher::default();
-        for enabled in [false, true] {
+        for mode in [TranscriptTextMode::Words, TranscriptTextMode::WordsAndIpa] {
+            let enabled = mode.includes_ipa();
             batcher.configure(DeliveryOptions {
                 continuous: true,
-                send_phonemes: enabled,
+                text_mode: mode,
                 ..Default::default()
             });
             assert!(batcher.arm(now, 0));
@@ -910,11 +923,12 @@ mod tests {
 
     #[test]
     fn toggling_ipa_while_armed_applies_immediately_and_preserves_queued_payloads_verbatim() {
+        use crate::transcript::TranscriptTextMode;
         let now = Instant::now();
         let mut batcher = TranscriptBatcher::default();
         let mut options = DeliveryOptions {
             continuous: true,
-            send_phonemes: false,
+            text_mode: TranscriptTextMode::Words,
             quiet_secs: 2,
             maximum_secs: 10,
             minimum_gap_secs: 1,
@@ -924,7 +938,7 @@ mod tests {
         assert_eq!(batcher.configure(options), None);
         assert!(batcher.arm(now, 0));
 
-        // Capture utterance 1 with IPA off and leave it sealed in the ready queue.
+        // Capture utterance 1 with Words only and leave it sealed in the ready queue.
         assert!(batcher.captured_microphone_window(
             now + Duration::from_secs(5),
             5_000_000,
@@ -933,7 +947,7 @@ mod tests {
             ("queued plain", "pleɪn"),
         ));
         batcher.flush();
-        // Capture utterance 2 with IPA off and leave it unflushed in pending.
+        // Capture utterance 2 with Words only and leave it unflushed in pending.
         assert!(batcher.captured_microphone_window(
             now + Duration::from_secs(6),
             6_000_000,
@@ -942,19 +956,19 @@ mod tests {
             ("pending plain", "pɛndɪŋ"),
         ));
 
-        // Toggle off -> on while armed.
-        options.send_phonemes = true;
-        let off_to_on = batcher
+        // Switch Words -> WordsAndIpa while armed.
+        options.text_mode = TranscriptTextMode::WordsAndIpa;
+        let to_words_and_ipa = batcher
             .configure(options)
-            .expect("off->on transition should be reported");
-        assert_eq!(off_to_on.label(), "off->on");
-        assert!(!off_to_on.previous());
-        assert!(off_to_on.enabled);
-        assert!(off_to_on.armed);
-        assert!(!off_to_on.popup_only);
-        assert_eq!(off_to_on.queued_batches, 1);
-        assert_eq!(off_to_on.pending_bytes, "pending plain".len());
-        assert_eq!(off_to_on.issued_sequence, 1);
+            .expect("words->words+ipa transition should be reported");
+        assert_eq!(to_words_and_ipa.label(), "words->words+ipa");
+        assert_eq!(to_words_and_ipa.previous, TranscriptTextMode::Words);
+        assert_eq!(to_words_and_ipa.current, TranscriptTextMode::WordsAndIpa);
+        assert!(to_words_and_ipa.armed);
+        assert!(!to_words_and_ipa.popup_only);
+        assert_eq!(to_words_and_ipa.queued_batches, 1);
+        assert_eq!(to_words_and_ipa.pending_bytes, "pending plain".len());
+        assert_eq!(to_words_and_ipa.issued_sequence, 1);
         // Repeating configure with the same options emits no duplicate transition.
         assert_eq!(batcher.configure(options), None);
 
@@ -968,7 +982,7 @@ mod tests {
         ));
         batcher.flush();
 
-        // Capture utterance 4 with IPA on and seal it in the ready queue before toggling off.
+        // Capture utterance 4 with Words + IPA and seal it before switching to IPA only.
         assert!(batcher.captured_microphone_window(
             now + Duration::from_secs(8),
             8_000_000,
@@ -978,30 +992,65 @@ mod tests {
         ));
         batcher.flush();
 
-        // Toggle on -> off while armed.
-        options.send_phonemes = false;
-        let on_to_off = batcher
+        // Switch WordsAndIpa -> IpaOnly while armed.
+        options.text_mode = TranscriptTextMode::IpaOnly;
+        let to_ipa_only = batcher
             .configure(options)
-            .expect("on->off transition should be reported");
-        assert_eq!(on_to_off.label(), "on->off");
-        assert!(on_to_off.previous());
-        assert!(!on_to_off.enabled);
-        assert!(on_to_off.armed);
-        assert_eq!(on_to_off.queued_batches, 3);
-        assert_eq!(on_to_off.pending_bytes, 0);
-        assert_eq!(on_to_off.issued_sequence, 3);
+            .expect("words+ipa->ipa transition should be reported");
+        assert_eq!(to_ipa_only.label(), "words+ipa->ipa");
+        assert_eq!(to_ipa_only.previous, TranscriptTextMode::WordsAndIpa);
+        assert_eq!(to_ipa_only.current, TranscriptTextMode::IpaOnly);
+        assert!(to_ipa_only.armed);
+        assert_eq!(to_ipa_only.queued_batches, 3);
+        assert_eq!(to_ipa_only.pending_bytes, 0);
+        assert_eq!(to_ipa_only.issued_sequence, 3);
 
-        // Subsequent utterance 5 immediately omits IPA.
+        // Subsequent utterance 5 immediately emits IPA only without English words.
         assert!(batcher.captured_microphone_window(
             now + Duration::from_secs(9),
             9_000_000,
             Some(8_500_000),
             200,
+            ("never leak these words", "oʊnli aɪpiːeɪ"),
+        ));
+        // Phonemes-only recognition window (empty words) is also emitted in IpaOnly mode.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(10),
+            10_000_000,
+            Some(9_500_000),
+            200,
+            ("", "foʊniːmz"),
+        ));
+        // Words-only recognition window (empty phonemes) emits nothing and never leaks words.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(11),
+            11_000_000,
+            Some(10_500_000),
+            200,
+            ("words without phonemes", ""),
+        ));
+        batcher.flush();
+
+        // Switch IpaOnly -> Words while armed.
+        options.text_mode = TranscriptTextMode::Words;
+        let to_words = batcher
+            .configure(options)
+            .expect("ipa->words transition should be reported");
+        assert_eq!(to_words.label(), "ipa->words");
+        assert_eq!(to_words.previous, TranscriptTextMode::IpaOnly);
+        assert_eq!(to_words.current, TranscriptTextMode::Words);
+
+        // Subsequent utterance 6 immediately emits English words only.
+        assert!(batcher.captured_microphone_window(
+            now + Duration::from_secs(12),
+            12_000_000,
+            Some(11_500_000),
+            200,
             ("back to plain", "bæk"),
         ));
         batcher.flush();
 
-        // Drain every queued batch and verify verbatim preservation across both transitions.
+        // Drain every queued batch and verify verbatim preservation across all transitions.
         let drained: Vec<_> = std::iter::from_fn(|| batcher.next_batch())
             .map(|batch| (batch.sequence, batch.text))
             .collect();
@@ -1011,18 +1060,20 @@ mod tests {
                 (1, "queued plain".to_owned()),
                 (2, "pending plain\nlive ipa\nIPA: aɪpiːeɪ".to_owned()),
                 (3, "queued ipa\nIPA: kjuːd".to_owned()),
-                (4, "back to plain".to_owned()),
+                (4, "/oʊnli aɪpiːeɪ/\n/foʊniːmz/".to_owned()),
+                (5, "back to plain".to_owned()),
             ]
         );
     }
 
     #[test]
     fn toggling_ipa_while_armed_in_popup_mode_preserves_popup_window_and_applies_live() {
+        use crate::transcript::TranscriptTextMode;
         let now = Instant::now();
         let mut batcher = TranscriptBatcher::default();
         let mut options = DeliveryOptions {
             continuous: false,
-            send_phonemes: false,
+            text_mode: TranscriptTextMode::Words,
             ..DeliveryOptions::default()
         };
         assert_eq!(batcher.configure(options), None);
@@ -1038,11 +1089,13 @@ mod tests {
             ("first phrase", "fɜːst"),
         ));
 
-        options.send_phonemes = true;
+        options.text_mode = TranscriptTextMode::IpaOnly;
         let transition = batcher
             .configure(options)
-            .expect("off->on in popup mode should emit transition");
-        assert!(transition.enabled && transition.armed && transition.popup_only);
+            .expect("words->ipa in popup mode should emit transition");
+        assert_eq!(transition.previous, TranscriptTextMode::Words);
+        assert_eq!(transition.current, TranscriptTextMode::IpaOnly);
+        assert!(transition.armed && transition.popup_only);
 
         assert!(batcher.captured_microphone_window(
             now + Duration::from_secs(6),
@@ -1053,7 +1106,7 @@ mod tests {
         ));
         assert!(!batcher.finish_popup(true));
         let delivered = batcher.due(now + Duration::from_secs(6)).unwrap();
-        assert_eq!(delivered.text, "first phrase\nsecond phrase\nIPA: sɛkənd");
+        assert_eq!(delivered.text, "first phrase\n/sɛkənd/");
     }
 
     #[test]
@@ -1270,11 +1323,12 @@ mod tests {
 
     #[test]
     fn tracks_utterance_sequences_across_coalescing_splits_and_replay() {
+        use crate::transcript::TranscriptTextMode;
         let now = Instant::now();
         let mut batcher = TranscriptBatcher::default();
         batcher.configure(DeliveryOptions {
             continuous: true,
-            send_phonemes: true,
+            text_mode: TranscriptTextMode::WordsAndIpa,
             minimum_gap_secs: 1,
             ..DeliveryOptions::default()
         });
@@ -1331,7 +1385,7 @@ mod tests {
         assert_eq!(part_two.utterance_seqs, vec![3]);
         assert!(!batcher.contains_utterance(3));
 
-        // Explicit replay works even while disarmed, honors send_phonemes, and preserves utterance_seqs.
+        // Explicit replay works even while disarmed, honors text_mode, and preserves utterance_seqs.
         batcher.cancel();
         assert!(!batcher.is_armed());
         assert!(batcher.enqueue_replay_utterance(&ReplayUtterance {
@@ -1343,5 +1397,22 @@ mod tests {
         assert_eq!(replayed.sequence, 1);
         assert_eq!(replayed.utterance_seqs, vec![42]);
         assert_eq!(replayed.text, "missed phrase\nIPA: mɪst");
+
+        // Replay in IpaOnly mode emits IPA without English words.
+        batcher.configure(DeliveryOptions {
+            continuous: true,
+            text_mode: TranscriptTextMode::IpaOnly,
+            minimum_gap_secs: 1,
+            ..DeliveryOptions::default()
+        });
+        assert!(batcher.enqueue_replay_utterance(&ReplayUtterance {
+            utterance_seq: 43,
+            words: "hidden english".into(),
+            phonemes: "hɪdən".into(),
+        }));
+        let replayed_ipa = batcher.next_batch().unwrap();
+        assert_eq!(replayed_ipa.sequence, 2);
+        assert_eq!(replayed_ipa.utterance_seqs, vec![43]);
+        assert_eq!(replayed_ipa.text, "/hɪdən/");
     }
 }

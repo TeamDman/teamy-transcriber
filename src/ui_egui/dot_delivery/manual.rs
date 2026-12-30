@@ -2,6 +2,7 @@
 use super::excerpt_state_text;
 use crate::dot_bridge::BridgeConfig;
 use crate::dot_message::OneMessage;
+use crate::transcript::TranscriptTextMode;
 use crate::transcript_batcher::DeliveryOptions;
 use chrono::DateTime;
 use chrono::Utc;
@@ -10,6 +11,7 @@ use eframe::egui::Checkbox;
 use eframe::egui::ScrollArea;
 use eframe::egui::TextEdit;
 use eframe::egui::Ui;
+use std::borrow::Cow;
 use teamy_dot_bridge_protocol::ExcerptState;
 use teamy_dot_bridge_protocol::MAX_EXCERPT_BYTES;
 use tokio::sync::oneshot;
@@ -43,6 +45,7 @@ fn dispatch(message: OneMessage) -> Pending {
 pub(super) struct Form {
     draft: String,
     ipa: String,
+    last_mode: Option<TranscriptTextMode>,
     allowed: bool,
     since: Option<DateTime<Utc>>,
     generation: u64,
@@ -64,6 +67,7 @@ impl Form {
     pub(super) fn reset(&mut self) {
         if self.since.take().is_some() || self.pending.is_some() {
             self.clear();
+            self.last_mode = None;
             self.pending = None;
         }
     }
@@ -79,6 +83,55 @@ impl Form {
         }
     }
 
+    fn sync_text_mode(&mut self, options: DeliveryOptions) {
+        if self.last_mode.is_some_and(|prev| prev != options.text_mode) {
+            self.allowed = false;
+            match options.text_mode {
+                TranscriptTextMode::Words => self.ipa.clear(),
+                TranscriptTextMode::IpaOnly => {
+                    if !self.ipa.is_empty() {
+                        self.draft = options.annotated(&self.draft, &self.ipa).into_owned();
+                        self.ipa.clear();
+                    }
+                }
+                TranscriptTextMode::WordsAndIpa => {}
+            }
+        }
+        self.last_mode = Some(options.text_mode);
+        if !options.text_mode.includes_ipa() && !self.ipa.is_empty() {
+            self.allowed = false;
+            self.ipa.clear();
+        }
+    }
+
+    fn load_latest(&mut self, options: DeliveryOptions, latest: Option<(String, String)>) {
+        self.allowed = false;
+        match latest {
+            Some((words, ipa)) => {
+                let formatted = options.annotated(&words, &ipa);
+                if options.text_mode == TranscriptTextMode::IpaOnly {
+                    if formatted.is_empty() {
+                        self.notice = Some("No IPA available for the latest microphone window.");
+                    } else {
+                        self.clear();
+                        self.draft = formatted.into_owned();
+                    }
+                } else if words.len() <= MAX_EXCERPT_BYTES {
+                    self.clear();
+                    self.draft = words;
+                    if options.text_mode.includes_ipa() {
+                        self.ipa = ipa;
+                    }
+                } else {
+                    self.notice = Some("Too long. Paste a shorter selection.");
+                }
+            }
+            None => {
+                self.notice = Some("No new microphone words in Live. Type or paste a selection.");
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -91,28 +144,18 @@ impl Form {
             ui.label("Sending one message…");
             return;
         }
-        if !options.send_phonemes && !self.ipa.is_empty() {
-            self.allowed = false;
-            self.ipa.clear();
-        }
+        self.sync_text_mode(options);
         // Only an explicit click reads a finalized window. Editing the words
         // invalidates both the old pronunciation and the previous permission.
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Use latest words")
-                .on_hover_text("Load the most recent new microphone words from Live for review. Nothing is sent.")
-                .clicked() {
-                self.allowed = false;
-                match latest(since) {
-                    Some((words, ipa)) if words.len() <= MAX_EXCERPT_BYTES => {
-                        self.clear();
-                        self.draft = words;
-                        if options.send_phonemes {
-                            self.ipa = ipa;
-                        }
-                    }
-                    Some(_) => self.notice = Some("Too long. Paste a shorter selection."),
-                    None => self.notice = Some("No new microphone words in Live. Type or paste a selection."),
-                }
+            if ui
+                .button("Use latest words")
+                .on_hover_text(
+                    "Load the most recent new microphone utterance from Live for review. Nothing is sent.",
+                )
+                .clicked()
+            {
+                self.load_latest(options, latest(since));
             }
             if ui.button("Clear").clicked() {
                 self.clear();
@@ -143,7 +186,11 @@ impl Form {
                     }
                 }
             });
-        let text = options.annotated(&self.draft, &self.ipa);
+        let text = if options.text_mode == TranscriptTextMode::IpaOnly && self.ipa.is_empty() {
+            Cow::Borrowed(self.draft.trim())
+        } else {
+            options.annotated(&self.draft, &self.ipa)
+        };
         let valid = !text.is_empty() && text.len() <= MAX_EXCERPT_BYTES;
         let send = ui
             .horizontal_wrapped(|ui| {

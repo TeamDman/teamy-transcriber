@@ -942,7 +942,7 @@ impl StudioApp {
         self.last_overlay_phase = overlay.phase;
         self.last_listen_only_in_overlay = listen_only;
         self.hotkeys.sync_copy_options(
-            &mut self.views.live.transcript.show_phonemes,
+            &mut self.views.live.transcript.text_mode,
             self.views.live.transcript.show_timestamps,
         );
         let current_settings = StudioSettings::from_session(&self.settings);
@@ -1228,11 +1228,15 @@ mod tests {
 
     #[test]
     fn studio_defaults_to_live_view_with_collapsed_rail_and_ipa_enabled() {
+        use crate::transcript::TranscriptTextMode;
         assert_eq!(PageKind::default(), PageKind::Live);
         let rail = NavRailState::default();
         assert_eq!(rail.current_width(), NavRailState::COLLAPSED_WIDTH);
         let views = StudioViews::default();
-        assert!(views.live.transcript.show_phonemes);
+        assert_eq!(
+            views.live.transcript.text_mode,
+            TranscriptTextMode::WordsAndIpa
+        );
         assert!(!ControlBarState::default().settings_open);
         assert!(!CommandPaletteState::default().is_open());
     }

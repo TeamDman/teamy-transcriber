@@ -10,6 +10,7 @@ use super::waveforms::paint_waveform_canvas;
 use crate::composition::TimedSpeechSegment;
 use crate::composition::compose_interwoven_with_timestamps;
 use crate::live_microphone::write_plain_utterance;
+use crate::transcript::TranscriptTextMode;
 use crate::ui_egui::dot_delivery_cursor::DotDeliveryCursor;
 use crate::ui_egui::icons::Icon;
 use crate::ui_egui::icons::icon_label_button;
@@ -69,7 +70,7 @@ const DRAG_SCROLL_EDGE_ZONE_PX: f32 = 24.0;
 /// Display options for the live transcript text area.
 #[derive(Debug)]
 pub struct TranscriptDisplayOptions {
-    pub show_phonemes: bool,
+    pub text_mode: TranscriptTextMode,
     pub show_timestamps: bool,
     pub auto_scroll: bool,
 }
@@ -77,7 +78,7 @@ pub struct TranscriptDisplayOptions {
 impl Default for TranscriptDisplayOptions {
     fn default() -> Self {
         Self {
-            show_phonemes: true,
+            text_mode: TranscriptTextMode::WordsAndIpa,
             show_timestamps: false,
             auto_scroll: true,
         }
@@ -331,7 +332,7 @@ fn show_transcript_section(
     let viewing_doc = snapshot.viewing_document();
     let segments = format_transcript_segments(
         &viewing_doc.utterances,
-        state.transcript.show_phonemes,
+        state.transcript.text_mode,
         state.transcript.show_timestamps,
     );
     let speech_only =
@@ -396,18 +397,49 @@ fn show_transcript_section(
             .show(ui, studio, viewing_doc.appendix.id, editor_height);
     }
     ui.add_space(6.0);
+    let empty_placeholder = transcript_empty_placeholder(
+        snapshot,
+        !viewing_doc.utterances.is_empty(),
+        state.transcript.text_mode,
+    );
     show_transcript_body(
         ui,
         viewing_doc.id,
         snapshot.is_viewing_active(),
-        snapshot.session,
-        snapshot.models_loading,
-        snapshot.queued_windows,
-        snapshot.listen_only_in_overlay,
+        empty_placeholder,
         if editing { &speech_only } else { &combined },
         state.transcript.auto_scroll,
     );
     view_action
+}
+
+fn transcript_empty_placeholder(
+    snapshot: &LiveSnapshot,
+    has_utterances: bool,
+    text_mode: TranscriptTextMode,
+) -> &'static str {
+    if has_utterances && matches!(text_mode, TranscriptTextMode::IpaOnly) {
+        return "No IPA phonemes recorded in this document. Switch recognition mode to Words + Phonemes or Phonemes, or choose Words.";
+    }
+    if snapshot.is_viewing_active() {
+        match snapshot.session {
+            SessionStatus::Idle if snapshot.listen_only_in_overlay => {
+                "Privacy mode: microphone opens only while the dictation overlay is active."
+            }
+            SessionStatus::Idle => "Press Start and speak into your microphone.",
+            SessionStatus::Starting => "Opening microphone...",
+            SessionStatus::Live if snapshot.models_loading && snapshot.queued_windows > 0 => {
+                "Speech captured. Transcribing as soon as models finish loading..."
+            }
+            SessionStatus::Live if snapshot.models_loading => {
+                "Listening. Early speech is buffered while models load."
+            }
+            SessionStatus::Live => "Listening...",
+            SessionStatus::Draining => "Finishing queued audio...",
+        }
+    } else {
+        "This saved document is empty."
+    }
 }
 
 fn show_active_transcript_paths(
@@ -619,7 +651,22 @@ fn show_transcript_toolbar(
             },
         );
         ui.separator();
-        ui.checkbox(&mut state.transcript.show_phonemes, "Show IPA");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for mode in TranscriptTextMode::ALL {
+                let tooltip = match mode {
+                    TranscriptTextMode::Words => "Show and copy spoken English words only",
+                    TranscriptTextMode::WordsAndIpa => {
+                        "Show and copy English words with IPA phonemes"
+                    }
+                    TranscriptTextMode::IpaOnly => {
+                        "Show and copy IPA phonemes only (omits English words)"
+                    }
+                };
+                ui.selectable_value(&mut state.transcript.text_mode, mode, mode.studio_label())
+                    .on_hover_text(tooltip);
+            }
+        });
         ui.checkbox(&mut state.transcript.show_timestamps, "Timestamps");
         ui.checkbox(&mut state.transcript.auto_scroll, "Auto-scroll");
         ui.checkbox(&mut state.show_vad, "VAD overlay")
@@ -832,19 +879,11 @@ fn drag_edge_scroll_delta(pointer_y: f32, viewport_top: f32, viewport_bottom: f3
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
-    reason = "transcript body renders a read-only projection of live session and document state"
-)]
 fn show_transcript_body(
     ui: &mut Ui,
     document_id: TranscriptDocumentId,
     is_viewing_active: bool,
-    session: SessionStatus,
-    models_loading: bool,
-    queued_windows: usize,
-    listen_only_in_overlay: bool,
+    empty_placeholder: &str,
     transcript: &str,
     auto_scroll: bool,
 ) {
@@ -872,28 +911,7 @@ fn show_transcript_body(
                 .show(ui, |ui| {
                     if transcript.is_empty() {
                         ui.add_space(12.0);
-                        let placeholder = if is_viewing_active {
-                            match session {
-                                SessionStatus::Idle if listen_only_in_overlay => {
-                                    "Privacy mode: microphone opens only while the dictation overlay is active."
-                                }
-                                SessionStatus::Idle => {
-                                    "Press Start and speak into your microphone."
-                                }
-                                SessionStatus::Starting => "Opening microphone...",
-                                SessionStatus::Live if models_loading && queued_windows > 0 => {
-                                    "Speech captured. Transcribing as soon as models finish loading..."
-                                }
-                                SessionStatus::Live if models_loading => {
-                                    "Listening. Early speech is buffered while models load."
-                                }
-                                SessionStatus::Live => "Listening...",
-                                SessionStatus::Draining => "Finishing queued audio...",
-                            }
-                        } else {
-                            "This saved document is empty."
-                        };
-                        ui.label(RichText::new(placeholder).color(colors.muted));
+                        ui.label(RichText::new(empty_placeholder).color(colors.muted));
                     } else {
                         let mut read_only_text = transcript;
                         let min_size = vec2(
@@ -936,11 +954,28 @@ fn show_transcript_body(
         });
 }
 
+fn write_utterance_prefix(
+    text: &mut String,
+    utterance: &TranscriptUtterance,
+    has_multiple_sources: bool,
+    show_timestamps: bool,
+) {
+    if show_timestamps {
+        let local_time = utterance.at.with_timezone(&Local).format("%H:%M:%S");
+        let _ = write!(text, "[{local_time}] ");
+    }
+    if let Some(label) = &utterance.speaker {
+        let _ = write!(text, "{label}: ");
+    } else if has_multiple_sources {
+        let _ = write!(text, "{}: ", utterance.source.label());
+    }
+}
+
 /// Format live utterances into timestamped segments for chronological interweaving.
 #[must_use]
 pub(crate) fn format_transcript_segments(
     utterances: &[TranscriptUtterance],
-    show_phonemes: bool,
+    text_mode: TranscriptTextMode,
     show_timestamps: bool,
 ) -> Vec<TimedSpeechSegment> {
     let has_multiple_sources = utterances
@@ -954,29 +989,30 @@ pub(crate) fn format_transcript_segments(
     for utterance in utterances {
         let words = utterance.words.trim();
         let phonemes = utterance.phonemes.trim();
-        let primary = if !words.is_empty() {
-            words
-        } else if !phonemes.is_empty() {
-            // In Phonemes-only mode, show phonemes even if the side-by-side toggle is off.
-            phonemes
-        } else {
-            continue;
-        };
-
         let mut text = String::new();
-        if show_timestamps {
-            let local_time = utterance.at.with_timezone(&Local).format("%H:%M:%S");
-            let _ = write!(text, "[{local_time}] ");
-        }
-        if let Some(label) = &utterance.speaker {
-            let _ = write!(text, "{label}: ");
-        } else if has_multiple_sources {
-            let _ = write!(text, "{}: ", utterance.source.label());
-        }
-        text.push_str(primary);
-
-        if show_phonemes && !words.is_empty() && !phonemes.is_empty() {
-            let _ = write!(text, "\n  /{phonemes}/");
+        match text_mode {
+            TranscriptTextMode::Words | TranscriptTextMode::WordsAndIpa => {
+                let primary = if !words.is_empty() {
+                    words
+                } else if !phonemes.is_empty() {
+                    // In Phonemes-only recognition mode, show phonemes even when Words is selected.
+                    phonemes
+                } else {
+                    continue;
+                };
+                write_utterance_prefix(&mut text, utterance, has_multiple_sources, show_timestamps);
+                text.push_str(primary);
+                if text_mode.includes_ipa() && !words.is_empty() && !phonemes.is_empty() {
+                    let _ = write!(text, "\n  /{phonemes}/");
+                }
+            }
+            TranscriptTextMode::IpaOnly => {
+                if phonemes.is_empty() {
+                    continue;
+                }
+                write_utterance_prefix(&mut text, utterance, has_multiple_sources, show_timestamps);
+                let _ = write!(text, "/{phonemes}/");
+            }
         }
         segments.push(TimedSpeechSegment::new(Some(utterance.at), text));
     }
@@ -987,10 +1023,10 @@ pub(crate) fn format_transcript_segments(
 #[must_use]
 pub fn format_transcript(
     utterances: &[TranscriptUtterance],
-    show_phonemes: bool,
+    text_mode: TranscriptTextMode,
     show_timestamps: bool,
 ) -> String {
-    let segments = format_transcript_segments(utterances, show_phonemes, show_timestamps);
+    let segments = format_transcript_segments(utterances, text_mode, show_timestamps);
     compose_interwoven_with_timestamps(&segments, &[], show_timestamps)
 }
 
@@ -1059,31 +1095,82 @@ mod tests {
     }
 
     #[test]
-    fn show_ipa_defaults_to_checked_on_startup() {
-        assert!(TranscriptDisplayOptions::default().show_phonemes);
-        assert!(LiveViewState::default().transcript.show_phonemes);
+    fn text_mode_defaults_to_words_and_ipa_on_startup() {
+        assert_eq!(
+            TranscriptDisplayOptions::default().text_mode,
+            TranscriptTextMode::WordsAndIpa
+        );
+        assert_eq!(
+            LiveViewState::default().transcript.text_mode,
+            TranscriptTextMode::WordsAndIpa
+        );
     }
 
     #[test]
-    fn format_transcript_renders_clean_words_and_optional_phonemes() {
+    fn format_transcript_renders_words_words_and_ipa_and_ipa_only() {
         let items = vec![
             utterance(StudioSource::Microphone, "Hello world.", "həˈloʊ wɜːld"),
             utterance(StudioSource::Microphone, "Second line.", "ˈsɛkənd laɪn"),
         ];
         assert_eq!(
-            format_transcript(&items, false, false),
+            format_transcript(&items, TranscriptTextMode::Words, false),
             "Hello world.\nSecond line."
         );
         assert_eq!(
-            format_transcript(&items, true, false),
+            format_transcript(&items, TranscriptTextMode::WordsAndIpa, false),
             "Hello world.\n  /həˈloʊ wɜːld/\nSecond line.\n  /ˈsɛkənd laɪn/"
         );
+        assert_eq!(
+            format_transcript(&items, TranscriptTextMode::IpaOnly, false),
+            "/həˈloʊ wɜːld/\n/ˈsɛkənd laɪn/"
+        );
+    }
+
+    #[test]
+    fn format_transcript_ipa_only_omits_words_when_phonemes_are_empty_and_preserves_prefixes() {
+        let mut with_speaker = utterance(StudioSource::Microphone, "Hello", "həˈloʊ");
+        with_speaker.speaker = Some("Guest".into());
+        let without_phonemes = utterance(StudioSource::Microphone, "Hidden English", "");
+        let playback = utterance(StudioSource::Playback, "World", "wɜːld");
+
+        assert_eq!(
+            format_transcript(
+                std::slice::from_ref(&without_phonemes),
+                TranscriptTextMode::IpaOnly,
+                false
+            ),
+            ""
+        );
+        assert_eq!(
+            format_transcript(
+                &[with_speaker, without_phonemes, playback],
+                TranscriptTextMode::IpaOnly,
+                false
+            ),
+            "Guest: /həˈloʊ/\nSystem: /wɜːld/"
+        );
+
+        let timed = format_transcript(
+            &[utterance(StudioSource::Microphone, "English", "ˈɪŋɡlɪʃ")],
+            TranscriptTextMode::IpaOnly,
+            true,
+        );
+        assert!(timed.starts_with('['));
+        assert!(timed.ends_with("] /ˈɪŋɡlɪʃ/"));
+        assert!(!timed.contains("English"));
     }
 
     #[test]
     fn format_transcript_falls_back_to_phonemes_in_phoneme_only_mode() {
         let items = vec![utterance(StudioSource::Microphone, "", "həˈloʊ")];
-        assert_eq!(format_transcript(&items, false, false), "həˈloʊ");
+        assert_eq!(
+            format_transcript(&items, TranscriptTextMode::Words, false),
+            "həˈloʊ"
+        );
+        assert_eq!(
+            format_transcript(&items, TranscriptTextMode::IpaOnly, false),
+            "/həˈloʊ/"
+        );
     }
 
     #[test]
@@ -1091,7 +1178,7 @@ mod tests {
         let mut line = utterance(StudioSource::Playback, "Hello", "");
         line.speaker = Some("Guest".into());
         assert_eq!(
-            format_transcript(&[line], false, false).trim(),
+            format_transcript(&[line], TranscriptTextMode::Words, false).trim(),
             "Guest: Hello"
         );
     }
@@ -1103,7 +1190,7 @@ mod tests {
             utterance(StudioSource::Playback, "Hello back", ""),
         ];
         assert_eq!(
-            format_transcript(&items, false, false),
+            format_transcript(&items, TranscriptTextMode::Words, false),
             "Mic: Hi there\nSystem: Hello back"
         );
     }
@@ -1214,7 +1301,7 @@ mod tests {
                 )
             })
             .collect();
-        let full_text = format_transcript(&items, false, true);
+        let full_text = format_transcript(&items, TranscriptTextMode::Words, true);
         let lines: Vec<&str> = full_text.lines().collect();
         assert_eq!(lines.len(), 120);
         assert!(lines[0].ends_with("Line 1"));
@@ -1459,5 +1546,67 @@ mod tests {
             PointerButton::Primary,
         );
         assert_eq!(clicked.action, Some(LiveViewAction::ReplayUnsentToDot));
+    }
+
+    #[test]
+    fn live_toolbar_segmented_control_switches_between_words_words_and_ipa_and_ipa_only() {
+        use eframe::egui::Context;
+        use eframe::egui::OutputCommand;
+        use eframe::egui::PointerButton;
+
+        let ctx = Context::default();
+        StudioTheme::apply_visuals(&ctx);
+
+        let mut data = StudioData::default();
+        data.documents
+            .last_mut()
+            .expect("active doc")
+            .utterances
+            .push(utterance(
+                StudioSource::Microphone,
+                "Hello world",
+                "həˈloʊ wɜːld",
+            ));
+        let studio = Arc::new(Mutex::new(data));
+        let mut state = LiveViewState::default();
+        assert_eq!(state.transcript.text_mode, TranscriptTextMode::WordsAndIpa);
+
+        let initial = run_live_test_frame(&ctx, &studio, &mut state, false, vec![]);
+        let ipa_only_rect = initial.find_rect("IPA only");
+        let _ = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            false,
+            ipa_only_rect.center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(state.transcript.text_mode, TranscriptTextMode::IpaOnly);
+
+        let after_ipa_only = run_live_test_frame(&ctx, &studio, &mut state, false, vec![]);
+        let copy_rect = after_ipa_only.find_rect("Copy all");
+        let copied = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            false,
+            copy_rect.center(),
+            PointerButton::Primary,
+        );
+        assert!(copied.commands.iter().any(|cmd| matches!(
+            cmd,
+            OutputCommand::CopyText(text) if text == "/həˈloʊ wɜːld/"
+        )));
+
+        let words_rect = after_ipa_only.find_rect("Words");
+        let _ = pointer_click_live(
+            &ctx,
+            &studio,
+            &mut state,
+            false,
+            words_rect.center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(state.transcript.text_mode, TranscriptTextMode::Words);
     }
 }

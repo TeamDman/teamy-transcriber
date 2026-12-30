@@ -1,5 +1,7 @@
 use crate::cli::output::CliOutput;
 use crate::paths::AppHome;
+#[cfg(feature = "dot")]
+use crate::transcript::TranscriptTextMode;
 use crate::ui_egui::studio_settings::StudioSettings;
 use crate::ui_egui::theme::StudioThemePreference;
 use arbitrary::Arbitrary;
@@ -40,6 +42,11 @@ pub struct StudioPreferencesArgs {
     #[facet(args::named)]
     #[arbitrary(default)]
     pub send_phonemes: Option<Switch>,
+    #[cfg(feature = "dot")]
+    /// Transcript text sent to Dot (words, words-and-ipa, ipa-only). Never arms sharing.
+    #[facet(args::named)]
+    #[arbitrary(default)]
+    pub dot_text_mode: Option<TranscriptTextMode>,
 }
 
 /// Persisted Studio UI preferences returned by `studio-preferences`.
@@ -49,13 +56,19 @@ pub struct SavedPreferences {
     pub minimize_to_tray: bool,
     #[cfg(feature = "dot")]
     pub send_phonemes: bool,
+    #[cfg(feature = "dot")]
+    pub dot_text_mode: TranscriptTextMode,
 }
 
 impl StudioPreferencesArgs {
     pub(crate) fn invoke(self, home: &AppHome) -> eyre::Result<CliOutput> {
+        #[cfg(feature = "dot")]
+        if self.send_phonemes.is_some() && self.dot_text_mode.is_some() {
+            eyre::bail!("use either --dot-text-mode or --send-phonemes, not both");
+        }
         let write = self.theme.is_some() || self.minimize_to_tray.is_some();
         #[cfg(feature = "dot")]
-        let write = write || self.send_phonemes.is_some();
+        let write = write || self.send_phonemes.is_some() || self.dot_text_mode.is_some();
         let _guard = write
             .then(|| StudioSettings::lock_home(home, true))
             .transpose()?;
@@ -69,7 +82,15 @@ impl StudioPreferencesArgs {
         }
         #[cfg(feature = "dot")]
         if let Some(value) = self.send_phonemes {
-            saved.delivery.send_phonemes = value.resolve(defaults.delivery.send_phonemes);
+            saved.delivery.text_mode = match value {
+                Switch::On => TranscriptTextMode::WordsAndIpa,
+                Switch::Off => TranscriptTextMode::Words,
+                Switch::Default => defaults.delivery.text_mode,
+            };
+        }
+        #[cfg(feature = "dot")]
+        if let Some(mode) = self.dot_text_mode {
+            saved.delivery.text_mode = mode;
         }
         if write {
             saved.save(home)?;
@@ -79,7 +100,9 @@ impl StudioPreferencesArgs {
                 theme: saved.theme,
                 minimize_to_tray: saved.minimize_to_tray,
                 #[cfg(feature = "dot")]
-                send_phonemes: saved.delivery.send_phonemes,
+                send_phonemes: saved.delivery.text_mode.includes_ipa(),
+                #[cfg(feature = "dot")]
+                dot_text_mode: saved.delivery.text_mode,
             },
             None,
         ))
@@ -100,6 +123,8 @@ fn preferences_preserve_private_settings_and_refuse_live_writes() -> eyre::Resul
         minimize_to_tray: Some(Switch::Off),
         #[cfg(feature = "dot")]
         send_phonemes: Some(Switch::On),
+        #[cfg(feature = "dot")]
+        dot_text_mode: None,
     };
     let guard = StudioSettings::lock_home(&home, false)?;
     let _err = change().invoke(&home).unwrap_err();
@@ -109,12 +134,28 @@ fn preferences_preserve_private_settings_and_refuse_live_writes() -> eyre::Resul
     let saved = StudioSettings::load(&home)?;
     assert_eq!(saved.theme, StudioThemePreference::Dark);
     assert!(!saved.minimize_to_tray && saved.private);
-    assert_eq!(saved.delivery.send_phonemes, cfg!(feature = "dot"));
+    assert_eq!(
+        saved.delivery.text_mode.includes_ipa(),
+        cfg!(feature = "dot")
+    );
+    #[cfg(feature = "dot")]
+    StudioPreferencesArgs {
+        dot_text_mode: Some(TranscriptTextMode::IpaOnly),
+        ..Default::default()
+    }
+    .invoke(&home)?;
+    #[cfg(feature = "dot")]
+    assert_eq!(
+        StudioSettings::load(&home)?.delivery.text_mode,
+        TranscriptTextMode::IpaOnly
+    );
     StudioPreferencesArgs {
         theme: Some(StudioThemePreference::System),
         minimize_to_tray: Some(Switch::Default),
         #[cfg(feature = "dot")]
         send_phonemes: Some(Switch::Default),
+        #[cfg(feature = "dot")]
+        dot_text_mode: None,
     }
     .invoke(&home)?;
     assert_eq!(StudioSettings::load(&home)?, before);
