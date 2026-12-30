@@ -5,6 +5,7 @@ mod status_cli;
 mod status_process_snapshot;
 mod status_report;
 
+pub(crate) use enumerated_process::query_process_working_set_bytes;
 pub use process_gpu_memory::ProcessGpuMemory;
 pub use process_role::ProcessRole;
 pub use status_cli::StatusArgs;

@@ -79,6 +79,25 @@ impl MicSessionLease {
         let _ = self.event_tx.send(event);
     }
 
+    /// Whether at least one observer is currently attuned to this session's event stream.
+    #[must_use]
+    pub fn has_attuned_subscribers(&self) -> bool {
+        self.event_tx.receiver_count() > 0
+    }
+
+    /// Record optional plain/detailed transcript file paths opened for this session.
+    pub fn set_transcript_paths(
+        &self,
+        plain_transcript_path: Option<String>,
+        detailed_transcript_path: Option<String>,
+    ) {
+        self.multiplexer.set_session_transcript_paths(
+            self.session_id,
+            plain_transcript_path,
+            detailed_transcript_path,
+        );
+    }
+
     /// Cloneable sender for publishing [`SessionEvent`]s from external telemetry hooks.
     #[must_use]
     pub fn event_sender(&self) -> broadcast::Sender<SessionEvent> {

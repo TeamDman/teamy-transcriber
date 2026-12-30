@@ -15,6 +15,8 @@ use crate::daemon::StudioWindowGuard;
 use crate::daemon::WindowCloseDecision;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
+use crate::ui_egui::views::daemon_hosting_mode::DaemonHostingMode;
+use crate::ui_egui::views::daemon_session_stream::DaemonSessionStream;
 use eframe::egui::Context;
 use eyre::Result;
 use eyre::eyre;
@@ -22,6 +24,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use teamy_cancellation::CancellationToken;
@@ -37,6 +40,7 @@ pub struct StudioDaemonBridge {
     external_status: Arc<Mutex<DaemonStatusReport>>,
     external_backlog: Arc<Mutex<Vec<BacklogEntry>>>,
     external_stop: Arc<AtomicBool>,
+    external_refresh: Arc<AtomicBool>,
     external_poller: Option<JoinHandle<()>>,
     external_control: Option<JoinHandle<()>>,
     external_app_home: Option<AppHome>,
@@ -77,6 +81,7 @@ impl StudioDaemonBridge {
                 external_status: Arc::new(Mutex::new(idle_default)),
                 external_backlog: Arc::new(Mutex::new(Vec::new())),
                 external_stop: Arc::new(AtomicBool::new(true)),
+                external_refresh: Arc::new(AtomicBool::new(false)),
                 external_poller: None,
                 external_control: None,
                 external_app_home: None,
@@ -113,6 +118,7 @@ impl StudioDaemonBridge {
                     external_status: Arc::new(Mutex::new(idle_default)),
                     external_backlog: Arc::new(Mutex::new(Vec::new())),
                     external_stop: Arc::new(AtomicBool::new(true)),
+                    external_refresh: Arc::new(AtomicBool::new(false)),
                     external_poller: None,
                     external_control: None,
                     external_app_home: None,
@@ -126,12 +132,14 @@ impl StudioDaemonBridge {
                 let external_status = Arc::new(Mutex::new(idle_default));
                 let external_backlog = Arc::new(Mutex::new(Vec::new()));
                 let external_stop = Arc::new(AtomicBool::new(false));
+                let external_refresh = Arc::new(AtomicBool::new(false));
                 let (control_tx, control_rx) = mpsc::unbounded_channel();
                 let poller = spawn_external_poller(
                     app_home.clone(),
                     Arc::clone(&external_status),
                     Arc::clone(&external_backlog),
                     Arc::clone(&external_stop),
+                    Arc::clone(&external_refresh),
                     ctx.clone(),
                 );
                 let control = spawn_external_control_loop(
@@ -148,6 +156,7 @@ impl StudioDaemonBridge {
                     external_status,
                     external_backlog,
                     external_stop,
+                    external_refresh,
                     external_poller: poller,
                     external_control: control,
                     external_app_home: Some(app_home.clone()),
@@ -176,6 +185,71 @@ impl StudioDaemonBridge {
     #[must_use]
     pub fn in_process_host(&self) -> Option<Arc<DaemonHost>> {
         self.in_process.as_ref().map(|rt| Arc::clone(rt.host()))
+    }
+
+    /// Current connection topology for the resident daemon.
+    #[must_use]
+    pub fn hosting_mode(&self, status: &DaemonStatusReport) -> DaemonHostingMode {
+        if self.in_process.is_some() {
+            DaemonHostingMode::Embedded
+        } else if self.external_app_home.is_some() && status.running {
+            DaemonHostingMode::External
+        } else {
+            DaemonHostingMode::Disconnected
+        }
+    }
+
+    /// Request an immediate snapshot refresh from an attached external daemon poller.
+    pub fn request_refresh(&self) {
+        self.external_refresh.store(true, Ordering::Release);
+    }
+
+    /// Spawn an off-UI-thread request to safely unload idle shared models on the daemon.
+    ///
+    /// Never blocks the `egui` paint thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no daemon is connected or the worker thread cannot be spawned.
+    pub fn spawn_unload_idle_models(
+        &self,
+        ctx: Context,
+    ) -> std::result::Result<JoinHandle<std::result::Result<String, String>>, String> {
+        if let Some(runtime) = &self.in_process {
+            let host = Arc::clone(runtime.host());
+            return std::thread::Builder::new()
+                .name("studio-daemon-unload".to_owned())
+                .spawn(move || {
+                    let result = match host.unload_idle_models() {
+                        Ok(true) => Ok("Unloaded idle daemon models.".to_owned()),
+                        Ok(false) => Ok("No daemon models were loaded.".to_owned()),
+                        Err(error) => Err(format!("{error:#}")),
+                    };
+                    ctx.request_repaint();
+                    result
+                })
+                .map_err(|error| format!("Could not start daemon unload worker: {error}"));
+        }
+        let Some(app_home) = self.external_app_home.clone() else {
+            return Err("No resident daemon is connected.".to_owned());
+        };
+        let refresh = Arc::clone(&self.external_refresh);
+        std::thread::Builder::new()
+            .name("studio-daemon-unload".to_owned())
+            .spawn(move || {
+                let result = DaemonClient::block_on(async move {
+                    let Some(mut client) = DaemonClient::connect_if_running(&app_home).await?
+                    else {
+                        eyre::bail!("Resident daemon is no longer reachable.");
+                    };
+                    client.unload_idle_models().await
+                })
+                .map_err(|error| format!("{error:#}"));
+                refresh.store(true, Ordering::Release);
+                ctx.request_repaint();
+                result
+            })
+            .map_err(|error| format!("Could not start daemon unload worker: {error}"))
     }
 
     /// Non-blocking snapshot of current daemon status for the render thread.
@@ -265,6 +339,67 @@ impl StudioDaemonBridge {
         ))
     }
 
+    /// Open a non-blocking read-only [`DaemonSessionStream`] for an active session on either
+    /// an embedded in-process daemon or an attached external resident daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no daemon is connected, the session does not exist, or the
+    /// off-UI-thread observer worker cannot be started.
+    pub fn observe_session(
+        &self,
+        session_id: SessionId,
+        ctx: Context,
+    ) -> std::result::Result<DaemonSessionStream, String> {
+        if let Some(runtime) = &self.in_process {
+            let rx = runtime
+                .host()
+                .multiplexer()
+                .attune(session_id)
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(DaemonSessionStream::InProcess(rx));
+        }
+        let Some(app_home) = self.external_app_home.clone() else {
+            return Err("No resident daemon is connected.".to_owned());
+        };
+        let (tx, rx) = sync_channel::<SessionEvent>(256);
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let sid = session_id.to_string();
+        std::thread::Builder::new()
+            .name("studio-daemon-observe".to_owned())
+            .spawn(move || {
+                let outcome = DaemonClient::block_on(async move {
+                    let Some(mut client) = DaemonClient::connect_if_running(&app_home).await?
+                    else {
+                        eyre::bail!("Resident daemon is no longer reachable.");
+                    };
+                    client
+                        .attune_session(&sid, &worker_cancel, |event| {
+                            use std::sync::mpsc::TrySendError;
+                            match tx.try_send(event) {
+                                Ok(()) => {
+                                    ctx.request_repaint();
+                                }
+                                Err(TrySendError::Full(_)) => {
+                                    // Drop excess live audio-level telemetry rather than stalling IPC.
+                                }
+                                Err(TrySendError::Disconnected(_)) => {
+                                    worker_cancel.request_cancel("observer closed");
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await
+                });
+                if let Err(error) = outcome {
+                    tracing::debug!(%error, "External daemon session observer ended");
+                }
+            })
+            .map_err(|error| format!("Could not start session observer thread: {error}"))?;
+        Ok(DaemonSessionStream::External { rx, cancel })
+    }
+
     /// Shut down the in-process daemon or unregister Studio from an external daemon cleanly.
     pub fn shutdown(&mut self) {
         self.external_stop.store(true, Ordering::Release);
@@ -345,6 +480,7 @@ fn spawn_external_poller(
     status: Arc<Mutex<DaemonStatusReport>>,
     backlog: Arc<Mutex<Vec<BacklogEntry>>>,
     stop: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
     ctx: Context,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -360,6 +496,7 @@ fn spawn_external_poller(
                 }
             });
             while !stop.load(Ordering::Acquire) {
+                refresh.store(false, Ordering::Release);
                 match DaemonClient::poll_snapshot_blocking(&app_home) {
                     Ok(Some((next_status, next_backlog))) => {
                         if let Ok(mut guard) = status.lock() {
@@ -387,6 +524,9 @@ fn spawn_external_poller(
                 for _ in 0..5 {
                     if stop.load(Ordering::Acquire) {
                         return;
+                    }
+                    if refresh.swap(false, Ordering::AcqRel) {
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }

@@ -39,6 +39,7 @@ pub enum DaemonRequest {
     UpdateIdleTimeout {
         minutes: u32,
     },
+    UnloadIdleModels,
     TranscribeFiles {
         args: TranscribeArgs,
         allow_batch_sidecars: bool,

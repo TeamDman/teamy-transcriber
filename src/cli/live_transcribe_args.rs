@@ -30,7 +30,6 @@ use figue as args;
 use std::path::PathBuf;
 use std::time::Duration;
 use teamy_cancellation::CancellationScope;
-use teamy_cancellation::CancellationToken;
 
 #[derive(Facet, Arbitrary, Debug, Default, PartialEq)]
 pub(crate) struct LiveTranscribeArgs {
@@ -95,19 +94,32 @@ impl LiveTranscribeArgs {
         devices: [(LiveAudioSource, Option<String>); N],
         output: &mut (dyn std::io::Write + Send),
     ) -> Result<CliOutput> {
-        let phone_model_dir = self.phone_model_dir.as_deref();
-        let recognition = match self.mode {
-            LiveTranscribeMode::Words => Recognition::Words,
-            LiveTranscribeMode::Phonemes => {
-                Recognition::Phonemes(PhoneModelDir::resolve(app_home, phone_model_dir)?)
-            }
-            LiveTranscribeMode::WordsAndPhonemes => {
-                Recognition::WordsAndPhonemes(PhoneModelDir::resolve(app_home, phone_model_dir)?)
-            }
-        };
-        if phone_model_dir.is_some() && !recognition.includes_phonemes() {
-            bail!("--phone-model-dir requires phonemes or words-and-phonemes");
-        }
+        self.invoke_to_with_session(
+            app_home,
+            cache_home,
+            cancellation,
+            devices,
+            output,
+            MicSessionKind::CliListen,
+            "CLI listen",
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "live transcription invocation passes homes, cancellation, devices, sink, and session identity explicitly"
+    )]
+    pub(crate) fn invoke_to_with_session<const N: usize>(
+        self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        cancellation: &CancellationScope,
+        devices: [(LiveAudioSource, Option<String>); N],
+        output: &mut (dyn std::io::Write + Send),
+        session_kind: MicSessionKind,
+        session_label: &str,
+    ) -> Result<CliOutput> {
+        let recognition = self.resolve_recognition(app_home)?;
         let inactivity = self
             .inactivity_ms
             .map(PositiveMilliseconds::duration)
@@ -120,13 +132,6 @@ impl LiveTranscribeArgs {
         let elapsed_duration_warn_threshold =
             duration.map(|duration| duration.saturating_add(Duration::from_mins(1)));
         let chunk_ms = self.chunk_duration_ms.unwrap_or_default();
-        let model = self.model_dir.as_ref().map_or_else(
-            || WhisperModelDir::resolve(app_home, cache_home),
-            |path| Ok(WhisperModelDir::from(PathBuf::from(path))),
-        )?;
-        if recognition.includes_words() {
-            validate_prepared(&model)?;
-        }
         if !self.no_daemon
             && devices.len() == 1
             && devices[0].0 == LiveAudioSource::Microphone
@@ -138,10 +143,19 @@ impl LiveTranscribeArgs {
                 chunk_ms.get(),
                 inactivity,
                 output,
+                session_kind,
+                session_label,
             )?
         {
             tracing::info!("Daemon microphone session stopped cleanly.");
             return Ok(CliOutput::none(elapsed_duration_warn_threshold));
+        }
+        let model = self.model_dir.as_ref().map_or_else(
+            || WhisperModelDir::resolve(app_home, cache_home),
+            |path| Ok(WhisperModelDir::from(PathBuf::from(path))),
+        )?;
+        if recognition.includes_words() {
+            validate_prepared(&model)?;
         }
         let store = RecordingStore::new(app_home.as_ref());
         let source_names = match devices.as_slice() {
@@ -197,9 +211,26 @@ impl LiveTranscribeArgs {
         Ok(CliOutput::none(elapsed_duration_warn_threshold))
     }
 
+    fn resolve_recognition(&self, app_home: &AppHome) -> Result<Recognition> {
+        let phone_model_dir = self.phone_model_dir.as_deref();
+        let recognition = match self.mode {
+            LiveTranscribeMode::Words => Recognition::Words,
+            LiveTranscribeMode::Phonemes => {
+                Recognition::Phonemes(PhoneModelDir::resolve(app_home, phone_model_dir)?)
+            }
+            LiveTranscribeMode::WordsAndPhonemes => {
+                Recognition::WordsAndPhonemes(PhoneModelDir::resolve(app_home, phone_model_dir)?)
+            }
+        };
+        if phone_model_dir.is_some() && !recognition.includes_phonemes() {
+            bail!("--phone-model-dir requires phonemes or words-and-phonemes");
+        }
+        Ok(recognition)
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "daemon live listen routing keeps homes, cancellation, endpoint ID, chunk/inactivity settings, and output writer explicit"
+        reason = "daemon live listen routing keeps homes, cancellation, endpoint ID, chunk/inactivity settings, session identity, and output writer explicit"
     )]
     fn try_via_daemon(
         &self,
@@ -210,6 +241,8 @@ impl LiveTranscribeArgs {
         chunk_duration_ms: u64,
         inactivity: Option<Duration>,
         output: &mut (dyn std::io::Write + Send),
+        session_kind: MicSessionKind,
+        session_label: &str,
     ) -> Result<bool> {
         if DaemonClient::is_daemon_disabled() {
             return Ok(false);
@@ -226,35 +259,17 @@ impl LiveTranscribeArgs {
             keep_recording: self.keep_recording,
             transcript_file: self.transcript_file.clone(),
             save: self.save,
-            label: "CLI/CTMP listen".to_owned(),
-            kind: MicSessionKind::CliListen,
+            label: session_label.to_owned(),
+            kind: session_kind,
         };
         let mode = self.mode;
-        let app_home = app_home.clone();
-        let cache_home = cache_home.clone();
-        let cancellation_clone = cancellation.clone();
-        let routed = DaemonClient::block_on(async move {
-            let Some(mut client) =
-                DaemonClient::connect_for_workload(&app_home, &cache_home).await?
-            else {
-                return Ok(false);
-            };
-            let token = CancellationToken::new();
-            let watcher_token = token.clone();
-            let scope_cancel = cancellation_clone.clone();
-            let watcher = tokio::spawn(async move {
-                scope_cancel.cancelled().await;
-                watcher_token.request_cancel("live listen caller cancelled");
-            });
-            let stream_result = client
-                .stream_listen(request, &token, |event| {
-                    write_daemon_session_event(mode, event, output)
-                })
-                .await;
-            watcher.abort();
-            stream_result?;
-            Ok(true)
-        })?;
+        let routed = DaemonClient::stream_listen_blocking(
+            app_home,
+            cache_home,
+            request,
+            cancellation,
+            |event| write_daemon_session_event(mode, event, output),
+        )?;
         if routed && cancellation.is_cancelled() {
             cancellation.bail_if_cancelled()?;
         }
@@ -297,7 +312,9 @@ fn write_daemon_session_event(
             writeln!(output, "...")?;
             output.flush()?;
         }
-        SessionEvent::Status { .. } | SessionEvent::Ended { .. } => {}
+        SessionEvent::AudioLevel { .. }
+        | SessionEvent::Status { .. }
+        | SessionEvent::Ended { .. } => {}
     }
     Ok(())
 }

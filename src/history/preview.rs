@@ -1,9 +1,11 @@
 use super::Entry;
 use crate::composition::MAX_MESSAGE_BYTES;
-use crate::composition::MAX_TYPED_BYTES;
 use crate::composition::SavedMessage;
-use crate::composition::compose;
+use crate::composition::TimedSpeechSegment;
+use crate::composition::compose_interwoven;
 use crate::live_microphone::StudioTranscriptEvent;
+use chrono::DateTime;
+use chrono::Utc;
 use eyre::Result;
 use eyre::ensure;
 use eyre::eyre;
@@ -145,17 +147,30 @@ impl Preview {
             eyre!("Damaged appendix. The original dictation is unchanged.")
         })?;
         ensure!(
-            self.entry.id == format!("message:{}", saved.document)
-                && saved.typed.len() <= MAX_TYPED_BYTES,
+            self.entry.id == format!("message:{}", saved.document),
             "Invalid saved message"
         );
+        let _ = saved
+            .validated_typed_bytes()
+            .map_err(|_invalid| eyre!("Invalid saved message"))?;
+        let entries = saved.resolved_entries();
+        let combined_typed = saved.combined_typed_text();
         let _ = writeln!(
             self.timeline,
             "Typed edit saved {} · revision {}",
             saved.updated_at, saved.revision
         );
+        for entry in &entries {
+            let preview_line = entry.text.lines().next().unwrap_or_default();
+            let _ = writeln!(
+                self.timeline,
+                "[{}] Typed  {preview_line}",
+                entry.created_at.to_rfc3339()
+            );
+        }
         let mut missing = saved.unavailable;
-        let mut speech = String::new();
+        let mut speech_segments: Vec<TimedSpeechSegment> = Vec::new();
+        let mut speech_bytes = 0_usize;
         let mut remaining = 32 * MAX_PREVIEW;
         let mut seen = HashSet::new();
         let mut full = false;
@@ -164,66 +179,27 @@ impl Preview {
                 missing = missing.saturating_add(seqs.len());
                 continue;
             }
-            ensure!(name.len() <= 255, "Invalid journal name");
-            ensure!(
-                name.ends_with(".detailed.ndjson")
-                    && !name.contains([':', '/', '\\'])
-                    && Path::new(&name).file_name().and_then(|s| s.to_str()) == Some(&name),
-                "Unsafe saved journal reference"
+            validate_journal_filename(&name)?;
+            let mut by_seq = read_journal_utterances(
+                root,
+                &name,
+                &seqs,
+                &mut remaining,
+                &mut full,
+                &mut missing,
             );
-            let wanted: HashSet<_> = seqs.iter().copied().collect();
-            let mut by_seq = HashMap::new();
-            if remaining > 0
-                && let Ok((journal, cut)) = super::read(root, &root.join(&name), remaining)
-            {
-                remaining = remaining.saturating_sub(journal.len() as u64);
-                if cut {
-                    // An unseen duplicate sequence could make this identity ambiguous.
-                    remaining = 0;
-                    missing = missing.saturating_add(seqs.len());
-                    full = true;
-                    continue;
-                }
-                for line in journal.lines() {
-                    if let Ok(StudioTranscriptEvent::Utterance {
-                        utterance_seq: Some(seq),
-                        captured_at,
-                        speaker,
-                        words,
-                        phonemes,
-                        is_playback,
-                        ..
-                    }) = facet_json::from_str(line)
-                        && wanted.contains(&seq)
-                    {
-                        let text = if words.is_empty() {
-                            phonemes.join(" ")
-                        } else {
-                            words.join(" ")
-                        };
-                        let source = speaker.unwrap_or_else(|| {
-                            if is_playback {
-                                "Playback".into()
-                            } else {
-                                "Mic".into()
-                            }
-                        });
-                        // Ambiguous identities must not substitute another utterance.
-                        by_seq
-                            .entry(seq)
-                            .and_modify(|slot| *slot = None)
-                            .or_insert(Some((captured_at, source, text)));
-                    }
-                }
-            }
             let _ = writeln!(self.timeline, "{name}");
             for seq in seqs {
                 if !full
                     && seen.insert((name.clone(), seq))
                     && let Some(Some((at, source, text))) = by_seq.remove(&seq)
-                    && append_segment(&mut speech, &text, MAX_PREVIEW)
+                    && reserve_segment_bytes(&mut speech_bytes, &text, MAX_PREVIEW)
                 {
                     let _ = writeln!(self.timeline, "[{at}] {source}  {text}");
+                    let parsed_ts = DateTime::parse_from_rfc3339(&at)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc));
+                    speech_segments.push(TimedSpeechSegment::new(parsed_ts, text));
                 } else {
                     // Never splice later words across a missing segment or a size cutoff.
                     full = true;
@@ -234,8 +210,8 @@ impl Preview {
         if missing > 0 {
             self.warnings.push(format!("{missing} speech segments unavailable, ambiguous or outside the preview limit. Typed text preserved."));
         }
-        self.typed = saved.typed;
-        self.text = compose(speech, &self.typed);
+        self.typed = combined_typed;
+        self.text = compose_interwoven(&speech_segments, &entries);
         Ok(())
     }
 
@@ -253,15 +229,83 @@ impl Preview {
     }
 }
 
-fn append_segment(speech: &mut String, text: &str, limit: u64) -> bool {
-    let bytes = speech.len() + usize::from(!speech.is_empty()) + text.len();
+fn validate_journal_filename(name: &str) -> Result<()> {
+    ensure!(name.len() <= 255, "Invalid journal name");
+    ensure!(
+        name.ends_with(".detailed.ndjson")
+            && !name.contains([':', '/', '\\'])
+            && Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name),
+        "Unsafe saved journal reference"
+    );
+    Ok(())
+}
+
+type JournalUtteranceMap = HashMap<u64, Option<(String, String, String)>>;
+
+fn read_journal_utterances(
+    root: &Path,
+    name: &str,
+    seqs: &[u64],
+    remaining: &mut u64,
+    full: &mut bool,
+    missing: &mut usize,
+) -> JournalUtteranceMap {
+    let wanted: HashSet<_> = seqs.iter().copied().collect();
+    let mut by_seq: JournalUtteranceMap = HashMap::new();
+    if *remaining == 0 {
+        return by_seq;
+    }
+    let Ok((journal, cut)) = super::read(root, &root.join(name), *remaining) else {
+        return by_seq;
+    };
+    *remaining = remaining.saturating_sub(journal.len() as u64);
+    if cut {
+        // An unseen duplicate sequence could make this identity ambiguous.
+        *remaining = 0;
+        *missing = missing.saturating_add(seqs.len());
+        *full = true;
+        return by_seq;
+    }
+    for line in journal.lines() {
+        if let Ok(StudioTranscriptEvent::Utterance {
+            utterance_seq: Some(seq),
+            captured_at,
+            speaker,
+            words,
+            phonemes,
+            is_playback,
+            ..
+        }) = facet_json::from_str(line)
+            && wanted.contains(&seq)
+        {
+            let text = if words.is_empty() {
+                phonemes.join(" ")
+            } else {
+                words.join(" ")
+            };
+            let source = speaker.unwrap_or_else(|| {
+                if is_playback {
+                    "Playback".into()
+                } else {
+                    "Mic".into()
+                }
+            });
+            // Ambiguous identities must not substitute another utterance.
+            by_seq
+                .entry(seq)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some((captured_at, source, text)));
+        }
+    }
+    by_seq
+}
+
+fn reserve_segment_bytes(speech_bytes: &mut usize, text: &str, limit: u64) -> bool {
+    let bytes = *speech_bytes + usize::from(*speech_bytes > 0) + text.len();
     if bytes as u64 > limit {
         return false;
     }
-    if !speech.is_empty() {
-        speech.push('\n');
-    }
-    speech.push_str(text);
+    *speech_bytes = bytes;
     true
 }
 
@@ -270,11 +314,11 @@ mod tests {
     use super::*;
     #[test]
     fn preview_limit_counts_utf8_and_the_separator_before_mutation() {
-        let mut s = "a".to_owned();
-        assert!(!append_segment(&mut s, "β", 3));
-        assert_eq!(s, "a");
-        assert!(append_segment(&mut s, "β", 4));
-        assert_eq!(s, "a\nβ");
+        let mut bytes = 1_usize;
+        assert!(!reserve_segment_bytes(&mut bytes, "β", 3));
+        assert_eq!(bytes, 1);
+        assert!(reserve_segment_bytes(&mut bytes, "β", 4));
+        assert_eq!(bytes, 4);
         assert_eq!(
             Preview {
                 journal: "{}".into(),

@@ -270,6 +270,39 @@ impl DaemonHost {
         }
     }
 
+    /// Safely unload resident shared models when no live sessions or backlog jobs are active.
+    ///
+    /// Returns `Ok(true)` when at least one model was unloaded, `Ok(false)` when none were loaded,
+    /// or an error if active sessions or transcription jobs prevent unloading.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if active sessions or pending backlog jobs are running, or if the
+    /// scheduler has shut down.
+    pub fn unload_idle_models(&self) -> Result<bool> {
+        let active_sessions = self.multiplexer.active_session_count();
+        if active_sessions > 0 {
+            eyre::bail!(
+                "Cannot unload daemon models while {} active session(s) are running.",
+                active_sessions
+            );
+        }
+        let pending_jobs = self.scheduler.pending_count();
+        if pending_jobs > 0 {
+            eyre::bail!(
+                "Cannot unload daemon models while {} transcription job(s) are active.",
+                pending_jobs
+            );
+        }
+        let Some(unloaded) = self
+            .scheduler
+            .run_when_idle(SharedModelHost::unload_models)?
+        else {
+            eyre::bail!("Cannot unload daemon models while transcription work is active.");
+        };
+        Ok(unloaded)
+    }
+
     /// Request graceful daemon shutdown.
     pub fn request_shutdown(&self, reason: &str) {
         self.cancellation.request_cancel(reason);
@@ -478,6 +511,15 @@ impl DaemonHost {
                     },
                 )
                 .await?;
+            }
+            DaemonRequest::UnloadIdleModels => {
+                let unloaded = self.unload_idle_models()?;
+                let message = if unloaded {
+                    "Unloaded idle daemon models.".to_owned()
+                } else {
+                    "No daemon models were loaded.".to_owned()
+                };
+                write_json_line(writer, &DaemonResponse::Ack { message }).await?;
             }
             DaemonRequest::TranscribeFiles {
                 args,
@@ -923,6 +965,13 @@ mod tests {
         assert!(opened_or_focused);
         assert!(focused.load(Ordering::Acquire));
 
+        // Unload idle models succeeds when idle, and refuses when a session is active.
+        let mut client = DaemonClient::connect_if_running(&app_home)
+            .await?
+            .expect("daemon running before unload");
+        let unload_msg = client.unload_idle_models().await?;
+        assert!(unload_msg.contains("model"));
+
         // Attune over IPC observes live events emitted by an active session!
         let lease = host.multiplexer().acquire_session(
             MicDeviceKey::new(None),
@@ -930,6 +979,11 @@ mod tests {
             "Studio test",
             "words",
         )?;
+        let mut busy_client = DaemonClient::connect_if_running(&app_home)
+            .await?
+            .expect("daemon running while leased");
+        let unload_err = busy_client.unload_idle_models().await.unwrap_err();
+        assert!(unload_err.to_string().contains("active session"));
         let sid = lease.session_id().to_string();
         let emitter_lease = lease;
         let attune_home = app_home.clone();

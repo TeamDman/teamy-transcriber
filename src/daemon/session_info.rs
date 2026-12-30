@@ -11,4 +11,8 @@ pub struct SessionInfo {
     pub mode: String,
     pub started_at: String,
     pub attuned_subscribers: usize,
+    #[facet(default)]
+    pub plain_transcript_path: Option<String>,
+    #[facet(default)]
+    pub detailed_transcript_path: Option<String>,
 }

@@ -135,6 +135,8 @@ impl MicrophoneMultiplexer {
             mode: mode.into(),
             started_at: now_rfc3339(),
             attuned_subscribers: 0,
+            plain_transcript_path: None,
+            detailed_transcript_path: None,
         };
         guard.sessions.insert(
             session_id,
@@ -154,6 +156,21 @@ impl MicrophoneMultiplexer {
             session_token,
             Arc::clone(self),
         ))
+    }
+
+    /// Update the persisted transcript paths advertised for one active session.
+    pub fn set_session_transcript_paths(
+        &self,
+        session_id: SessionId,
+        plain_transcript_path: Option<String>,
+        detailed_transcript_path: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(entry) = guard.sessions.get_mut(&session_id)
+        {
+            entry.info.plain_transcript_path = plain_transcript_path;
+            entry.info.detailed_transcript_path = detailed_transcript_path;
+        }
     }
 
     /// Subscribe ("attune") to an active session's live event stream without disturbing it.

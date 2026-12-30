@@ -17,6 +17,17 @@ pub enum ComposerCommand {
         revision: u64,
         text: String,
     },
+    EditEntry {
+        document: Uuid,
+        revision: u64,
+        entry_id: Uuid,
+        text: String,
+    },
+    RemoveEntry {
+        document: Uuid,
+        revision: u64,
+        entry_id: Uuid,
+    },
 }
 
 impl std::fmt::Debug for ComposerCommand {
@@ -25,6 +36,8 @@ impl std::fmt::Debug for ComposerCommand {
             Self::Status => "Status",
             Self::Append { .. } => "Append (redacted)",
             Self::Edit { .. } => "Edit (redacted)",
+            Self::EditEntry { .. } => "EditEntry (redacted)",
+            Self::RemoveEntry { .. } => "RemoveEntry",
         })
     }
 }

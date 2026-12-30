@@ -203,10 +203,10 @@ fn changing_the_appendix_during_clipboard_write_never_finishes_a_different_draft
     );
     assert!(result.is_err());
     let mut data = studio.lock().unwrap();
-    assert_eq!(data.active_document().appendix.text, "B");
+    assert_eq!(data.active_document().appendix.text(), "B");
     data.close_typed_document();
     assert!(data.active_document().is_empty());
-    assert_eq!(data.documents[0].appendix.text, "B");
+    assert_eq!(data.documents[0].appendix.text(), "B");
     assert_eq!(data.sharing_status(), (false, 0));
     Ok(())
 }
@@ -386,5 +386,103 @@ fn clearing_does_not_resurrect_a_previous_revision() -> Result<()> {
     }
     drop(state);
     assert!(folder.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interwoven_copy_places_timestamped_blocks_chronologically_and_preserves_created_at_on_edit()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let folder = TranscriptFolder::fixture(tmp.path().to_owned());
+    let mut studio = StudioData::default();
+    studio.composer_folder = Some(folder);
+    let document = studio.active_document().appendix.id;
+
+    let t_before = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_u1 = DateTime::parse_from_rfc3339("2026-12-23T10:00:10Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_mid = DateTime::parse_from_rfc3339("2026-12-23T10:00:20Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_u2 = DateTime::parse_from_rfc3339("2026-12-23T10:00:30Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_after = DateTime::parse_from_rfc3339("2026-12-23T10:00:40Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let mut u1 = speech(1, PathBuf::new(), "First sentence");
+    u1.at = t_u1;
+    u1.phonemes.clear();
+    let mut u2 = speech(2, PathBuf::new(), "Second sentence");
+    u2.at = t_u2;
+    u2.phonemes.clear();
+    studio.append_utterance(u1);
+    studio.append_utterance(u2);
+
+    // Append entries at specific timestamps directly on the active document's appendix,
+    // then edit the middle entry through ComposerCommand::EditEntry (at Utc::now())
+    // and verify its original created_at is preserved so it stays between u1 and u2!
+    let doc = studio.documents.last_mut().unwrap();
+    let _ = doc
+        .appendix
+        .append_entry("Before note".into(), t_before)
+        .unwrap();
+    let mid_id = doc
+        .appendix
+        .append_entry("Middle typo".into(), t_mid)
+        .unwrap()
+        .unwrap();
+    let _ = doc
+        .appendix
+        .append_entry("After note".into(), t_after)
+        .unwrap();
+    let revision = doc.appendix.revision;
+
+    let status = studio
+        .composer(ComposerCommand::EditEntry {
+            document,
+            revision,
+            entry_id: mid_id,
+            text: "Middle fixed".into(),
+        })
+        .unwrap();
+    assert_eq!(status.revision, revision + 1);
+    let edited_entry = studio
+        .active_document()
+        .appendix
+        .entries()
+        .iter()
+        .find(|e| e.id == mid_id)
+        .unwrap();
+    assert_eq!(edited_entry.created_at, t_mid);
+    assert!(edited_entry.updated_at >= t_mid);
+
+    let shared = Arc::new(Mutex::new(studio));
+    let options = TranscriptCopyOptions::default();
+    options.set_show_phonemes(false);
+    let mut copied = String::new();
+    let outcome = copy_active_transcript_and_start_new_doc(&shared, &options, |text| {
+        copied = text.to_owned();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(outcome, Some((2, 2)));
+    assert_eq!(
+        copied,
+        concat!(
+            "Appendix (typed)\n",
+            "Before note\n\n",
+            "First sentence\n\n",
+            "Appendix (typed)\n",
+            "Middle fixed\n\n",
+            "Second sentence\n\n",
+            "Appendix (typed)\n",
+            "After note\n",
+        )
+    );
     Ok(())
 }

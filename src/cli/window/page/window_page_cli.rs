@@ -19,7 +19,7 @@ use teamy_cancellation::CancellationScope;
 /// Navigate an open Teamy Transcriber Studio window to a specific page.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct WindowPageArgs {
-    /// Destination Studio page (`live`, `timeline`, `waveforms`, `event-log`, `recordings`, `hotkeys`, `diagnostics`, `backlog`, or `history`).
+    /// Destination Studio page (`live`, `timeline`, `waveforms`, `event-log`, `recordings`, `hotkeys`, `diagnostics`, `backlog`, `history`, or `daemon`).
     #[facet(args::positional)]
     pub page: PageKind,
     /// Optional Win32 window handle from `window list`.
@@ -92,5 +92,31 @@ async fn select_page(
         other @ (StudioWindowReply::Captured { .. } | StudioWindowReply::Composer { .. }) => Err(
             eyre::eyre!("unexpected Studio window page reply: {other:?}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowPageArgs;
+    use crate::cli::Cli;
+    use crate::cli::Command;
+    use crate::cli::window::WindowArgs;
+    use crate::cli::window::WindowCommand;
+    use crate::ui_egui::nav::PageKind;
+
+    #[test]
+    fn parses_window_page_daemon_slug_and_all_page_slugs() {
+        for page in PageKind::ALL {
+            let cli: Cli = figue::from_slice(&["window", "page", page.slug()])
+                .into_result()
+                .unwrap()
+                .value;
+            assert_eq!(
+                cli.command,
+                Some(Command::Window(WindowArgs {
+                    command: WindowCommand::Page(WindowPageArgs { page, hwnd: None }),
+                }))
+            );
+        }
     }
 }

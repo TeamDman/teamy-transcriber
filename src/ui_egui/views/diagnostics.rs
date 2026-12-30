@@ -1,6 +1,11 @@
 //! Device, model, and runtime diagnostics with a copyable summary.
 
+use super::daemon_hosting_mode::DaemonHostingMode;
+use super::diagnostics_view_action::DiagnosticsViewAction;
+use super::format_count;
+use crate::daemon::DaemonStatusReport;
 use crate::live_microphone::ModelComponent;
+use crate::ui_egui::daemon_bridge::StudioDaemonBridge;
 use crate::ui_egui::session::DeviceInventory;
 use crate::ui_egui::session::DiagnosticsInfo;
 use crate::ui_egui::session::InputDevice;
@@ -18,15 +23,21 @@ pub struct DiagnosticsViewState {
     pub show_ids: bool,
 }
 
-/// Render the diagnostics view.
+/// Render the diagnostics view and return any requested navigation action.
+#[must_use]
 pub fn show(
     ui: &mut Ui,
     state: &mut DiagnosticsViewState,
     devices: &mut DeviceInventory,
     diagnostics: &DiagnosticsInfo,
     studio: &Arc<Mutex<StudioData>>,
-) {
+    daemon: &StudioDaemonBridge,
+) -> Option<DiagnosticsViewAction> {
     let colors = StudioTheme::for_ui(ui);
+    let status = daemon.status_snapshot();
+    let mode = daemon.hosting_mode(&status);
+    let mut action = None;
+
     ui.horizontal(|ui| {
         if ui.button("Refresh devices").clicked() {
             *devices = DeviceInventory::refresh();
@@ -39,6 +50,8 @@ pub fn show(
     });
     ui.separator();
     eframe::egui::ScrollArea::vertical().show(ui, |ui| {
+        show_daemon_summary_link(ui, mode, &status, &mut action);
+        ui.add_space(6.0);
         ui.collapsing(RichText::new("Microphones").strong(), |ui| {
             device_list(
                 ui,
@@ -82,6 +95,49 @@ pub fn show(
         if let Some(error) = &devices.error {
             ui.add_space(6.0);
             ui.colored_label(colors.danger, error);
+        }
+    });
+    action
+}
+
+fn show_daemon_summary_link(
+    ui: &mut Ui,
+    mode: DaemonHostingMode,
+    status: &DaemonStatusReport,
+    action: &mut Option<DiagnosticsViewAction>,
+) {
+    let colors = StudioTheme::for_ui(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Resident Daemon:").strong());
+        let state_color = if status.running {
+            colors.success
+        } else {
+            colors.muted
+        };
+        let pid_suffix = status
+            .pid
+            .map_or_else(String::new, |pid| format!(" · PID {pid}"));
+        ui.label(
+            RichText::new(format!("{}{pid_suffix}", mode.label()))
+                .small()
+                .strong()
+                .color(state_color),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} · {} queued",
+                format_count(status.active_sessions.len(), "session", "sessions"),
+                status.backlog_queued,
+            ))
+            .small()
+            .color(colors.muted),
+        );
+        if ui
+            .small_button("Open Daemon View")
+            .on_hover_text("Inspect model residency, RAM/VRAM, leases, and lifecycle controls")
+            .clicked()
+        {
+            *action = Some(DiagnosticsViewAction::OpenDaemon);
         }
     });
 }
@@ -246,5 +302,78 @@ mod tests {
         assert!(summary.contains("CUDA device 0"));
         assert!(summary.contains("* Studio Mic"));
         assert!(summary.contains("Phone model: unavailable"));
+    }
+
+    #[test]
+    fn diagnostics_daemon_summary_link_emits_open_daemon_action() {
+        use eframe::egui::Context;
+        use eframe::egui::Event;
+        use eframe::egui::Modifiers;
+        use eframe::egui::PointerButton;
+        use eframe::egui::Pos2;
+        use eframe::egui::RawInput;
+        use eframe::egui::Rect;
+        use eframe::egui::Shape;
+        use eframe::egui::vec2;
+
+        let ctx = Context::default();
+        StudioTheme::apply_visuals(&ctx);
+        let mut status = DaemonStatusReport::not_running(15);
+        status.running = true;
+        status.pid = Some(9001);
+
+        let run = |events: Vec<Event>| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    show_daemon_summary_link(ui, DaemonHostingMode::Embedded, &status, &mut action);
+                },
+            );
+            output.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = output
+                .shapes
+                .iter()
+                .filter_map(|item| {
+                    let Shape::Text(text) = &item.shape else {
+                        return None;
+                    };
+                    Some((
+                        text.galley.text().to_owned(),
+                        Rect::from_min_size(text.pos, text.galley.size()),
+                    ))
+                })
+                .collect();
+            (texts, action)
+        };
+
+        let (texts, _) = run(vec![]);
+        assert!(texts.iter().any(|(text, _)| text.contains("PID 9001")));
+        let button_pos = texts
+            .iter()
+            .find(|(text, _)| text == "Open Daemon View")
+            .expect("Open Daemon View button should be visible")
+            .1
+            .center();
+        let _ = run(vec![
+            Event::PointerMoved(button_pos),
+            Event::PointerButton {
+                pos: button_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let (_, action) = run(vec![Event::PointerButton {
+            pos: button_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(action, Some(DiagnosticsViewAction::OpenDaemon));
     }
 }

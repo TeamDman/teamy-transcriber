@@ -299,7 +299,11 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
             if label == "appendix" {
                 let mut data = v.studio.lock().map_err(|_poisoned| eyre!("Fixture lock"))?;
                 let doc = &mut data.documents[0];
-                doc.appendix.text = NOTE.into();
+                let fixture_at = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:05Z")
+                    .map_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH, |dt| {
+                        dt.with_timezone(&chrono::Utc)
+                    });
+                doc.appendix.set_fixture_text(NOTE, fixture_at);
                 v.live.appendix.visible = true;
             }
             let (image, _) = render(size, scale, preview, |ui| {

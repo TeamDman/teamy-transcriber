@@ -98,6 +98,7 @@ fn invalid_or_unavailable_message_links_cannot_pull_in_unrelated_text() -> Resul
         document: id,
         revision: 1,
         typed: "typed note".into(),
+        entries: Vec::new(),
         updated_at: "2026-12-23T11:01:02Z".into(),
         sources: vec![("../outside.detailed.ndjson".into(), vec![42])],
         unavailable: 0,
@@ -198,5 +199,85 @@ fn never_follow_a_file_link_or_recurse() -> Result<()> {
     std::os::unix::fs::symlink(&target, &link)?;
     assert!(checked(&root, &link).is_err());
     assert!(TranscriptFolder::fixture(root).list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn recovers_legacy_and_multi_block_interwoven_appendices_in_chronological_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("transcripts");
+    fs::create_dir(&root)?;
+    let folder = TranscriptFolder::fixture(root.clone());
+
+    let journal_name = "session.detailed.ndjson";
+    let journal_lines = concat!(
+        r#"{"event":"utterance","utterance_seq":1,"captured_at":"2026-12-30T10:00:10Z","duration_ms":500,"is_playback":false,"words":["First","spoken"],"phonemes":[]}"#,
+        "\n",
+        r#"{"event":"utterance","utterance_seq":2,"captured_at":"2026-12-30T10:00:30Z","duration_ms":500,"is_playback":false,"words":["Second","spoken"],"phonemes":[]}"#,
+        "\n",
+    );
+    fs::write(root.join(journal_name), journal_lines)?;
+
+    // 1. Legacy .appendix.json file without the `entries` field loads cleanly and interweaves
+    //    using its `updated_at` timestamp (placed between utterance 1 and utterance 2).
+    let legacy_id = uuid::Uuid::new_v4();
+    let legacy_json = format!(
+        r#"{{"document":"{legacy_id}","revision":1,"updated_at":"2026-12-30T10:00:20Z","typed":"legacy middle note","sources":[["{journal_name}",[1,2]]],"unavailable":0}}"#
+    );
+    fs::write(root.join(format!("{legacy_id}.appendix.json")), legacy_json)?;
+    let legacy_preview = folder.select(&format!("message:{legacy_id}"))?;
+    assert!(legacy_preview.warnings.is_empty());
+    assert_eq!(legacy_preview.typed, "legacy middle note");
+    assert_eq!(
+        legacy_preview.text,
+        "First spoken\n\nAppendix (typed)\nlegacy middle note\n\nSecond spoken"
+    );
+
+    // 2. Multi-block timestamped appendix interweaves before, between, and after utterances.
+    let multi_id = uuid::Uuid::new_v4();
+    let multi_message = crate::composition::SavedMessage {
+        document: multi_id,
+        revision: 3,
+        updated_at: "2026-12-30T10:00:45Z".into(),
+        typed: "before note\nmid note\nafter note".into(),
+        entries: vec![
+            crate::composition::SavedAppendixEntry {
+                id: uuid::Uuid::new_v4(),
+                created_at: "2026-12-30T10:00:05Z".into(),
+                updated_at: "2026-12-30T10:00:05Z".into(),
+                text: "before note".into(),
+            },
+            crate::composition::SavedAppendixEntry {
+                id: uuid::Uuid::new_v4(),
+                created_at: "2026-12-30T10:00:20Z".into(),
+                updated_at: "2026-12-30T10:00:45Z".into(),
+                text: "mid note".into(),
+            },
+            crate::composition::SavedAppendixEntry {
+                id: uuid::Uuid::new_v4(),
+                created_at: "2026-12-30T10:00:40Z".into(),
+                updated_at: "2026-12-30T10:00:40Z".into(),
+                text: "after note".into(),
+            },
+        ],
+        sources: vec![(journal_name.into(), vec![1, 2])],
+        unavailable: 0,
+    };
+    multi_message.save(&root)?;
+    let multi_preview = folder.select(&format!("message:{multi_id}"))?;
+    assert!(multi_preview.warnings.is_empty());
+    assert_eq!(
+        multi_preview.text,
+        concat!(
+            "Appendix (typed)\n",
+            "before note\n\n",
+            "First spoken\n\n",
+            "Appendix (typed)\n",
+            "mid note\n\n",
+            "Second spoken\n\n",
+            "Appendix (typed)\n",
+            "after note",
+        )
+    );
     Ok(())
 }

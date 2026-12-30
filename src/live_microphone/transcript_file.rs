@@ -25,6 +25,10 @@ impl TranscriptFile {
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn write_entry(
         &mut self,
         started_at: DateTime<Utc>,

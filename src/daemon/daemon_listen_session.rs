@@ -120,6 +120,11 @@ impl DaemonListenSession {
     {
         let (mut transcript_file, mut studio_transcript_file) =
             self.open_transcript_files(app_home)?;
+        publish_opened_transcript_paths(
+            &lease,
+            transcript_file.as_ref(),
+            studio_transcript_file.as_ref(),
+        );
         let deadline = self
             .duration_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -128,6 +133,7 @@ impl DaemonListenSession {
         let source_label = format!("{} ({})", self.label, lease.device_key());
         let session_token = lease.cancellation_token().clone();
         let mut window_buffer = LiveWindowBuffer::new(self.chunk_duration_ms);
+        let mut level_state = (0.0_f32, 0.0_f64, 0_usize, Instant::now());
 
         loop {
             if session_token.is_cancelled() || daemon_cancel.is_cancelled() {
@@ -142,7 +148,10 @@ impl DaemonListenSession {
                 break;
             }
             match tokio::time::timeout(wait_limit, lease.audio_receiver_mut().recv()).await {
-                Ok(Ok(chunk)) => window_buffer.push(&chunk),
+                Ok(Ok(chunk)) => {
+                    maybe_emit_audio_level(&lease, &session_id, &chunk.samples, &mut level_state);
+                    window_buffer.push(&chunk);
+                }
                 Ok(Err(RecvError::Lagged(skipped))) => {
                     tracing::warn!(session_id = %session_id, skipped, "Live session lagged behind mic broadcast");
                 }
@@ -422,6 +431,86 @@ fn run_live_window_inference(
         phonemes,
         is_playback: false,
     }))
+}
+
+fn publish_opened_transcript_paths(
+    lease: &MicSessionLease,
+    transcript_file: Option<&TranscriptFile>,
+    studio_transcript_file: Option<&StudioTranscriptFile>,
+) {
+    let (plain_path, detailed_path) = if let Some(studio_file) = studio_transcript_file {
+        (
+            Some(studio_file.paths().plain.display().to_string()),
+            Some(studio_file.paths().detailed.display().to_string()),
+        )
+    } else if let Some(explicit) = transcript_file {
+        (None, Some(explicit.path().display().to_string()))
+    } else {
+        (None, None)
+    };
+    lease.set_transcript_paths(plain_path, detailed_path);
+}
+
+fn maybe_emit_audio_level(
+    lease: &MicSessionLease,
+    session_id: &str,
+    samples: &[f32],
+    state: &mut (f32, f64, usize, Instant),
+) {
+    let (level_peak, level_sq_sum, level_samples, last_level_emit) = state;
+    if !lease.has_attuned_subscribers() {
+        *level_peak = 0.0;
+        *level_sq_sum = 0.0;
+        *level_samples = 0;
+        return;
+    }
+    for &sample in samples {
+        if sample.is_finite() {
+            let abs = sample.abs();
+            if abs > *level_peak {
+                *level_peak = abs;
+            }
+            let value = f64::from(sample);
+            *level_sq_sum += value * value;
+            *level_samples += 1;
+        }
+    }
+    if last_level_emit.elapsed() >= Duration::from_millis(33) && *level_samples > 0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "small per-33ms sample count fits accurately in f64"
+        )]
+        let rms = (*level_sq_sum / *level_samples as f64).sqrt();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped RMS in [0.0, 1.0] fits in f32"
+        )]
+        let rms_f32 = rms.clamp(0.0, 1.0) as f32;
+        lease.emit_event(SessionEvent::AudioLevel {
+            session_id: session_id.to_owned(),
+            peak_permille: amplitude_to_permille(*level_peak),
+            rms_permille: amplitude_to_permille(rms_f32),
+        });
+        *level_peak = 0.0;
+        *level_sq_sum = 0.0;
+        *level_samples = 0;
+        *last_level_emit = Instant::now();
+    }
+}
+
+fn amplitude_to_permille(value: f32) -> u16 {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped [0.0, 1.0] * 1000 fits in 0..=1000 u16"
+    )]
+    let permille = (clamped * 1000.0).round() as u16;
+    permille.min(1000)
 }
 
 fn write_mono_wav(path: &std::path::Path, sample_rate: u32, samples: &[f32]) -> Result<()> {

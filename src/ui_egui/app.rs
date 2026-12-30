@@ -39,7 +39,10 @@ use crate::ui_egui::tray::StudioTray;
 use crate::ui_egui::tray::TrayCommand;
 use crate::ui_egui::views::StudioViews;
 use crate::ui_egui::views::backlog;
+use crate::ui_egui::views::daemon;
+use crate::ui_egui::views::daemon_view_action::DaemonViewAction;
 use crate::ui_egui::views::diagnostics;
+use crate::ui_egui::views::diagnostics_view_action::DiagnosticsViewAction;
 use crate::ui_egui::views::event_log;
 use crate::ui_egui::views::hotkeys;
 use crate::ui_egui::views::live;
@@ -423,6 +426,7 @@ impl StudioApp {
             (Key::Num7, 6),
             (Key::Num8, 7),
             (Key::Num9, 8),
+            (Key::Num0, 9),
         ] {
             if ctx.input_mut(|input| input.consume_key(ctrl, key))
                 && let Some(page) = PageKind::from_shortcut_index(index)
@@ -472,10 +476,8 @@ impl StudioApp {
                 let text = {
                     let data = self.session.lock();
                     let doc = data.active_document();
-                    crate::composition::compose(
-                        live::format_plain_transcript(&doc.utterances),
-                        &doc.appendix.text,
-                    )
+                    let segments = live::format_plain_segments(&doc.utterances);
+                    crate::composition::compose_interwoven(&segments, doc.appendix.entries())
                 };
                 if !text.is_empty() {
                     ctx.copy_text(text);
@@ -528,8 +530,8 @@ impl StudioApp {
             StudioCommand::ToggleLogConsole => {
                 self.tray.toggle_log_console();
             }
-            StudioCommand::BrowseHistory => {
-                self.active_page = PageKind::History;
+            StudioCommand::OpenPage(page) => {
+                self.active_page = page;
             }
             StudioCommand::StartNewDocument => {
                 self.session.lock().new_document();
@@ -537,41 +539,43 @@ impl StudioApp {
         }
     }
 
-    fn show_active_view(&mut self, ui: &mut Ui) {
-        match self.active_page {
-            PageKind::Live => {
-                #[cfg(feature = "dot")]
-                let (ready, armed) = (self.dot_delivery.ready(), self.dot_delivery.is_armed());
-                #[cfg(not(feature = "dot"))]
-                let (ready, armed) = (false, false);
-                if let Some(action) = live::show(
-                    ui,
-                    &mut self.views.live,
-                    self.session.studio(),
-                    &self.diagnostics,
-                    self.settings.mode,
-                    self.settings.listen_only_in_overlay,
-                    ready,
-                    armed,
-                ) {
-                    let ctx = ui.ctx().clone();
-                    match action {
-                        LiveViewAction::History => {
-                            self.active_page = PageKind::History;
-                        }
-                        LiveViewAction::OpenPathInExplorer(path) => {
-                            self.control_bar.open_in_explorer(path, ctx);
-                        }
-                        LiveViewAction::OpenPathInVsCode(path) => {
-                            self.control_bar.open_in_vs_code(path, ctx);
-                        }
-                        LiveViewAction::ReplayUnsentToDot => {
-                            #[cfg(feature = "dot")]
-                            self.dot_delivery.replay_unsent(&mut self.session.lock());
-                        }
-                    }
+    fn show_live_view(&mut self, ui: &mut Ui) {
+        #[cfg(feature = "dot")]
+        let (ready, armed) = (self.dot_delivery.ready(), self.dot_delivery.is_armed());
+        #[cfg(not(feature = "dot"))]
+        let (ready, armed) = (false, false);
+        if let Some(action) = live::show(
+            ui,
+            &mut self.views.live,
+            self.session.studio(),
+            &self.diagnostics,
+            self.settings.mode,
+            self.settings.listen_only_in_overlay,
+            ready,
+            armed,
+        ) {
+            let ctx = ui.ctx().clone();
+            match action {
+                LiveViewAction::History => {
+                    self.active_page = PageKind::History;
+                }
+                LiveViewAction::OpenPathInExplorer(path) => {
+                    self.control_bar.open_in_explorer(path, ctx);
+                }
+                LiveViewAction::OpenPathInVsCode(path) => {
+                    self.control_bar.open_in_vs_code(path, ctx);
+                }
+                LiveViewAction::ReplayUnsentToDot => {
+                    #[cfg(feature = "dot")]
+                    self.dot_delivery.replay_unsent(&mut self.session.lock());
                 }
             }
+        }
+    }
+
+    fn show_active_view(&mut self, ui: &mut Ui) {
+        match self.active_page {
+            PageKind::Live => self.show_live_view(ui),
             PageKind::History => {
                 let active = self.session.lock().active_transcript.clone();
                 self.views
@@ -617,16 +621,48 @@ impl StudioApp {
                 hotkeys::show(ui, &mut self.views.hotkeys, &mut self.hotkeys);
             }
             PageKind::Diagnostics => {
-                diagnostics::show(
+                if let Some(action) = diagnostics::show(
                     ui,
                     &mut self.views.diagnostics,
                     &mut self.devices,
                     &self.diagnostics,
                     self.session.studio(),
-                );
+                    &self.daemon,
+                ) {
+                    match action {
+                        DiagnosticsViewAction::OpenDaemon => {
+                            self.active_page = PageKind::Daemon;
+                        }
+                    }
+                }
             }
             PageKind::Backlog => {
                 backlog::show(ui, &mut self.views.backlog, &self.daemon);
+            }
+            PageKind::Daemon => {
+                if let Some(action) = daemon::show(
+                    ui,
+                    &mut self.views.daemon,
+                    &self.daemon,
+                    self.session.is_running(),
+                    self.session.models_loaded(),
+                ) {
+                    let ctx = ui.ctx().clone();
+                    match action {
+                        DaemonViewAction::OpenBacklog => {
+                            self.active_page = PageKind::Backlog;
+                        }
+                        DaemonViewAction::UnloadStudioModels => {
+                            let _ = self.session.unload_models();
+                        }
+                        DaemonViewAction::OpenPathInExplorer(path) => {
+                            self.control_bar.open_in_explorer(path, ctx);
+                        }
+                        DaemonViewAction::OpenPathInVsCode(path) => {
+                            self.control_bar.open_in_vs_code(path, ctx);
+                        }
+                    }
+                }
             }
         }
     }
@@ -672,9 +708,10 @@ impl StudioApp {
     }
 
     fn has_visible_live_waveform(&self) -> bool {
-        self.session.is_running()
+        (self.session.is_running()
             && self.session.lock().session == SessionStatus::Live
-            && StudioViews::page_shows_waveform(self.active_page)
+            && StudioViews::page_shows_waveform(self.active_page))
+            || (self.active_page == PageKind::Daemon && self.views.daemon.has_active_observers())
     }
 
     fn show_window(&mut self, ctx: &Context) {
@@ -705,6 +742,9 @@ impl StudioApp {
         self.views.history.set_folder(folder);
         if self.active_page != PageKind::History {
             self.views.history.leave();
+        }
+        if self.active_page != PageKind::Daemon {
+            self.views.daemon.detach_all_observers();
         }
     }
 

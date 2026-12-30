@@ -80,6 +80,7 @@ impl DaemonAttuneArgs {
                         }
                         stdout.flush()?;
                     }
+                    SessionEvent::AudioLevel { .. } => {}
                     SessionEvent::Status { message, .. } => {
                         writeln!(stdout, "[status] {message}")?;
                         stdout.flush()?;

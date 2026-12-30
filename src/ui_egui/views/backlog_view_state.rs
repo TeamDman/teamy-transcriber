@@ -108,6 +108,7 @@ impl BacklogViewState {
         if let Some(rx) = self.attuned_rx.as_mut() {
             loop {
                 match rx.try_recv() {
+                    Ok(SessionEvent::AudioLevel { .. }) => {}
                     Ok(event) => {
                         let ended = matches!(event, SessionEvent::Ended { .. });
                         pending_lines.push(format_session_event(&event));
@@ -180,6 +181,7 @@ fn format_session_event(event: &SessionEvent) -> String {
             (true, Some(ipa)) => format!("[{timestamp}] /{ipa}/"),
             (true, None) => format!("[{timestamp}] (empty)"),
         },
+        SessionEvent::AudioLevel { .. } => String::new(),
         SessionEvent::Status { message, .. } => format!("[status] {message}"),
         SessionEvent::Ended { reason, .. } => format!("[ended] {reason}"),
     }

@@ -73,15 +73,29 @@ impl MicrophoneTranscribeArgs {
         scope: &CancellationScope,
         events: Sender<CtmpStreamEvent>,
     ) -> Result<()> {
+        self.stream_with_homes(&AppHome::resolve()?, &CacheHome::resolve()?, scope, events)
+    }
+
+    #[cfg(feature = "ctmp-provider")]
+    pub(crate) fn stream_with_homes(
+        self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        scope: &CancellationScope,
+        events: Sender<CtmpStreamEvent>,
+    ) -> Result<()> {
+        use crate::daemon::MicSessionKind;
         use teamy_cancellation::CancellationError;
 
         let mut output = super::transcript_sink::TranscriptSink::new(events);
-        let result = self.live.invoke_to(
-            &AppHome::resolve()?,
-            &CacheHome::resolve()?,
+        let result = self.live.invoke_to_with_session(
+            app_home,
+            cache_home,
             scope,
             [(LiveAudioSource::Microphone, self.device_id)],
             &mut output,
+            MicSessionKind::CtmpListen,
+            "CTMP microphone transcribe",
         );
         match result {
             Ok(_) => Ok(()),

@@ -86,7 +86,7 @@ fn overlay_editor_and_history_copy_keep_one_local_message() -> Result<()> {
     assert!(!editor.visible);
     {
         let data = viewport.studio.lock().unwrap();
-        assert_eq!(data.active_document().appendix.text, "typed context");
+        assert_eq!(data.active_document().appendix.text(), "typed context");
         assert_eq!(data.active_document().appendix.revision, 1);
         assert_eq!(data.sharing_status(), (false, 0));
     }
@@ -129,11 +129,51 @@ fn live_edit_via_pointer_and_keyboard_stays_local_across_new_document() -> Resul
     let fresh = viewport.click(&hidden, "New document")?;
     assert!(!fresh.contains("notes β"));
     let data = viewport.studio.lock().unwrap();
-    assert_eq!(data.documents[0].appendix.text, "notes β");
+    assert_eq!(data.documents[0].appendix.text(), "notes β");
     assert!(data.active_document().is_empty());
     #[cfg(feature = "dot")]
     assert!(!viewport.dot.is_armed());
     assert_eq!(data.sharing_status(), (false, 0));
+    Ok(())
+}
+
+#[test]
+fn multi_block_appendix_editor_adds_and_deletes_timestamped_blocks() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut viewport = Viewport::fixture();
+    viewport.studio.lock().unwrap().composer_folder = Some(
+        crate::history::TranscriptFolder::fixture(temp.path().to_owned()),
+    );
+    viewport.frame(vec![])?;
+    let live = viewport.frame(vec![])?;
+    let open = viewport.click(&live, "Add appendix")?;
+    assert!(open.contains("Hide appendix"));
+    viewport.frame(vec![Event::Paste("first block".into())])?;
+    let with_first = viewport.frame(vec![])?;
+    assert!(with_first.contains("+ Add / Paste block"));
+
+    let with_draft = viewport.click(&with_first, "+ Add / Paste block")?;
+    assert!(with_draft.contains("Cancel"));
+    viewport.frame(vec![Event::Paste("second block".into())])?;
+    let with_both = viewport.frame(vec![])?;
+    assert!(with_both.contains("2 blocks"));
+
+    {
+        let data = viewport.studio.lock().unwrap();
+        let entries = data.active_document().appendix.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "first block");
+        assert_eq!(entries[1].text, "second block");
+        assert!(entries[1].created_at >= entries[0].created_at);
+    }
+
+    // Clicking the first visible "Delete" button removes the first block cleanly.
+    let after_delete = viewport.click(&with_both, "Delete")?;
+    assert!(after_delete.contains("1 block"));
+    let data = viewport.studio.lock().unwrap();
+    let entries = data.active_document().appendix.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "second block");
     Ok(())
 }
 

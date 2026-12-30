@@ -415,7 +415,7 @@ impl TranscriptDocument {
     /// Whether this document has any transcribed or typed content.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.utterances.is_empty() && self.appendix.text.is_empty()
+        self.utterances.is_empty() && self.appendix.is_empty()
     }
 
     /// Number of utterances in this document.
@@ -464,12 +464,12 @@ impl TranscriptDocument {
     pub fn history_label(&self, is_live: bool) -> String {
         let time = self.created_at.with_timezone(&Local).format("%H:%M");
         let mut count_suffix = match self.utterances.len() {
-            0 if !self.appendix.text.is_empty() => "typed appendix".to_owned(),
+            0 if !self.appendix.is_empty() => "typed appendix".to_owned(),
             0 => "empty".to_owned(),
             1 => "1 line".to_owned(),
             count => format!("{count} lines"),
         };
-        if !self.utterances.is_empty() && !self.appendix.text.is_empty() {
+        if !self.utterances.is_empty() && !self.appendix.is_empty() {
             count_suffix.push_str(" + appendix");
         }
         match (is_live, self.preview_snippet(32)) {
@@ -948,9 +948,7 @@ impl StudioData {
         &mut self,
         command: crate::composition::ComposerCommand,
     ) -> Result<crate::composition::ComposerStatus, String> {
-        use crate::composition::ComposerCommand;
         use crate::composition::ComposerStatus;
-        use crate::composition::MAX_TYPED_BYTES;
         if self.private || self.composer_folder.is_none() {
             return Err(
                 "Appendices are unavailable in Private mode or without a transcript folder.".into(),
@@ -965,7 +963,7 @@ impl StudioData {
             return Err("Return to the live document to use its appendix.".into());
         }
         if doc.appendix.folder.is_some() && doc.appendix.folder != self.composer_folder {
-            if !doc.appendix.text.is_empty() {
+            if !doc.appendix.is_empty() {
                 return Err(
                     "Transcript folder changed. Start a new document to add text here.".into(),
                 );
@@ -979,58 +977,26 @@ impl StudioData {
             }
             doc.appendix.folder = None;
         }
-        let append = matches!(command, ComposerCommand::Append { .. });
-        if let ComposerCommand::Append {
-            document,
-            revision,
-            text,
-        }
-        | ComposerCommand::Edit {
-            document,
-            revision,
-            text,
-        } = command
-        {
-            if document != doc.appendix.id || revision != doc.appendix.revision {
-                return Err(
-                    "Document or appendix changed. Refresh composer status before editing.".into(),
-                );
-            }
-            let mut updated = String::new();
-            if append {
-                updated.clone_from(&doc.appendix.text);
-                if !updated.is_empty() && !updated.ends_with('\n') && !text.is_empty() {
-                    updated.push('\n');
-                }
-            }
-            updated.push_str(&text);
-            if updated.len() > MAX_TYPED_BYTES || updated.contains('\0') {
-                return Err("Use up to 64 KiB of UTF-8 text without NUL characters.".into());
-            }
-            if updated.trim().is_empty() {
-                updated.clear();
-            }
+        let now = Utc::now();
+        if doc.appendix.apply_command(command, now)? {
             doc.appendix.folder.clone_from(&self.composer_folder);
-            doc.appendix.text = updated;
-            doc.appendix.revision += 1;
-            doc.updated_at = Utc::now();
-            doc.appendix.edited_at = doc.updated_at;
+            doc.updated_at = now;
             self.appendix_writer.submit(doc);
         }
         let appendix = &doc.appendix;
         Ok(ComposerStatus {
             document: appendix.id,
             revision: appendix.revision,
-            typed_bytes: appendix.text.len(),
+            typed_bytes: appendix.text().len(),
             storage: self.appendix_writer.status(appendix.id).into(),
-            history_id: (!appendix.text.is_empty()).then(|| format!("message:{}", appendix.id)),
+            history_id: (!appendix.is_empty()).then(|| format!("message:{}", appendix.id)),
         })
     }
 
     /// A dismissed or paste-disabled overlay must not attach its typed note
     /// to subsequent dictation. Retain it in Live history for explicit recovery.
     pub(crate) fn close_typed_document(&mut self) {
-        if !self.active_document().appendix.text.is_empty() {
+        if !self.active_document().appendix.is_empty() {
             self.new_document();
         }
     }
@@ -1111,7 +1077,7 @@ impl StudioData {
             doc.updated_at = updated_at;
             doc.utterances.push(utterance);
             if !self.private
-                && !doc.appendix.text.is_empty()
+                && !doc.appendix.is_empty()
                 && doc.appendix.folder == self.composer_folder
             {
                 self.appendix_writer.submit(doc);
@@ -2129,7 +2095,11 @@ impl SessionController {
                     settings.mode.label(),
                 )
                 .map_err(|error| format!("{error:#}"))?;
-            let mirror = (lease.session_id().to_string(), lease.event_sender());
+            let mirror = (
+                lease.session_id(),
+                lease.event_sender(),
+                Arc::clone(daemon.multiplexer()),
+            );
             (CaptureInput::from_multiplexed_lease(lease), Some(mirror))
         } else {
             (
@@ -2221,7 +2191,11 @@ impl Drop for SessionController {
     }
 }
 
-type DaemonEventMirror = (String, BroadcastSender<SessionEvent>);
+type DaemonEventMirror = (
+    crate::daemon::SessionId,
+    BroadcastSender<SessionEvent>,
+    Arc<crate::daemon::MicrophoneMultiplexer>,
+);
 
 struct LiveSessionThreadConfig {
     token: CancellationToken,
@@ -2242,6 +2216,83 @@ struct LiveSessionThreadConfig {
     daemon_event_mirror: Option<DaemonEventMirror>,
 }
 
+fn mirror_studio_telemetry_to_daemon(
+    session_id: crate::daemon::SessionId,
+    sender: &BroadcastSender<SessionEvent>,
+    mux: &Arc<crate::daemon::MicrophoneMultiplexer>,
+    event: &LiveTelemetryEvent,
+) {
+    match event {
+        LiveTelemetryEvent::WindowTranscribed {
+            source,
+            started_at,
+            words,
+            phonemes,
+            ..
+        } => {
+            let text = words
+                .iter()
+                .map(|(_, line)| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ipa = phonemes
+                .iter()
+                .map(|(_, line)| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !text.is_empty() || !ipa.is_empty() {
+                let _ = sender.send(SessionEvent::Utterance {
+                    session_id: session_id.to_string(),
+                    timestamp: started_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    text,
+                    phonemes: (!ipa.is_empty()).then_some(ipa),
+                    is_playback: *source == LiveAudioSource::Playback,
+                });
+            }
+        }
+        LiveTelemetryEvent::AudioLevel {
+            source: LiveAudioSource::Microphone,
+            peak,
+            rms,
+            ..
+        } if sender.receiver_count() > 0 => {
+            let _ = sender.send(SessionEvent::AudioLevel {
+                session_id: session_id.to_string(),
+                peak_permille: linear_to_permille(*peak),
+                rms_permille: linear_to_permille(*rms),
+            });
+        }
+        LiveTelemetryEvent::StudioTranscriptOpened {
+            plain_path,
+            detailed_path,
+        } => {
+            mux.set_session_transcript_paths(
+                session_id,
+                Some(plain_path.display().to_string()),
+                Some(detailed_path.display().to_string()),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn linear_to_permille(amplitude: f32) -> u16 {
+    let clamped = if amplitude.is_finite() {
+        amplitude.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped [0.0, 1.0] * 1000 fits in 0..=1000 u16"
+    )]
+    let permille = (clamped * 1000.0).round() as u16;
+    permille.min(1000)
+}
+
 fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("studio-live-session".to_owned())
@@ -2249,36 +2300,8 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
             let telemetry_studio = Arc::clone(&config.studio);
             let event_mirror = config.daemon_event_mirror;
             let telemetry: LiveTelemetrySink = Arc::new(move |event| {
-                if let Some((session_id, sender)) = &event_mirror
-                    && let LiveTelemetryEvent::WindowTranscribed {
-                        source,
-                        started_at,
-                        words,
-                        phonemes,
-                        ..
-                    } = &event
-                {
-                    let text = words
-                        .iter()
-                        .map(|(_, line)| line.trim())
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let ipa = phonemes
-                        .iter()
-                        .map(|(_, line)| line.trim())
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if !text.is_empty() || !ipa.is_empty() {
-                        let _ = sender.send(SessionEvent::Utterance {
-                            session_id: session_id.clone(),
-                            timestamp: started_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-                            text,
-                            phonemes: (!ipa.is_empty()).then_some(ipa),
-                            is_playback: *source == LiveAudioSource::Playback,
-                        });
-                    }
+                if let Some((session_id, sender, mux)) = &event_mirror {
+                    mirror_studio_telemetry_to_daemon(*session_id, sender, mux, &event);
                 }
                 apply_event(&telemetry_studio, event);
             });

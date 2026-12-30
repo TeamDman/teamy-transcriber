@@ -23,6 +23,8 @@ use eyre::Result;
 use eyre::bail;
 use eyre::eyre;
 use std::path::Path;
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationScope;
@@ -182,6 +184,21 @@ impl DaemonClient {
             DaemonResponse::Ack { message } => Ok(message),
             DaemonResponse::Error { message } => Err(eyre!("{message}")),
             other => Err(eyre!("unexpected daemon stop response: {other:?}")),
+        }
+    }
+
+    /// Ask the running daemon to safely unload idle shared models.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure, if active sessions/jobs block unloading, or on unexpected framing.
+    pub async fn unload_idle_models(&mut self) -> Result<String> {
+        match self.request_once(&DaemonRequest::UnloadIdleModels).await? {
+            DaemonResponse::Ack { message } => Ok(message),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            other => Err(eyre!(
+                "unexpected daemon unload-idle-models response: {other:?}"
+            )),
         }
     }
 
@@ -551,12 +568,142 @@ impl DaemonClient {
         })
     }
 
+    /// Stream live microphone utterances from a daemon-leased session into a bounded
+    /// synchronous channel with cooperative backpressure and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure or remote session failure.
+    pub async fn stream_listen_to_channel(
+        &mut self,
+        request: DaemonRequest,
+        cancellation: &CancellationToken,
+        event_tx: &SyncSender<SessionEvent>,
+    ) -> Result<Option<String>> {
+        use std::sync::mpsc::TrySendError;
+
+        write_json_line(&mut self.writer, &request).await?;
+        let mut session_id = None;
+        loop {
+            let frame = tokio::select! {
+                () = cancellation.cancelled() => break,
+                next = read_json_line::<_, DaemonResponse>(&mut self.reader) => next?,
+            };
+            match frame {
+                Some(DaemonResponse::SessionStarted { session_id: id }) => {
+                    session_id = Some(id);
+                }
+                Some(DaemonResponse::SessionEvent { event }) => {
+                    let mut pending = event;
+                    loop {
+                        match event_tx.try_send(pending) {
+                            Ok(()) => break,
+                            Err(TrySendError::Disconnected(_)) => return Ok(session_id),
+                            Err(TrySendError::Full(returned)) => {
+                                pending = returned;
+                                tokio::select! {
+                                    () = cancellation.cancelled() => return Ok(session_id),
+                                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(DaemonResponse::StreamCompleted) | None => break,
+                Some(DaemonResponse::Error { message }) => return Err(eyre!("{message}")),
+                Some(other) => return Err(eyre!("unexpected daemon listen frame: {other:?}")),
+            }
+        }
+        Ok(session_id)
+    }
+
+    /// Connect to the resident daemon (auto-starting when appropriate) and stream a live listen
+    /// session while delivering every [`SessionEvent`] to `on_event` on the caller's synchronous
+    /// thread — strictly outside the inner Tokio runtime.
+    ///
+    /// Pumping events across a bounded synchronous channel guarantees that blocking `Write` sinks
+    /// (such as CTMP's `TranscriptSink`, which calls `tokio::sync::mpsc::Sender::blocking_send`)
+    /// never panic with `"Cannot block the current thread from within a runtime"`, even when
+    /// invoked from inside `tokio::task::spawn_blocking`.
+    ///
+    /// Returns `Ok(true)` when routed through a daemon, or `Ok(false)` when daemon mode is
+    /// disabled or unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on IPC failure, sink callback failure, or bridge thread panic.
+    pub fn stream_listen_blocking<F>(
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        request: DaemonRequest,
+        cancellation: &CancellationScope,
+        mut on_event: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(SessionEvent) -> Result<()>,
+    {
+        if Self::is_daemon_disabled() {
+            return Ok(false);
+        }
+        let (event_tx, event_rx) = sync_channel::<SessionEvent>(64);
+        let worker_cancel = CancellationToken::new();
+        let worker_cancel_thread = worker_cancel.clone();
+        let app_home_owned = app_home.clone();
+        let cache_home_owned = cache_home.clone();
+        let scope_cancel = cancellation.clone();
+
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || -> Result<bool> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async move {
+                    let Some(mut client) =
+                        Self::connect_for_workload(&app_home_owned, &cache_home_owned).await?
+                    else {
+                        return Ok(false);
+                    };
+                    let watcher_token = worker_cancel_thread.clone();
+                    let watcher = tokio::spawn(async move {
+                        scope_cancel.cancelled().await;
+                        watcher_token.request_cancel("live listen caller cancelled");
+                    });
+                    let stream_result = client
+                        .stream_listen_to_channel(request, &worker_cancel_thread, &event_tx)
+                        .await;
+                    watcher.abort();
+                    drop(event_tx);
+                    stream_result?;
+                    Ok(true)
+                })
+            });
+
+            let mut callback_error: Option<eyre::Report> = None;
+            for event in event_rx {
+                if let Err(error) = on_event(event) {
+                    worker_cancel.request_cancel("live listen sink failed");
+                    callback_error = Some(error);
+                    break;
+                }
+            }
+
+            let worker_outcome = worker
+                .join()
+                .map_err(|payload| format_bridge_panic(&*payload))?;
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            worker_outcome
+        })
+    }
+
     /// Run an async daemon IPC future safely from synchronous code, even when called
     /// inside an active Tokio runtime thread.
     ///
     /// # Errors
     ///
-    /// Returns an error if the temporary runtime cannot be created or the future returns an error.
+    /// Returns an error if the temporary runtime cannot be created, the bridge thread panics
+    /// (preserving the panic payload and backtrace), or the future returns an error.
     pub fn block_on<F, T>(future: F) -> Result<T>
     where
         F: Future<Output = Result<T>> + Send,
@@ -572,7 +719,7 @@ impl DaemonClient {
                         runtime.block_on(future)
                     })
                     .join()
-                    .map_err(|_panicked| eyre!("daemon IPC bridge thread panicked"))?
+                    .map_err(|payload| format_bridge_panic(&*payload))?
             })
         } else {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -617,6 +764,16 @@ impl DaemonClient {
     }
 }
 
+fn format_bridge_panic(payload: &(dyn std::any::Any + Send)) -> eyre::Report {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    eyre!("daemon IPC bridge thread panicked: {message}\nBacktrace:\n{backtrace}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::DaemonClient;
@@ -633,5 +790,24 @@ mod tests {
         let snapshot = DaemonClient::poll_snapshot_blocking(&app_home)
             .expect("poll_snapshot_blocking inside runtime");
         assert!(snapshot.is_none());
+    }
+
+    #[tokio::test]
+    async fn block_on_preserves_panic_payload_and_backtrace_instead_of_erasing_details() {
+        let error = DaemonClient::block_on(async {
+            panic!("synthetic daemon bridge failure payload");
+            #[expect(unreachable_code, reason = "explicit panic test")]
+            Ok::<(), eyre::Report>(())
+        })
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("synthetic daemon bridge failure payload"),
+            "expected panic payload to be preserved, got: {text}"
+        );
+        assert!(
+            text.contains("Backtrace:"),
+            "expected captured backtrace in panic report, got: {text}"
+        );
     }
 }

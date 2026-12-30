@@ -58,6 +58,10 @@ pub use daemon_request::DaemonRequest;
 pub use daemon_response::DaemonResponse;
 pub use daemon_runtime_handle::DaemonRuntimeHandle;
 pub use daemon_status_report::DaemonStatusReport;
+#[cfg(test)]
+pub(crate) use daemon_transport::read_json_line;
+#[cfg(test)]
+pub(crate) use daemon_transport::write_json_line;
 pub use idle_shutdown_state::IdleShutdownState;
 pub use idle_shutdown_tracker::DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES;
 pub use idle_shutdown_tracker::IdleShutdownTracker;

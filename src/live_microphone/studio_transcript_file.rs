@@ -78,7 +78,7 @@ impl StudioTranscriptFile {
         Ok(journal)
     }
 
-    pub(super) const fn paths(&self) -> &StudioTranscriptPaths {
+    pub(crate) const fn paths(&self) -> &StudioTranscriptPaths {
         &self.paths
     }
 

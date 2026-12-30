@@ -64,7 +64,7 @@ impl DraftWriter {
                             let state =
                                 match root.validate(true).and_then(|()| message.save(&root.path)) {
                                     Err(_) => "failed",
-                                    Ok(()) if message.typed.is_empty() => "empty",
+                                    Ok(()) if message.is_empty() => "empty",
                                     Ok(()) if message.unavailable > 0 => "partial",
                                     Ok(()) => "saved",
                                 };

@@ -360,4 +360,24 @@ mod tests {
         assert_eq!(run_frame(&mut palette, vec![key_event(Key::Escape)]), None);
         assert!(!palette.is_open());
     }
+
+    #[test]
+    fn command_palette_covers_every_page_including_daemon() {
+        use crate::ui_egui::nav::PageKind;
+
+        let context = sample_context();
+        for page in PageKind::ALL {
+            assert!(
+                StudioCommand::ALL.contains(&StudioCommand::OpenPage(page)),
+                "missing command palette navigation entry for {page:?}"
+            );
+        }
+        let mut palette = CommandPaletteState::default();
+        palette.open();
+        palette.set_query("daemon", &context);
+        assert_eq!(
+            palette.filtered_commands(&context),
+            vec![StudioCommand::OpenPage(PageKind::Daemon)]
+        );
+    }
 }

@@ -8,7 +8,7 @@ use crate::live_microphone::TranscriptRotateSignal;
 use crate::paths::AppHome;
 use crate::ui_egui::overlay::DictationOverlay;
 use crate::ui_egui::session::StudioData;
-use crate::ui_egui::views::live::format_transcript;
+use crate::ui_egui::views::live::format_transcript_segments;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
@@ -808,13 +808,15 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
         let doc = data.active_document();
         let active_utterances = &doc.utterances;
         let line_count = active_utterances.len();
-        let transcript = format_transcript(
-            active_utterances,
-            options.show_phonemes(),
-            options.show_timestamps(),
-        );
+        let show_timestamps = options.show_timestamps();
+        let segments =
+            format_transcript_segments(active_utterances, options.show_phonemes(), show_timestamps);
         (
-            crate::composition::compose(transcript, &doc.appendix.text),
+            crate::composition::compose_interwoven_with_timestamps(
+                &segments,
+                doc.appendix.entries(),
+                show_timestamps,
+            ),
             line_count,
             doc.appendix.id,
             doc.appendix.revision,

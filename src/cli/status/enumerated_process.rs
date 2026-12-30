@@ -92,6 +92,30 @@ impl EnumeratedProcess {
     }
 }
 
+/// Queries the working-set RAM usage (in bytes) for a single OS process ID.
+///
+/// Safe to call for the current process or another resident daemon PID. Returns `None`
+/// on non-Windows platforms or when the OS denies inspection.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn query_process_working_set_bytes(pid: u32) -> Option<u64> {
+    if pid == std::process::id() {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process
+        // with no allocation or closing requirement.
+        let current = unsafe { GetCurrentProcess() };
+        return query_working_set_bytes(current);
+    }
+    inspect_process_details(pid).1
+}
+
+/// Working-set inspection is implemented with Win32 PSAPI on Windows.
+#[cfg(not(windows))]
+#[must_use]
+pub(crate) const fn query_process_working_set_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(windows)]
 fn inspect_process_details(pid: u32) -> (Option<String>, Option<u64>) {
     use windows::Win32::System::Threading::OpenProcess;

@@ -7,6 +7,8 @@ use super::slot_ltr;
 use super::slot_rtl;
 use super::waveforms::WaveformCanvasOptions;
 use super::waveforms::paint_waveform_canvas;
+use crate::composition::TimedSpeechSegment;
+use crate::composition::compose_interwoven_with_timestamps;
 use crate::live_microphone::write_plain_utterance;
 use crate::ui_egui::dot_delivery_cursor::DotDeliveryCursor;
 use crate::ui_egui::icons::Icon;
@@ -327,19 +329,24 @@ fn show_transcript_section(
 ) -> Option<LiveViewAction> {
     let mut view_action = None;
     let viewing_doc = snapshot.viewing_document();
-    let transcript = format_transcript(
+    let segments = format_transcript_segments(
         &viewing_doc.utterances,
         state.transcript.show_phonemes,
         state.transcript.show_timestamps,
     );
-
-    let speech_len = transcript.len();
-    let combined = crate::composition::compose(transcript, &viewing_doc.appendix.text);
+    let speech_only =
+        compose_interwoven_with_timestamps(&segments, &[], state.transcript.show_timestamps);
+    let combined = compose_interwoven_with_timestamps(
+        &segments,
+        viewing_doc.appendix.entries(),
+        state.transcript.show_timestamps,
+    );
     show_transcript_toolbar(ui, snapshot, state, &combined, action);
     show_document_banner(ui, snapshot, state, action);
     show_active_transcript_paths(ui, snapshot, state, &mut view_action);
     show_dot_delivery_cursor(ui, snapshot, dot_ready, dot_armed, &mut view_action);
     let editable = snapshot.is_viewing_active() && snapshot.appendix_storage.is_some();
+    let block_count = viewing_doc.appendix.non_empty_entry_count();
     ui.horizontal_wrapped(|ui| {
         if ui
             .button("History")
@@ -350,7 +357,7 @@ fn show_transcript_section(
         }
         let label = if state.appendix.visible && editable {
             "Hide appendix"
-        } else if viewing_doc.appendix.text.is_empty() {
+        } else if viewing_doc.appendix.is_empty() {
             "Add appendix"
         } else {
             "Edit appendix"
@@ -358,7 +365,7 @@ fn show_transcript_section(
         if ui
             .add_enabled(editable, Button::new(label))
             .on_hover_text(
-                "Add typed text or links to this document. Saved locally, never queued for Dot.",
+                "Add timestamped typed notes or links to this document. Interwoven chronologically on copy/submit, never queued for Dot.",
             )
             .clicked()
         {
@@ -366,8 +373,11 @@ fn show_transcript_section(
             state.appendix.focus = state.appendix.visible;
         }
         if !state.appendix.visible || !editable {
-            if !viewing_doc.appendix.text.is_empty() {
-                ui.weak("Typed appendix included in Copy all");
+            if block_count > 0 {
+                ui.weak(format!(
+                    "{} interwoven in Copy all",
+                    format_count(block_count, "typed block", "typed blocks")
+                ));
             }
             if let Some(storage) = snapshot.appendix_storage {
                 super::appendix::report_storage(ui, storage);
@@ -376,9 +386,14 @@ fn show_transcript_section(
     });
     let editing = state.appendix.visible && editable;
     if editing {
+        let editor_height = if viewing_doc.appendix.entries().len() > 1 {
+            156.0
+        } else {
+            98.0
+        };
         state
             .appendix
-            .show(ui, studio, viewing_doc.appendix.id, 78.0);
+            .show(ui, studio, viewing_doc.appendix.id, editor_height);
     }
     ui.add_space(6.0);
     show_transcript_body(
@@ -389,11 +404,7 @@ fn show_transcript_section(
         snapshot.models_loading,
         snapshot.queued_windows,
         snapshot.listen_only_in_overlay,
-        if editing {
-            &combined[..speech_len]
-        } else {
-            &combined
-        },
+        if editing { &speech_only } else { &combined },
         state.transcript.auto_scroll,
     );
     view_action
@@ -622,8 +633,9 @@ fn show_transcript_toolbar(
             };
             let copy_tooltip = if transcript.is_empty() {
                 "Nothing to copy yet".to_owned()
-            } else if !viewing_doc.appendix.text.is_empty() {
-                "Copy the entire document with its typed appendix".to_owned()
+            } else if !viewing_doc.appendix.is_empty() {
+                "Copy the entire document with timestamped appendix blocks interwoven chronologically"
+                    .to_owned()
             } else {
                 format!(
                     "Copy all {} from this document, including text scrolled off screen",
@@ -924,13 +936,13 @@ fn show_transcript_body(
         });
 }
 
-/// Format live utterances into selectable, copy-ready plain text.
+/// Format live utterances into timestamped segments for chronological interweaving.
 #[must_use]
-pub fn format_transcript(
+pub(crate) fn format_transcript_segments(
     utterances: &[TranscriptUtterance],
     show_phonemes: bool,
     show_timestamps: bool,
-) -> String {
+) -> Vec<TimedSpeechSegment> {
     let has_multiple_sources = utterances
         .iter()
         .any(|item| item.source == StudioSource::Playback)
@@ -938,7 +950,7 @@ pub fn format_transcript(
             .iter()
             .any(|item| item.source == StudioSource::Microphone);
 
-    let mut out = String::new();
+    let mut segments = Vec::with_capacity(utterances.len());
     for utterance in utterances {
         let words = utterance.words.trim();
         let phonemes = utterance.phonemes.trim();
@@ -951,32 +963,41 @@ pub fn format_transcript(
             continue;
         };
 
-        if !out.is_empty() {
-            out.push('\n');
-        }
+        let mut text = String::new();
         if show_timestamps {
             let local_time = utterance.at.with_timezone(&Local).format("%H:%M:%S");
-            let _ = write!(out, "[{local_time}] ");
+            let _ = write!(text, "[{local_time}] ");
         }
         if let Some(label) = &utterance.speaker {
-            let _ = write!(out, "{label}: ");
+            let _ = write!(text, "{label}: ");
         } else if has_multiple_sources {
-            let _ = write!(out, "{}: ", utterance.source.label());
+            let _ = write!(text, "{}: ", utterance.source.label());
         }
-        out.push_str(primary);
+        text.push_str(primary);
 
         if show_phonemes && !words.is_empty() && !phonemes.is_empty() {
-            let _ = write!(out, "\n  /{phonemes}/");
+            let _ = write!(text, "\n  /{phonemes}/");
         }
+        segments.push(TimedSpeechSegment::new(Some(utterance.at), text));
     }
-    out
+    segments
 }
 
-/// Format live utterances using the exact `.plain.txt` indentation layout
-/// (0/2 spaces for microphone, 8/10 spaces for computer audio, no prefixes or timestamps).
+/// Format live utterances into selectable, copy-ready plain text.
 #[must_use]
-pub fn format_plain_transcript(utterances: &[TranscriptUtterance]) -> String {
-    let mut out = String::new();
+pub fn format_transcript(
+    utterances: &[TranscriptUtterance],
+    show_phonemes: bool,
+    show_timestamps: bool,
+) -> String {
+    let segments = format_transcript_segments(utterances, show_phonemes, show_timestamps);
+    compose_interwoven_with_timestamps(&segments, &[], show_timestamps)
+}
+
+/// Format live utterances into `.plain.txt`-indented timestamped segments for interweaving.
+#[must_use]
+pub(crate) fn format_plain_segments(utterances: &[TranscriptUtterance]) -> Vec<TimedSpeechSegment> {
+    let mut segments = Vec::with_capacity(utterances.len());
     for utterance in utterances {
         let words: Vec<String> = utterance
             .words
@@ -996,14 +1017,26 @@ pub fn format_plain_transcript(utterances: &[TranscriptUtterance]) -> String {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect();
+        let mut text = String::new();
         let _ = write_plain_utterance(
-            &mut out,
+            &mut text,
             utterance.source == StudioSource::Playback,
             &words,
             &phonemes,
         );
+        if !text.is_empty() {
+            segments.push(TimedSpeechSegment::new(Some(utterance.at), text));
+        }
     }
-    out
+    segments
+}
+
+/// Format live utterances using the exact `.plain.txt` indentation layout
+/// (0/2 spaces for microphone, 8/10 spaces for computer audio, no prefixes or timestamps).
+#[must_use]
+pub fn format_plain_transcript(utterances: &[TranscriptUtterance]) -> String {
+    let segments = format_plain_segments(utterances);
+    crate::composition::compose_interwoven(&segments, &[])
 }
 
 #[cfg(test)]

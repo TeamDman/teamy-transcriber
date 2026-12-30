@@ -12,6 +12,13 @@ pub enum SessionEvent {
         phonemes: Option<String>,
         is_playback: bool,
     },
+    AudioLevel {
+        session_id: String,
+        /// Quantized peak amplitude in `0..=1000` (permille of full-scale PCM `0.0..=1.0`).
+        peak_permille: u16,
+        /// Quantized RMS amplitude in `0..=1000` (permille of full-scale PCM `0.0..=1.0`).
+        rms_permille: u16,
+    },
     Status {
         session_id: String,
         message: String,

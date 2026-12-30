@@ -41,11 +41,12 @@ pub enum Icon {
     Diagnostics,
     Backlog,
     History,
+    Daemon,
 }
 
 impl Icon {
     /// Every defined vector icon, used by smoke tests.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::MoreHorizontal,
         Self::Refresh,
         Self::Play,
@@ -61,6 +62,7 @@ impl Icon {
         Self::Diagnostics,
         Self::Backlog,
         Self::History,
+        Self::Daemon,
     ];
 }
 
@@ -87,6 +89,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Hotkeys => paint_hotkeys(painter, box_rect, stroke, color),
         Icon::Diagnostics => paint_diagnostics(painter, box_rect, stroke, color),
         Icon::Backlog => paint_backlog(painter, box_rect, stroke, color),
+        Icon::Daemon => paint_daemon(painter, box_rect, stroke, color),
         Icon::History => {
             let center = box_rect.center();
             let radius = box_rect.width().min(box_rect.height()) * 0.5;
@@ -456,6 +459,30 @@ fn paint_backlog(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) 
             stroke
         };
         painter.line_segment([pos2(bar_left, y), pos2(bar_right, y)], bar_stroke);
+    }
+}
+
+fn paint_daemon(painter: &Painter, rect: Rect, stroke: Stroke, color: Color32) {
+    // Two stacked resident server/daemon units with live status dots.
+    let gap = (rect.height() * 0.14).max(1.5);
+    let unit_h = ((rect.height() - gap) * 0.5).max(3.5);
+    let top_unit = Rect::from_min_size(rect.min, vec2(rect.width(), unit_h));
+    let bot_unit = Rect::from_min_size(
+        pos2(rect.left(), rect.bottom() - unit_h),
+        vec2(rect.width(), unit_h),
+    );
+    let dot_r = (unit_h * 0.18).clamp(1.0, 1.8);
+    for unit in [top_unit, bot_unit] {
+        painter.rect_stroke(unit, 1.8, stroke, StrokeKind::Inside);
+        let dot_x = unit.left() + unit.width() * 0.24;
+        painter.circle_filled(pos2(dot_x, unit.center().y), dot_r, color);
+        painter.line_segment(
+            [
+                pos2(unit.left() + unit.width() * 0.48, unit.center().y),
+                pos2(unit.right() - unit.width() * 0.16, unit.center().y),
+            ],
+            stroke,
+        );
     }
 }
 

@@ -488,30 +488,9 @@ impl HistoryView {
                         let end = body.floor_char_boundary(64 * 1024);
                         if section == 0
                             && entry.message.is_some()
-                            && let Some(speech) = body
-                                .strip_suffix(&p.typed)
-                                .and_then(|s| s.strip_suffix("Appendix (typed)\n"))
+                            && body.contains("Appendix (typed)\n")
                         {
-                            if !speech.is_empty() {
-                                ui.colored_label(colors.muted, "Dictation");
-                                let speech_end = speech.floor_char_boundary(64 * 1024);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(speech[..speech_end].trim_end()).size(16.0),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
-                                );
-                                ui.add_space(9.0);
-                                ui.separator();
-                                ui.add_space(5.0);
-                            }
-                            ui.colored_label(colors.accent, "Appendix (typed)");
-                            ui.add(
-                                egui::Label::new(RichText::new(&p.typed).size(15.0))
-                                    .selectable(true)
-                                    .wrap(),
-                            );
+                            render_interwoven_message_preview(ui, &body[..end], colors);
                         } else {
                             ui.add(egui::Label::new(&body[..end]).selectable(true).wrap());
                         }
@@ -550,6 +529,60 @@ mod tests {
         assert!(view.entries.is_empty() && view.tabs.is_empty() && view.preview.is_none());
         assert!(view.selected.is_none() && view.read.is_none());
         Ok(())
+    }
+}
+
+fn render_interwoven_message_preview(ui: &mut Ui, body: &str, colors: &Theme) {
+    let mut blocks = Vec::new();
+    let mut current_is_appendix = false;
+    let mut current = String::new();
+    for line in body.lines() {
+        if line == "Appendix (typed)" {
+            if !current.trim().is_empty() {
+                blocks.push((current_is_appendix, current.trim().to_owned()));
+            }
+            current.clear();
+            current_is_appendix = true;
+            continue;
+        }
+        if current_is_appendix && line.is_empty() {
+            if !current.trim().is_empty() {
+                blocks.push((true, current.trim().to_owned()));
+            }
+            current.clear();
+            current_is_appendix = false;
+            continue;
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.trim().is_empty() {
+        blocks.push((current_is_appendix, current.trim().to_owned()));
+    }
+
+    for (index, (is_appendix, content)) in blocks.into_iter().enumerate() {
+        if index > 0 {
+            ui.add_space(7.0);
+            ui.separator();
+            ui.add_space(5.0);
+        }
+        if is_appendix {
+            ui.colored_label(colors.accent, "Appendix (typed)");
+            ui.add(
+                egui::Label::new(RichText::new(content).size(15.0))
+                    .selectable(true)
+                    .wrap(),
+            );
+        } else {
+            ui.colored_label(colors.muted, "Dictation");
+            ui.add(
+                egui::Label::new(RichText::new(content).size(16.0))
+                    .selectable(true)
+                    .wrap(),
+            );
+        }
     }
 }
 

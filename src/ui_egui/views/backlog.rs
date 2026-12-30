@@ -522,6 +522,8 @@ mod tests {
                     mode: "words-and-phonemes".into(),
                     started_at: "2026-12-25T06:41:00.000Z".into(),
                     attuned_subscribers: 1,
+                    plain_transcript_path: None,
+                    detailed_transcript_path: None,
                 },
                 SessionInfo {
                     session_id: cli_session.into(),
@@ -531,6 +533,8 @@ mod tests {
                     mode: "words".into(),
                     started_at: "2026-12-25T06:42:15.000Z".into(),
                     attuned_subscribers: 0,
+                    plain_transcript_path: None,
+                    detailed_transcript_path: None,
                 },
             ],
             backlog_queued: 2,

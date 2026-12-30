@@ -705,10 +705,10 @@ mod platform {
                         data.waveform_bins.iter().copied().collect(),
                         crate::composition::overlay_preview(
                             transcript,
-                            &data.active_document().appendix.text,
+                            data.active_document().appendix.text(),
                         ),
                         data.composer_folder.is_some() && !data.is_private(),
-                        !data.active_document().appendix.text.is_empty(),
+                        !data.active_document().appendix.is_empty(),
                     )
                 }
                 Err(_) => (false, false, None, Vec::new(), String::new(), false, false),

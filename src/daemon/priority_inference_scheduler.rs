@@ -23,6 +23,7 @@ use teamy_cancellation::CancellationToken;
 const MAX_HISTORY_ENTRIES: usize = 128;
 
 type JobReply = Box<dyn FnOnce() + Send + 'static>;
+type MaintenanceFn<S> = Box<dyn FnOnce(&mut S) + Send + 'static>;
 type JobFn<S> = Box<
     dyn FnOnce(&mut S, &CancellationScope) -> (BacklogJobState, Option<String>, JobReply)
         + Send
@@ -65,6 +66,7 @@ struct SchedulerState<S> {
     running: Option<BacklogEntry>,
     queued_entries: Vec<BacklogEntry>,
     history: VecDeque<BacklogEntry>,
+    idle_tasks: VecDeque<MaintenanceFn<S>>,
     shutdown: bool,
 }
 
@@ -76,6 +78,7 @@ impl<S> Default for SchedulerState<S> {
             running: None,
             queued_entries: Vec::new(),
             history: VecDeque::new(),
+            idle_tasks: VecDeque::new(),
             shutdown: false,
         }
     }
@@ -246,6 +249,41 @@ impl<S: Send + 'static> PriorityInferenceScheduler<S> {
         queued.saturating_add(running)
     }
 
+    /// Execute a maintenance closure on the worker thread only when no jobs are queued or running.
+    ///
+    /// Returns `Ok(None)` without queueing or creating a backlog entry if the scheduler is busy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scheduler has shut down or its lock is poisoned.
+    pub fn run_when_idle<T, F>(&self, work: F) -> Result<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut S) -> T + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = channel();
+        let (lock, condvar) = &*self.shared;
+        let mut guard = lock
+            .lock()
+            .map_err(|_poisoned| eyre::eyre!("scheduler lock poisoned"))?;
+        if guard.shutdown {
+            eyre::bail!("inference scheduler is shutting down");
+        }
+        if guard.running.is_some() || !guard.queue.is_empty() {
+            return Ok(None);
+        }
+        guard.idle_tasks.push_back(Box::new(move |state| {
+            let result = work(state);
+            let _ = reply_tx.send(result);
+        }));
+        condvar.notify_one();
+        drop(guard);
+        let value = reply_rx.recv().map_err(|_disconnected| {
+            eyre::eyre!("inference scheduler stopped before completing maintenance")
+        })?;
+        Ok(Some(value))
+    }
+
     /// Stop accepting new jobs, wake the worker thread, and wait for it to exit cleanly.
     pub fn shutdown(&self) {
         let (lock, condvar) = &*self.shared;
@@ -281,10 +319,15 @@ impl<S: Send + 'static> Drop for PriorityInferenceScheduler<S> {
     }
 }
 
+enum WorkerItem<S> {
+    Job(QueuedJob<S>),
+    IdleTask(MaintenanceFn<S>),
+}
+
 fn run_worker<S>(mut state: S, shared: &Arc<(Mutex<SchedulerState<S>>, Condvar)>) {
     let (lock, condvar) = &**shared;
     loop {
-        let next_job = {
+        let next_item = {
             let Ok(mut guard) = lock.lock() else {
                 return;
             };
@@ -308,7 +351,10 @@ fn run_worker<S>(mut state: S, shared: &Arc<(Mutex<SchedulerState<S>>, Condvar)>
                         running.started_at = Some(now_rfc3339());
                     }
                     guard.running = entry;
-                    break Some(job);
+                    break Some(WorkerItem::Job(job));
+                }
+                if let Some(task) = guard.idle_tasks.pop_front() {
+                    break Some(WorkerItem::IdleTask(task));
                 }
                 if guard.shutdown {
                     break None;
@@ -320,8 +366,15 @@ fn run_worker<S>(mut state: S, shared: &Arc<(Mutex<SchedulerState<S>>, Condvar)>
             }
         };
 
-        let Some(job) = next_job else {
+        let Some(item) = next_item else {
             return;
+        };
+        let job = match item {
+            WorkerItem::IdleTask(task) => {
+                task(&mut state);
+                continue;
+            }
+            WorkerItem::Job(job) => job,
         };
         let (final_state, error_text, send_reply) = match job.cancel_token.with_scope(|scope| {
             Ok::<_, teamy_cancellation::CancellationError>((job.work)(&mut state, &scope))
@@ -510,6 +563,39 @@ mod tests {
             .find(|item| item.id == cancelled_id)
             .expect("cancelled job should appear in backlog history");
         assert_eq!(entry.state, BacklogJobState::Cancelled);
+        scheduler.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn run_when_idle_executes_without_polluting_backlog_and_skips_when_busy() -> Result<()> {
+        let scheduler = PriorityInferenceScheduler::start_with_state(10_u32)?;
+        let value = scheduler.run_when_idle(|state| {
+            *state += 5;
+            *state
+        })?;
+        assert_eq!(value, Some(15));
+        assert!(scheduler.snapshot().is_empty());
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        let (_, rx) = scheduler.submit(
+            InferencePriority::Batch,
+            BacklogJobKind::FileTranscription,
+            "busy.wav",
+            CancellationToken::new(),
+            move |_state, _scope| {
+                s.wait();
+                r.wait();
+                Ok(())
+            },
+        )?;
+        started.wait();
+        assert_eq!(scheduler.run_when_idle(|state| *state)?, None);
+        release.wait();
+        rx.recv()??;
         scheduler.shutdown();
         Ok(())
     }

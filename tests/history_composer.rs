@@ -195,9 +195,9 @@ async fn typed_cli_round_trip_is_revision_checked_and_survives_owner_restart() -
                     }
                 }
                 StudioWindowCommand::SelectPage {
-                    page: PageKind::History,
+                    page: page @ (PageKind::History | PageKind::Daemon),
                 } => StudioWindowReply::PageSelected {
-                    page: PageKind::History,
+                    page,
                     hwnd: Some(777),
                 },
                 StudioWindowCommand::SelectHistory { folder, id } => {
@@ -227,6 +227,8 @@ async fn typed_cli_round_trip_is_revision_checked_and_survives_owner_restart() -
     assert_eq!(stored, "saved");
     let page = ok(&home, &["window", "page", "history", "--hwnd", "777"], "")?;
     assert!(page.contains("history") && page.contains("777"));
+    let daemon_page = ok(&home, &["window", "page", "daemon", "--hwnd", "777"], "")?;
+    assert!(daemon_page.contains("daemon") && daemon_page.contains("777"));
     let selection = ok(&home, &["history", "select", &key, "--hwnd", "777"], "")?;
     assert!(!selection.contains("edited"));
     drop(registration);

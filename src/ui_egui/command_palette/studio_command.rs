@@ -1,6 +1,7 @@
 //! Executable Studio actions exposed through the keyboard command palette.
 
 use super::studio_command_context::StudioCommandContext;
+use crate::ui_egui::nav::PageKind;
 
 /// Every action executable from Studio's Command Palette (`Ctrl+K` / `Ctrl+Shift+P`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -19,12 +20,12 @@ pub enum StudioCommand {
     ToggleKeepTranscripts,
     ToggleLogConsole,
     StartNewDocument,
-    BrowseHistory,
+    OpenPage(PageKind),
 }
 
 impl StudioCommand {
     /// All palette commands in presentation order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 24] = [
         Self::ToggleRecording,
         Self::StartRecording,
         Self::StopRecording,
@@ -39,7 +40,16 @@ impl StudioCommand {
         Self::ToggleKeepTranscripts,
         Self::ToggleLogConsole,
         Self::StartNewDocument,
-        Self::BrowseHistory,
+        Self::OpenPage(PageKind::Live),
+        Self::OpenPage(PageKind::Timeline),
+        Self::OpenPage(PageKind::Waveforms),
+        Self::OpenPage(PageKind::EventLog),
+        Self::OpenPage(PageKind::Recordings),
+        Self::OpenPage(PageKind::Hotkeys),
+        Self::OpenPage(PageKind::Diagnostics),
+        Self::OpenPage(PageKind::Backlog),
+        Self::OpenPage(PageKind::History),
+        Self::OpenPage(PageKind::Daemon),
     ];
 
     /// Primary human-readable label displayed in the command palette.
@@ -64,7 +74,16 @@ impl StudioCommand {
             Self::ToggleKeepTranscripts => "Toggle Keep transcripts",
             Self::ToggleLogConsole => "Toggle Log console",
             Self::StartNewDocument => "Start new document",
-            Self::BrowseHistory => "Browse transcript history",
+            Self::OpenPage(PageKind::Live) => "Go to Live",
+            Self::OpenPage(PageKind::Timeline) => "Go to Timeline",
+            Self::OpenPage(PageKind::Waveforms) => "Go to Audio & Waveforms",
+            Self::OpenPage(PageKind::EventLog) => "Go to Event Log",
+            Self::OpenPage(PageKind::Recordings) => "Go to Recordings",
+            Self::OpenPage(PageKind::Hotkeys) => "Go to Hotkeys",
+            Self::OpenPage(PageKind::Diagnostics) => "Go to Diagnostics",
+            Self::OpenPage(PageKind::Backlog) => "Go to Backlog",
+            Self::OpenPage(PageKind::History) => "Browse transcript history",
+            Self::OpenPage(PageKind::Daemon) => "Go to Daemon",
         }
     }
 
@@ -79,12 +98,12 @@ impl StudioCommand {
             | Self::OpenActivePlainTranscriptInVsCode
             | Self::OpenActiveDetailedTranscriptInVsCode
             | Self::OpenTranscriptFolder
-            | Self::BrowseHistory
             | Self::StartNewDocument => "Transcript",
             Self::ToggleSettingsDrawer
             | Self::ToggleKeepRecordings
             | Self::ToggleKeepTranscripts
             | Self::ToggleLogConsole => "Studio",
+            Self::OpenPage(_) => "Navigate",
         }
     }
 
@@ -106,8 +125,21 @@ impl StudioCommand {
             Self::ToggleKeepTranscripts => "save disk auto transcripts plain detailed",
             Self::ToggleLogConsole => "diagnostics terminal window logs console",
             Self::StartNewDocument => "new doc clear fresh document",
-            Self::BrowseHistory => {
-                "previous transcripts sessions recover saved texts appendix notes links"
+            Self::OpenPage(PageKind::Live) => "live dictation transcript waveform microphone page",
+            Self::OpenPage(PageKind::Timeline) => "timeline utterances stream page",
+            Self::OpenPage(PageKind::Waveforms) => "audio waveform vad levels meter page",
+            Self::OpenPage(PageKind::EventLog) => "event log tracing warnings errors page",
+            Self::OpenPage(PageKind::Recordings) => {
+                "recordings wav audio files private library page"
+            }
+            Self::OpenPage(PageKind::Hotkeys) => "hotkeys shortcuts bindings overlay page",
+            Self::OpenPage(PageKind::Diagnostics) => "diagnostics devices cuda hardware page",
+            Self::OpenPage(PageKind::Backlog) => "backlog queue batch jobs priority page",
+            Self::OpenPage(PageKind::History) => {
+                "history previous transcripts sessions recover saved texts appendix notes links page"
+            }
+            Self::OpenPage(PageKind::Daemon) => {
+                "daemon resident models ipc pipe pid vram ram leases sessions idle page"
             }
         }
     }
@@ -159,8 +191,8 @@ impl StudioCommand {
             Self::ToggleLogConsole => context.log_console_available,
             Self::OpenTranscriptFolder
             | Self::ToggleSettingsDrawer
-            | Self::BrowseHistory
-            | Self::StartNewDocument => true,
+            | Self::StartNewDocument
+            | Self::OpenPage(_) => true,
         }
     }
 
@@ -184,8 +216,8 @@ impl StudioCommand {
             | Self::ToggleRecording
             | Self::OpenTranscriptFolder
             | Self::ToggleSettingsDrawer
-            | Self::BrowseHistory
-            | Self::StartNewDocument => "unavailable",
+            | Self::StartNewDocument
+            | Self::OpenPage(_) => "unavailable",
         })
     }
 
