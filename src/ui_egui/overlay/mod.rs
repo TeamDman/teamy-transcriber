@@ -350,6 +350,10 @@ mod platform {
                 return None;
             };
             if bitmap.is_invalid() || bits.is_null() {
+                if !bitmap.is_invalid() {
+                    // SAFETY: `bitmap` was allocated by `CreateDIBSection` and is not selected into `mem_dc`.
+                    let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+                }
                 // SAFETY: Clean up `mem_dc` on failure.
                 let _ = unsafe { DeleteDC(mem_dc) };
                 return None;

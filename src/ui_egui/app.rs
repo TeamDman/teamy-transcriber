@@ -805,7 +805,12 @@ impl StudioApp {
         }
         #[cfg(windows)]
         self.sync_windows_tray_visibility();
-        self.daemon.set_studio_window_visible(!self.hidden_to_tray);
+        // Minimizing Studio to the system tray keeps the app open (and global hotkeys active);
+        // only closing Studio while external daemon work keeps it resident relinquishes the window.
+        self.daemon
+            .set_studio_window_visible(studio_window_counts_as_open(
+                self.hidden_for_resident_daemon,
+            ));
     }
 
     #[cfg(windows)]
@@ -919,6 +924,15 @@ impl StudioApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
+}
+
+/// Whether Studio should count as an open window for the in-process daemon's idle-exit policy.
+///
+/// Minimizing to the system tray keeps Studio open for the user (and its global hotkeys).
+/// Only closing the window while external daemon sessions/backlog keep the process resident
+/// relinquishes the Studio window slot so the daemon can exit once external work finishes.
+const fn studio_window_counts_as_open(hidden_for_resident_daemon: bool) -> bool {
+    !hidden_for_resident_daemon
 }
 
 fn studio_header(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
@@ -1170,5 +1184,11 @@ mod tests {
         assert!(views.live.transcript.show_phonemes);
         assert!(!ControlBarState::default().settings_open);
         assert!(!CommandPaletteState::default().is_open());
+    }
+
+    #[test]
+    fn minimizing_to_tray_keeps_studio_counted_as_open_for_daemon_idle_shutdown() {
+        assert!(studio_window_counts_as_open(false));
+        assert!(!studio_window_counts_as_open(true));
     }
 }

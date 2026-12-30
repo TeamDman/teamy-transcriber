@@ -231,7 +231,7 @@ pub(crate) fn emit(sink: Option<&LiveTelemetrySink>, event: LiveTelemetryEvent) 
 /// Convert a linear amplitude to dBFS, flooring silence at -96 dB.
 #[must_use]
 pub(crate) fn amplitude_to_dbfs(amplitude: f32) -> f32 {
-    if amplitude <= 0.0 {
+    if !amplitude.is_finite() || amplitude <= 0.0 {
         return -96.0;
     }
     (20.0 * amplitude.log10()).max(-96.0)
@@ -243,9 +243,13 @@ pub(crate) fn level_stats(samples: &[f32]) -> (f32, f32) {
     if samples.is_empty() {
         return (0.0, 0.0);
     }
-    let peak = samples
-        .iter()
-        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    let peak = samples.iter().fold(0.0_f32, |peak, sample| {
+        if sample.is_finite() {
+            peak.max(sample.abs())
+        } else {
+            peak
+        }
+    });
     #[expect(
         clippy::cast_precision_loss,
         reason = "RMS is a display statistic; f64 exceeds packet lengths in practice"
@@ -253,7 +257,10 @@ pub(crate) fn level_stats(samples: &[f32]) -> (f32, f32) {
     let sample_count = samples.len() as f64;
     let mean_square = samples
         .iter()
-        .map(|sample| f64::from(*sample) * f64::from(*sample))
+        .map(|sample| {
+            let finite = if sample.is_finite() { *sample } else { 0.0 };
+            f64::from(finite) * f64::from(finite)
+        })
         .sum::<f64>()
         / sample_count;
     #[expect(
@@ -303,7 +310,12 @@ impl WaveformAccumulator {
 
     /// Observe every sample from an incoming capture packet.
     pub(crate) fn push(&mut self, samples: &[f32]) {
-        for &sample in samples {
+        for &raw_sample in samples {
+            let sample = if raw_sample.is_finite() {
+                raw_sample
+            } else {
+                0.0
+            };
             let abs = sample.abs();
             self.current_bin_peak = self.current_bin_peak.max(abs);
             self.window_peak = self.window_peak.max(abs);
@@ -445,5 +457,24 @@ mod tests {
             }
         }
         assert_eq!(total_bins, 200, "1 second at 5 ms/bin must yield 200 bins");
+    }
+
+    #[test]
+    fn waveform_accumulator_and_level_stats_sanitize_non_finite_samples() {
+        assert_eq!(amplitude_to_dbfs(f32::NAN), -96.0);
+        assert_eq!(amplitude_to_dbfs(f32::INFINITY), -96.0);
+
+        let (peak, rms) = level_stats(&[f32::NAN, f32::INFINITY, -0.5, 0.5]);
+        assert!((peak - 0.5).abs() < f32::EPSILON);
+        assert!(rms.is_finite());
+
+        let mut acc = WaveformAccumulator::new(1_000);
+        acc.push(&[f32::NAN, f32::NEG_INFINITY, 0.5, -0.5, 0.0]);
+        let batch = acc
+            .take_batch()
+            .expect("5 samples at 1 kHz yields one 5 ms bin");
+        assert!(batch.peak.is_finite());
+        assert!(batch.rms.is_finite());
+        assert_eq!(batch.waveform_peaks, vec![0.5]);
     }
 }

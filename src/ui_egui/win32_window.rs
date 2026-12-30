@@ -204,7 +204,9 @@ mod platform {
         pub(crate) fn set_minimize_to_tray(&self, enabled: bool) {
             if let Some(key) = self.hwnd_key {
                 SUBCLASSES.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().get_mut(&key) {
+                    if let Ok(mut map) = cell.try_borrow_mut()
+                        && let Some(state) = map.get_mut(&key)
+                    {
                         state.minimize_to_tray = enabled;
                     }
                 });

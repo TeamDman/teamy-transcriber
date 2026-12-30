@@ -1618,7 +1618,7 @@ impl ApplicationHandler for GuiApplication {
         if self.state.recording {
             let now = Instant::now();
             let interval = Duration::from_millis(16);
-            if now.duration_since(self.last_animation) >= interval {
+            if now.saturating_duration_since(self.last_animation) >= interval {
                 self.last_animation = now;
                 self.request_redraw();
             }

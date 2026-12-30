@@ -1540,6 +1540,9 @@ impl WindowRecorder<'_> {
             });
             let finish_result = self.finish();
             self.clear_buffers(true);
+            if let Some(detector) = self.detector.ready_mut() {
+                detector.reset_stream();
+            }
             self.rate = None;
             self.next_packet_at = None;
             let failure = result.err().or_else(|| finish_result.err());

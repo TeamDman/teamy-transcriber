@@ -94,27 +94,30 @@ impl BacklogViewState {
         self.attune_error = None;
     }
 
+    fn push_attuned_line(&mut self, line: String) {
+        if self.attuned_events.len() >= MAX_ATTUNED_EVENTS {
+            self.attuned_events.pop_front();
+        }
+        self.attuned_events.push_back(line);
+    }
+
     /// Drain any ready attuned [`SessionEvent`]s without blocking the render thread.
     pub fn poll_attuned(&mut self) {
         let mut disconnect = false;
+        let mut pending_lines = Vec::new();
         if let Some(rx) = self.attuned_rx.as_mut() {
             loop {
                 match rx.try_recv() {
                     Ok(event) => {
                         let ended = matches!(event, SessionEvent::Ended { .. });
-                        let line = format_session_event(&event);
-                        if self.attuned_events.len() >= MAX_ATTUNED_EVENTS {
-                            self.attuned_events.pop_front();
-                        }
-                        self.attuned_events.push_back(line);
+                        pending_lines.push(format_session_event(&event));
                         if ended {
                             disconnect = true;
                             break;
                         }
                     }
                     Err(TryRecvError::Lagged(skipped)) => {
-                        self.attuned_events
-                            .push_back(format!("[lagged] skipped {skipped} events"));
+                        pending_lines.push(format!("[lagged] skipped {skipped} events"));
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Closed) => {
@@ -123,6 +126,9 @@ impl BacklogViewState {
                     }
                 }
             }
+        }
+        for line in pending_lines {
+            self.push_attuned_line(line);
         }
         if disconnect {
             self.attuned_rx = None;
@@ -244,5 +250,32 @@ mod tests {
         state.sort_entries(&mut rows);
         let order: Vec<u64> = rows.iter().map(|row| row.id).collect();
         assert_eq!(order, vec![6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn poll_attuned_bounds_event_history_including_lag_notices() {
+        let mut state = BacklogViewState::default();
+        let (tx, rx) = broadcast::channel(2);
+        let session_id = SessionId::new();
+        state.attach_attune(session_id, rx);
+
+        for round in 0..(MAX_ATTUNED_EVENTS + 40) {
+            for seq in 0..5 {
+                let _ = tx.send(SessionEvent::Status {
+                    session_id: session_id.to_string(),
+                    message: format!("round {round} event {seq}"),
+                });
+            }
+            state.poll_attuned();
+        }
+
+        assert_eq!(state.attuned_events.len(), MAX_ATTUNED_EVENTS);
+        assert!(
+            state
+                .attuned_events
+                .iter()
+                .any(|line| line.starts_with("[lagged]")),
+            "lagged notices should still be recorded while respecting the capacity cap"
+        );
     }
 }

@@ -28,6 +28,7 @@ pub mod paths;
 pub mod presentation;
 mod recording_cleanup;
 pub mod recording_control;
+mod shared_log_file;
 pub mod storage;
 pub mod transcript;
 pub mod transcript_batcher;

@@ -75,6 +75,8 @@ pub const LEVEL_HISTORY_SECS: i64 = 15;
 const WAVEFORM_RETENTION_SECS: i64 = LEVEL_HISTORY_SECS + 1;
 /// Hard safety cap on retained waveform bins.
 const WAVEFORM_MAX_BINS: usize = 4_096;
+/// Hard safety cap on retained audio-level samples even if wall-clock timestamps jump backward.
+const LEVEL_MAX_SAMPLES: usize = 2_048;
 /// Clock error above which the waveform PLL snaps forward across a genuine pause.
 const WAVEFORM_PLL_SNAP_THRESHOLD: Duration = Duration::from_millis(150);
 /// Default idle time before resident live models are unloaded.
@@ -1132,10 +1134,15 @@ impl StudioData {
             let at = head.checked_sub(offset).unwrap_or(head);
             let id = self.next_waveform_bin_id;
             self.next_waveform_bin_id = self.next_waveform_bin_id.saturating_add(1);
+            let sanitized_peak = if peak.is_finite() {
+                peak.abs().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             self.waveform_bins.push_back(WaveformBin {
                 id,
                 at,
-                peak: peak.abs(),
+                peak: sanitized_peak,
             });
         }
         let retention = Duration::from_secs(u64::try_from(WAVEFORM_RETENTION_SECS).unwrap_or(16));
@@ -1286,8 +1293,17 @@ impl StudioData {
                     speech_active,
                     silent_secs,
                 });
-                let cutoff = captured_at - TimeDelta::seconds(WAVEFORM_RETENTION_SECS);
-                while self.levels.front().is_some_and(|sample| sample.at < cutoff) {
+                let wall_cutoff = captured_at - TimeDelta::seconds(WAVEFORM_RETENTION_SECS);
+                let monotonic_retention =
+                    Duration::from_secs(u64::try_from(WAVEFORM_RETENTION_SECS).unwrap_or(16));
+                let monotonic_cutoff = monotonic_at.checked_sub(monotonic_retention);
+                while self.levels.front().is_some_and(|sample| {
+                    sample.at < wall_cutoff
+                        || monotonic_cutoff.is_some_and(|cutoff| sample.monotonic_at < cutoff)
+                }) {
+                    self.levels.pop_front();
+                }
+                while self.levels.len() > LEVEL_MAX_SAMPLES {
                     self.levels.pop_front();
                 }
             }
@@ -2957,5 +2973,63 @@ mod tests {
             select_auto_start_mode(StudioMode::WordsAndPhonemes, &no_models),
             None
         );
+    }
+
+    #[test]
+    fn audio_level_history_stays_bounded_across_backward_wall_clock_jumps() {
+        let mut studio = StudioData::default();
+        let future_wall_clock = Utc::now() + TimeDelta::hours(2);
+        let current_wall_clock = Utc::now();
+
+        studio.apply(LiveTelemetryEvent::AudioLevel {
+            source: LiveAudioSource::Microphone,
+            captured_at: future_wall_clock,
+            sample_rate_hz: 48_000,
+            peak: 0.25,
+            rms: 0.1,
+            peak_dbfs: -12.0,
+            rms_dbfs: -20.0,
+            vad_probability: None,
+            speech_active: false,
+            waveform_peaks: vec![0.25],
+            queued_capture_secs: 0.0,
+            silent_secs: 0.0,
+        });
+
+        for index in 0..(LEVEL_MAX_SAMPLES + 128) {
+            let offset_ms = i64::try_from(index).unwrap_or(0);
+            studio.apply(LiveTelemetryEvent::AudioLevel {
+                source: LiveAudioSource::Microphone,
+                captured_at: current_wall_clock - TimeDelta::milliseconds(offset_ms),
+                sample_rate_hz: 48_000,
+                peak: 0.2,
+                rms: 0.1,
+                peak_dbfs: -14.0,
+                rms_dbfs: -20.0,
+                vad_probability: None,
+                speech_active: false,
+                waveform_peaks: vec![0.2],
+                queued_capture_secs: 0.0,
+                silent_secs: 0.0,
+            });
+        }
+
+        assert!(
+            studio.levels.len() <= LEVEL_MAX_SAMPLES,
+            "levels grew to {} beyond safety cap {LEVEL_MAX_SAMPLES}",
+            studio.levels.len()
+        );
+    }
+
+    #[test]
+    fn waveform_peaks_sanitize_non_finite_samples() {
+        let mut studio = StudioData::default();
+        let now = Instant::now();
+        studio.push_waveform_peaks_at(
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.5, 0.4],
+            now,
+        );
+        let peaks: Vec<f32> = studio.waveform_bins.iter().map(|bin| bin.peak).collect();
+        assert_eq!(peaks, vec![0.0, 0.0, 0.0, 1.0, 0.4]);
     }
 }

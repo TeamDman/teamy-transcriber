@@ -214,7 +214,7 @@ impl<'a> CaptureHeartbeat<'a> {
         let silent_secs = telemetry::samples_to_secs(self.silent_samples, self.sample_rate_hz);
         let queued_capture_secs = telemetry::samples_to_secs(queued_samples, self.sample_rate_hz);
         let now = Instant::now();
-        let elapsed_secs = now.duration_since(self.started_at).as_secs_f32();
+        let elapsed_secs = now.saturating_duration_since(self.started_at).as_secs_f32();
         let device_name = self.device_name.get().map_or("unknown", String::as_str);
         if now >= self.next_heartbeat {
             self.next_heartbeat = now + HEARTBEAT_INTERVAL;
@@ -232,7 +232,7 @@ impl<'a> CaptureHeartbeat<'a> {
             && silent_secs >= SILENCE_WARNING_THRESHOLD_SECS
             && self
                 .last_silence_warning
-                .is_none_or(|last| now.duration_since(last) >= SILENCE_WARNING_INTERVAL)
+                .is_none_or(|last| now.saturating_duration_since(last) >= SILENCE_WARNING_INTERVAL)
         {
             self.last_silence_warning = Some(now);
             tracing::warn!(
@@ -245,7 +245,7 @@ impl<'a> CaptureHeartbeat<'a> {
         if self.waveform.has_bins()
             && self
                 .last_audio_level
-                .is_none_or(|last| now.duration_since(last) >= AUDIO_LEVEL_INTERVAL)
+                .is_none_or(|last| now.saturating_duration_since(last) >= AUDIO_LEVEL_INTERVAL)
             && let Some(batch) = self.waveform.take_batch()
         {
             self.last_audio_level = Some(now);

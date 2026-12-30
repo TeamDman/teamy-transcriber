@@ -108,42 +108,87 @@ impl Detector {
         self.endpoint.is_stale_noise_blip()
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded weighted PCM average fits f32"
-    )]
     pub(super) fn push(&mut self, sample: f32, rate: u32) -> Result<bool> {
-        // Area-weighted resampling with integer phase preserves timing across
-        // arbitrary callback boundaries, including 44.1kHz devices.
-        let mut remaining = 16000;
-        let mut submit = false;
-        while remaining > 0 {
-            let count = remaining.min(rate - self.phase);
-            self.sum += f64::from(sample.clamp(-1., 1.)) * f64::from(count);
-            self.phase += count;
-            remaining -= count;
-            if self.phase == rate {
-                self.window[self.used] = (self.sum / f64::from(rate)) as f32;
-                self.used += 1;
-                self.phase = 0;
-                self.sum = 0.;
-                if self.used == WINDOW {
-                    let probability = self
-                        .model
-                        .step(&self.window)
-                        .map_err(|error| eyre::eyre!(error.to_string()))?;
-                    self.last_probability = Some(probability);
-                    submit |= self.endpoint.step(probability);
-                    self.used = 0;
-                }
-            }
-        }
-        Ok(submit)
+        let model = &mut self.model;
+        let last_probability = &mut self.last_probability;
+        let endpoint = &mut self.endpoint;
+        advance_resampler(
+            &mut self.window,
+            &mut self.used,
+            &mut self.phase,
+            &mut self.sum,
+            sample,
+            rate,
+            |window| {
+                let probability = model
+                    .step(window)
+                    .map_err(|error| eyre::eyre!(error.to_string()))?;
+                *last_probability = Some(probability);
+                Ok(endpoint.step(probability))
+            },
+        )
     }
 
     pub(super) fn boundary(&mut self) {
         self.endpoint = Endpoint::default();
     }
+
+    /// Reset resampler accumulators and endpoint counters when switching capture streams or sample rates.
+    pub(super) fn reset_stream(&mut self) {
+        self.window = [0.0; WINDOW];
+        self.used = 0;
+        self.phase = 0;
+        self.sum = 0.0;
+        self.endpoint = Endpoint::default();
+        self.last_probability = None;
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bounded weighted PCM average fits f32"
+)]
+fn advance_resampler(
+    window: &mut [f32; WINDOW],
+    used: &mut usize,
+    phase: &mut u32,
+    sum: &mut f64,
+    sample: f32,
+    rate: u32,
+    mut on_window: impl FnMut(&[f32; WINDOW]) -> Result<bool>,
+) -> Result<bool> {
+    eyre::ensure!(rate > 0, "VAD sample rate must be non-zero");
+    if *phase >= rate {
+        // Recover safely if a caller switches to a lower sample rate without resetting first.
+        *phase = 0;
+        *sum = 0.0;
+    }
+    let clean_sample = if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    // Area-weighted resampling with integer phase preserves timing across
+    // arbitrary callback boundaries, including 44.1kHz devices.
+    let mut remaining = 16_000_u32;
+    let mut submit = false;
+    while remaining > 0 {
+        let count = remaining.min(rate - *phase);
+        *sum += f64::from(clean_sample) * f64::from(count);
+        *phase += count;
+        remaining -= count;
+        if *phase == rate {
+            window[*used] = (*sum / f64::from(rate)) as f32;
+            *used += 1;
+            *phase = 0;
+            *sum = 0.0;
+            if *used == WINDOW {
+                submit |= on_window(window)?;
+                *used = 0;
+            }
+        }
+    }
+    Ok(submit)
 }
 
 #[cfg(test)]
@@ -183,6 +228,65 @@ mod tests {
         assert!(!endpoint.step(0.05));
         assert!(endpoint.is_stale_noise_blip());
     }
+    #[test]
+    fn resampler_handles_sample_rate_drop_without_u32_underflow() -> Result<()> {
+        let mut window = [0.0; WINDOW];
+        let mut used = 0;
+        let mut phase = 0;
+        let mut sum = 0.0;
+        let mut completed = 0_usize;
+
+        // Leave phase at 32_000 on a 48_000 Hz stream (2 samples * 16_000).
+        advance_resampler(
+            &mut window,
+            &mut used,
+            &mut phase,
+            &mut sum,
+            0.5,
+            48_000,
+            |_| {
+                completed += 1;
+                Ok(false)
+            },
+        )?;
+        advance_resampler(
+            &mut window,
+            &mut used,
+            &mut phase,
+            &mut sum,
+            0.5,
+            48_000,
+            |_| {
+                completed += 1;
+                Ok(false)
+            },
+        )?;
+        assert_eq!(phase, 32_000);
+
+        // Switching directly to a 16_000 Hz or 44_100 Hz stream must not underflow `rate - phase`.
+        for _ in 0..WINDOW {
+            advance_resampler(
+                &mut window,
+                &mut used,
+                &mut phase,
+                &mut sum,
+                0.25,
+                16_000,
+                |buf| {
+                    assert!(buf.iter().all(|s| s.is_finite()));
+                    completed += 1;
+                    Ok(false)
+                },
+            )?;
+        }
+        assert!(completed >= 1);
+        let _ = advance_resampler(&mut window, &mut used, &mut phase, &mut sum, 0.0, 0, |_| {
+            Ok(false)
+        })
+        .unwrap_err();
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires TEST_MODEL with prepared Silero weights"]
     fn detector_resampling_preserves_time_for_microphone_rates() -> Result<()> {

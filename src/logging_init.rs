@@ -1,13 +1,13 @@
 use crate::cli::global_args::GlobalArgs;
 use crate::console_log_buffer::BufferedTeeMakeWriter;
 use crate::console_log_buffer::CONSOLE_LOG_BUFFER;
+use crate::shared_log_file::SharedLogFile;
 use chrono::Local;
 use eyre::bail;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use teamy_cancellation::CancellationToken;
 use teamy_tracing::capture::CaptureLayer;
@@ -90,10 +90,6 @@ fn tracy_log_filter() -> eyre::Result<EnvFilter> {
 /// # Errors
 ///
 /// This function will return an error if creating the log file or directories fails.
-///
-/// # Panics
-///
-/// This function may panic if locking or cloning the log file handle fails.
 pub fn init_logging(
     global_args: &GlobalArgs,
     cancellation_token: CancellationToken,
@@ -139,14 +135,8 @@ pub fn init_logging(
         if let Some(parent) = json_log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(json_log_path)?;
-        let file = Arc::new(Mutex::new(file));
-        let json_writer = BoxMakeWriter::new(move || {
-            file.lock()
-                .expect("failed to lock json log file")
-                .try_clone()
-                .expect("failed to clone json log file handle")
-        });
+        let file = SharedLogFile::new(File::create(json_log_path)?);
+        let json_writer = BoxMakeWriter::new(move || file.clone());
 
         let diagnostics = teamy_tracing::Diagnostics::default();
         let json_layer = teamy_tracing::json_layer(json_writer, diagnostics.clone())

@@ -244,10 +244,17 @@ impl DaemonHost {
         WindowCloseDecision::evaluate(remaining, external_sessions, pending_backlog)
     }
 
-    /// Mark whether the Studio window is currently open (`1`) or hidden to tray (`0`).
+    /// Mark whether the Studio window is open (`1`, including minimized to tray) or closed
+    /// and staying resident only for external daemon work (`0`).
     pub fn set_studio_window_visible(&self, visible: bool) {
-        self.studio_windows
-            .store(usize::from(visible), Ordering::Release);
+        let next = usize::from(visible);
+        let prev = self.studio_windows.swap(next, Ordering::AcqRel);
+        if visible
+            && prev == 0
+            && let Ok(mut tracker) = self.idle_tracker.lock()
+        {
+            let _ = tracker.observe(Instant::now(), 1, 0, 0);
+        }
     }
 
     /// Consume a pending request from a second launch to restore/focus the Studio window.
@@ -747,7 +754,17 @@ fn spawn_windows_pipe_loop(host: Arc<DaemonHost>, mut current_server: NamedPipeS
                 () = cancel.cancelled() => break,
                 connected = current_server.connect() => {
                     if let Err(error) = connected {
-                        tracing::warn!(%error, "Daemon named pipe accept failed");
+                        tracing::warn!(%error, "Daemon named pipe accept failed; recreating pipe instance");
+                        match ServerOptions::new().create(&pipe_name) {
+                            Ok(next) => current_server = next,
+                            Err(recreate_error) => {
+                                tracing::warn!(
+                                    %recreate_error,
+                                    "Could not recreate daemon named pipe after accept failure; retrying"
+                                );
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        }
                         continue;
                     }
                     let ready_stream = current_server;
@@ -1061,6 +1078,42 @@ mod tests {
 
         stop_control.store(true, Ordering::Release);
         control_task.await??;
+        host.request_shutdown("test complete");
+        host.wait_for_shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restoring_studio_window_visibility_cancels_pending_idle_countdown() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().join("app"));
+        let cache_home = CacheHome(root.path().join("cache"));
+        let cancel = CancellationToken::new();
+        let host = DaemonHost::start_with_driver(
+            app_home,
+            cache_home,
+            15,
+            cancel,
+            Arc::new(SilentTestDriver),
+        )
+        .await?;
+
+        host.register_studio_window();
+        assert_eq!(host.status_snapshot().studio_windows, 1);
+        assert_eq!(host.status_snapshot().idle_remaining_secs, None);
+
+        // Relinquishing the window (X-close into resident tray mode) lets idle countdown start.
+        host.set_studio_window_visible(false);
+        tokio::time::sleep(Duration::from_millis(1_150)).await;
+        assert_eq!(host.status_snapshot().studio_windows, 0);
+        assert!(host.status_snapshot().idle_remaining_secs.is_some());
+
+        // Restoring the window clears the countdown immediately without waiting for the next monitor tick.
+        host.set_studio_window_visible(true);
+        let restored = host.status_snapshot();
+        assert_eq!(restored.studio_windows, 1);
+        assert_eq!(restored.idle_remaining_secs, None);
+
         host.request_shutdown("test complete");
         host.wait_for_shutdown().await;
         Ok(())

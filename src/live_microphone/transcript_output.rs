@@ -9,6 +9,7 @@ use eyre::Result;
 use std::io;
 use std::io::Write;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::Sender;
@@ -75,7 +76,7 @@ impl TranscriptOutput<'_, '_> {
         stream: TranscriptStream,
         text: TranscriptText<'_>,
     ) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         emit(state.writer, stream, text)?;
         state.chunk = ChunkOutput::Writing;
         Ok(())
@@ -94,7 +95,7 @@ impl TranscriptOutput<'_, '_> {
         let timestamp = started_at.to_rfc3339_opts(SecondsFormat::AutoSi, true);
         let speaker = speaker.label();
         let prefix = stream.prefix();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for line in text.as_str().lines() {
             writeln!(state.writer, "[{timestamp}] {speaker}: {prefix}{line}")?;
             state.writer.flush()?;
@@ -107,7 +108,7 @@ impl TranscriptOutput<'_, '_> {
         let Some(wake) = &self.wake else {
             return;
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(state.chunk, ChunkOutput::Writing) {
             state.chunk = ChunkOutput::FinishedAt(Instant::now());
             let _ = wake.send(());
@@ -122,7 +123,7 @@ fn write_inactivity_markers(
     cancellation: &CancellationScope,
 ) -> io::Result<()> {
     loop {
-        let chunk = output.lock().unwrap().chunk;
+        let chunk = output.lock().unwrap_or_else(PoisonError::into_inner).chunk;
         let ChunkOutput::FinishedAt(last_output) = chunk else {
             if updates.recv().is_err() {
                 return Ok(());
@@ -134,7 +135,7 @@ fn write_inactivity_markers(
             Ok(()) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {
-                let mut state = output.lock().unwrap();
+                let mut state = output.lock().unwrap_or_else(PoisonError::into_inner);
                 if matches!(state.chunk, ChunkOutput::FinishedAt(at) if at.elapsed() >= inactivity)
                 {
                     if let Err(error) = emit(

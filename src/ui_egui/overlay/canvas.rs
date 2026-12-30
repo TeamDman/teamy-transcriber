@@ -33,6 +33,8 @@ const WAVEFORM_OUTLINE_ALPHA: u8 = 230;
 const CARD_CORNER_RADIUS_DP: f32 = 11.0;
 const CARD_ALPHA: u8 = 232;
 const WELL_ALPHA: u8 = 224;
+/// Upper bound on rasterized `(char, size)` glyph bitmaps kept resident in the overlay cache.
+const MAX_CACHED_GLYPHS: usize = 4_096;
 
 /// Integer pixel rectangle in surface coordinates (top-left origin).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -653,6 +655,9 @@ impl OverlayRenderer {
         )]
         let size_key = (font_size * 4.0).round().clamp(16.0, 2000.0) as u16;
         let key = (ch, size_key);
+        if !self.glyph_cache.contains_key(&key) && self.glyph_cache.len() >= MAX_CACHED_GLYPHS {
+            self.glyph_cache.clear();
+        }
         let entry = self.glyph_cache.entry(key).or_insert_with(|| {
             let (metrics, bitmap) = font.rasterize(ch, f32::from(size_key) * 0.25);
             CachedGlyph { metrics, bitmap }
@@ -1887,5 +1892,23 @@ mod tests {
                 "cached backdrop diverged at phase={phase:?} speech={speech_active} scale={scale}"
             );
         }
+    }
+
+    #[test]
+    fn glyph_cache_stays_bounded_under_high_cardinality_text() {
+        let mut renderer = OverlayRenderer::synthetic().unwrap();
+        for size_step in 0..90_u16 {
+            let font_size = 8.0 + f32::from(size_step) * 0.25;
+            for code in 0x0021_u32..0x007E_u32 {
+                if let Some(ch) = char::from_u32(code) {
+                    let _ = renderer.cached_glyph(ch, font_size);
+                }
+            }
+        }
+        assert!(
+            renderer.glyph_cache.len() <= MAX_CACHED_GLYPHS,
+            "glyph cache grew to {} beyond cap {MAX_CACHED_GLYPHS}",
+            renderer.glyph_cache.len()
+        );
     }
 }

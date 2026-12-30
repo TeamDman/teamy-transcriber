@@ -157,6 +157,8 @@ fn read_packet(
         )
     }?;
     if frames == 0 {
+        // Safety: release the zero-frame acquisition so WASAPI never stalls with AUDCLNT_E_OUT_OF_ORDER.
+        let _ = unsafe { capture_client.ReleaseBuffer(0) };
         return Ok(None);
     }
     let samples = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0.cast_unsigned() != 0 {
