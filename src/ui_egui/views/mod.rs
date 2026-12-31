@@ -19,6 +19,7 @@ pub mod hotkeys;
 pub mod live;
 pub mod live_view_action;
 pub(crate) mod private_library;
+mod prune_panel;
 pub mod recordings;
 pub mod session_stream_drain;
 pub mod studio_views;

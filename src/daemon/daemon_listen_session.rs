@@ -380,6 +380,7 @@ fn run_live_window_inference(
         },
     )?;
     store.apply_command(&mut state, Command::StartRecording { recording_id: id })?;
+    crate::recording_cleanup::mark_pending(store, id)?;
     store.apply_command(&mut state, Command::CompleteRecording { recording_id: id })?;
     let prepared = prepare_recording(store, id)?;
 
@@ -420,7 +421,9 @@ fn run_live_window_inference(
         String::new()
     };
 
-    if !keep_recording {
+    if keep_recording {
+        crate::recording_cleanup::acknowledge(store, id)?;
+    } else {
         let _ = crate::recording_cleanup::remove_completed_capture(store, id);
     }
 

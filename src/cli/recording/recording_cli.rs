@@ -5,6 +5,7 @@ use crate::cli::recording::create::RecordingCreateArgs;
 use crate::cli::recording::export::RecordingExportArgs;
 use crate::cli::recording::list::RecordingListArgs;
 use crate::cli::recording::prepare::RecordingPrepareArgs;
+use crate::cli::recording::prune::RecordingPruneArgs;
 use crate::cli::recording::show::RecordingShowArgs;
 use crate::cli::recording::start::RecordingStartArgs;
 use crate::cli::recording::stop::RecordingStopArgs;
@@ -16,6 +17,7 @@ use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
 use figue as args;
+use teamy_cancellation::CancellationScope;
 
 /// Recording and clip commands.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -40,6 +42,8 @@ pub enum RecordingCommand {
     List(RecordingListArgs),
     /// Normalize a WAV recording into local 16 kHz mono audio.
     Prepare(RecordingPrepareArgs),
+    /// Preview, quarantine or restore short unedited recordings.
+    Prune(RecordingPruneArgs),
     /// Show a recording manifest or inspect current live recording state.
     Show(RecordingShowArgs),
     /// Request starting live recording.
@@ -56,7 +60,12 @@ impl RecordingArgs {
     /// # Errors
     ///
     /// This function returns an error if the recording subcommand fails.
-    pub async fn invoke(self, app_home: &AppHome, cache_home: &CacheHome) -> Result<CliOutput> {
+    pub async fn invoke(
+        self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+        cancellation: &CancellationScope,
+    ) -> Result<CliOutput> {
         match self.command {
             RecordingCommand::Clip(args) => args.invoke(app_home).await,
             RecordingCommand::Clean(args) => args.invoke(app_home).await,
@@ -64,6 +73,7 @@ impl RecordingArgs {
             RecordingCommand::Export(args) => args.invoke(app_home).await,
             RecordingCommand::List(args) => args.invoke(app_home).await,
             RecordingCommand::Prepare(args) => args.invoke(app_home).await,
+            RecordingCommand::Prune(args) => args.run(app_home, cancellation),
             RecordingCommand::Show(args) => args.invoke(app_home).await,
             RecordingCommand::Start(args) => args.invoke(app_home).await,
             RecordingCommand::Stop(args) => args.invoke(app_home).await,

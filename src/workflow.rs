@@ -582,6 +582,7 @@ pub fn prepare_recording_with_tools_and_profile(
     tools: &MediaToolConfig,
     profile: AudioProfile,
 ) -> Result<PrepareReport> {
+    let _pin = store.pin(recording_id)?;
     let recording = store
         .load_recording(recording_id)
         .wrap_err("failed to load recording manifest")?;

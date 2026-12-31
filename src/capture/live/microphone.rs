@@ -17,6 +17,9 @@ use std::time::Duration;
 const MAX_QPC_WALL_SKEW: TimeDelta = TimeDelta::seconds(3);
 const FALLBACK_RESYNC_GAP: TimeDelta = TimeDelta::milliseconds(250);
 const BAD_QPC_REANCHOR_THRESHOLD: usize = 5;
+// Same discontinuity as WindowRecorder. A one-packet clock excursion
+// alone must not manufacture two gaps in a continuous stream.
+const WINDOW_GAP: TimeDelta = TimeDelta::milliseconds(50);
 
 trait ClockInstant: Copy + Ord {
     fn elapsed_since(self, earlier: Self) -> Option<Duration>;
@@ -38,6 +41,7 @@ struct MicrophoneClock<T> {
     expected_next: Option<DateTime<Utc>>,
     valid_qpc_packets: usize,
     consecutive_bad_qpc: usize,
+    last_bad_capture: Option<T>,
 }
 
 impl<T> Default for MicrophoneClock<T> {
@@ -48,6 +52,7 @@ impl<T> Default for MicrophoneClock<T> {
             expected_next: None,
             valid_qpc_packets: 0,
             consecutive_bad_qpc: 0,
+            last_bad_capture: None,
         }
     }
 }
@@ -60,6 +65,9 @@ impl<T: ClockInstant> MicrophoneClock<T> {
         rate: u32,
         now: DateTime<Utc>,
     ) -> DateTime<Utc> {
+        if frames == 0 {
+            return self.expected_next.unwrap_or(now);
+        }
         let duration = sample_duration(frames, rate);
         let wall_captured_at = now - duration;
         let Some((origin_qpc, origin_utc)) = self.origin else {
@@ -69,11 +77,17 @@ impl<T: ClockInstant> MicrophoneClock<T> {
             return wall_captured_at;
         };
 
-        let advancing = frames == 0 || self.prev_capture.is_none_or(|prev| capture > prev);
+        let advancing = self.prev_capture.is_none_or(|prev| capture > prev);
         let qpc_utc = if advancing {
             signed_delta(capture, origin_qpc)
                 .and_then(|offset| origin_utc.checked_add_signed(offset))
                 .filter(|candidate| (*candidate - wall_captured_at).abs() < MAX_QPC_WALL_SKEW)
+                .filter(|candidate| {
+                    self.expected_next.is_none_or(|expected| {
+                        (*candidate - expected).abs() < WINDOW_GAP
+                            || (wall_captured_at - expected).abs() >= WINDOW_GAP
+                    })
+                })
         } else {
             None
         };
@@ -82,22 +96,30 @@ impl<T: ClockInstant> MicrophoneClock<T> {
             self.prev_capture = Some(capture);
             self.valid_qpc_packets = self.valid_qpc_packets.saturating_add(1);
             self.consecutive_bad_qpc = 0;
+            self.last_bad_capture = None;
             self.expected_next = Some(captured_at + duration);
             return captured_at;
         }
 
-        self.consecutive_bad_qpc = self.consecutive_bad_qpc.saturating_add(1);
+        // A driver can reset its counter below the last accepted capture.
+        // Require a new increasing sequence, not a string of stuck zeros.
+        self.consecutive_bad_qpc = if self.last_bad_capture.is_some_and(|prev| capture > prev) {
+            self.consecutive_bad_qpc.saturating_add(1)
+        } else {
+            1
+        };
+        self.last_bad_capture = Some(capture);
         let fallback = match self.expected_next {
             Some(expected) if (wall_captured_at - expected).abs() < FALLBACK_RESYNC_GAP => expected,
             _ => wall_captured_at,
         };
-        if advancing
-            && (self.valid_qpc_packets == 0
-                || self.consecutive_bad_qpc >= BAD_QPC_REANCHOR_THRESHOLD)
+        if (advancing && self.valid_qpc_packets == 0)
+            || self.consecutive_bad_qpc >= BAD_QPC_REANCHOR_THRESHOLD
         {
             self.origin = Some((capture, fallback));
             self.prev_capture = Some(capture);
             self.consecutive_bad_qpc = 0;
+            self.last_bad_capture = None;
         } else if self.valid_qpc_packets == 0 {
             self.prev_capture = Some(capture);
         }
@@ -326,6 +348,87 @@ mod tests {
             assert_eq!((next - prev).num_milliseconds(), 10);
             prev = next;
         }
+    }
+
+    #[test]
+    fn callback_lag_and_a_forward_qpc_spike_do_not_create_packet_sized_recordings() {
+        let mut clock = MicrophoneClock::default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut previous = None;
+        let mut legacy_lengths = vec![0_u32];
+        // Reproduce the pre-865fdd9 path: callback zero at origin and
+        // intermittently behind capture. The clock alternates between an
+        // uptime-sized offset and the wall-clock fallback.
+        for packet in 0_u32..20 {
+            let valid = matches!(packet,1..=3|9..=19);
+            let capture = TestInstant(14_538_000_000_000 + u64::from(packet) * 10_000_000);
+            let callback = if packet == 0 {
+                TestInstant(0)
+            } else if valid {
+                TestInstant(capture.0 + 500)
+            } else {
+                TestInstant(capture.0 - 500)
+            };
+            let now = start + TimeDelta::milliseconds(i64::from(packet + 1) * 10);
+            let legacy = if callback.elapsed_since(capture).is_some() {
+                start + TimeDelta::milliseconds(10) + signed_delta(capture, TestInstant(0)).unwrap()
+            } else {
+                now - TimeDelta::milliseconds(10)
+            };
+            if let Some(prior) = previous {
+                let step: TimeDelta = legacy - prior;
+                if (step - TimeDelta::milliseconds(10)).abs() >= WINDOW_GAP {
+                    legacy_lengths.push(0);
+                }
+            }
+            *legacy_lengths.last_mut().unwrap() += 10;
+            previous = Some(legacy);
+            // New code also rejects an advancing but inconsistent hardware tick.
+            let input = if packet == 8 {
+                TestInstant(capture.0 + 110_000_000)
+            } else {
+                capture
+            };
+            let at = clock.packet_time(input, 480, 48_000, now);
+            assert_eq!(at, now - TimeDelta::milliseconds(10));
+        }
+        assert_eq!(legacy_lengths, [10, 30, 50, 110]);
+    }
+
+    #[test]
+    fn backward_reset_needs_a_stable_new_capture_clock() {
+        let mut clock = MicrophoneClock::default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let uptime = 14_538_000_000_000;
+        let mut step = 0;
+        let mut push = |clock: &mut MicrophoneClock<TestInstant>, tick| {
+            let expected = start + TimeDelta::milliseconds(step);
+            step += 10;
+            let actual = clock.packet_time(
+                TestInstant(tick),
+                480,
+                48_000,
+                expected + TimeDelta::milliseconds(10),
+            );
+            assert_eq!(actual, expected);
+        };
+        push(&mut clock, uptime);
+        push(&mut clock, uptime + 10_000_000);
+        let previous = clock.origin;
+        for _ in 0..9 {
+            push(&mut clock, 0);
+        }
+        assert_eq!(clock.origin, previous);
+        for packet in 1..=10 {
+            push(&mut clock, packet * 10_000_000);
+        }
+        assert_ne!(clock.origin, previous);
+        assert_eq!(clock.prev_capture, Some(TestInstant(100_000_000)));
+        assert_eq!(clock.consecutive_bad_qpc, 0);
+        assert!(clock.valid_qpc_packets >= 6);
+        let before = clock.origin;
+        clock.packet_time(TestInstant(0), 0, 48_000, start);
+        assert_eq!(before, clock.origin);
     }
 
     #[test]

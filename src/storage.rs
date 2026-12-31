@@ -1,7 +1,9 @@
+pub(crate) mod recording_access;
 use crate::domain::AppState;
 use crate::domain::Command;
 use crate::domain::DomainError;
 use crate::domain::EVENT_SCHEMA_VERSION;
+use crate::domain::Event;
 use crate::domain::EventRecord;
 use crate::domain::Recording;
 use crate::domain::RecordingId;
@@ -92,7 +94,8 @@ impl RecordingStore {
         let mut candidate = state.clone();
         let record = candidate.execute(command)?;
         let recording_id = record.event.recording_id();
-        self.append_event(&record)?;
+        let _pin = self.pin_event(&record)?;
+        self.append_pinned(&record)?;
         let recording = candidate
             .recording(recording_id)
             .ok_or(StorageError::MissingRecording(recording_id))?;
@@ -107,9 +110,25 @@ impl RecordingStore {
     ///
     /// Returns an error when the recording directory or event file cannot be written.
     pub fn append_event(&self, record: &EventRecord) -> Result<(), StorageError> {
-        let recording_id = record.event.recording_id();
-        let directory = self.recording_dir(recording_id);
-        std::fs::create_dir_all(&directory)?;
+        let _pin = self.pin_event(record)?;
+        self.append_pinned(record)
+    }
+
+    pub(crate) fn pin(&self, id: RecordingId) -> std::io::Result<File> {
+        recording_access::pin(&self.recording_dir(id))
+    }
+
+    fn pin_event(&self, record: &EventRecord) -> std::io::Result<File> {
+        let id = record.event.recording_id();
+        if matches!(record.event, Event::RecordingCreated { .. }) {
+            std::fs::create_dir_all(self.recording_dir(id))?;
+        }
+        // A stale editor must never recreate a directory after quarantine.
+        self.pin(id)
+    }
+
+    fn append_pinned(&self, record: &EventRecord) -> Result<(), StorageError> {
+        let directory = self.recording_dir(record.event.recording_id());
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -200,7 +219,14 @@ impl RecordingStore {
             return Err(StorageError::MissingRecording(recording_id));
         }
         let contents = std::fs::read_to_string(path)?;
-        let manifest: RecordingManifest = facet_json::from_str(&contents)
+        Self::parse_manifest(recording_id, &contents)
+    }
+
+    pub(crate) fn parse_manifest(
+        recording_id: RecordingId,
+        contents: &str,
+    ) -> Result<Recording, StorageError> {
+        let manifest: RecordingManifest = facet_json::from_str(contents)
             .map_err(|error| StorageError::Json(error.to_string()))?;
         if manifest.schema_version != EVENT_SCHEMA_VERSION {
             return Err(StorageError::UnsupportedManifestSchema {
@@ -219,7 +245,6 @@ impl RecordingStore {
 
     fn write_manifest(&self, recording: &Recording) -> Result<(), StorageError> {
         let directory = self.recording_dir(recording.id);
-        std::fs::create_dir_all(&directory)?;
         let manifest = RecordingManifest {
             schema_version: EVENT_SCHEMA_VERSION,
             recording: recording.clone(),

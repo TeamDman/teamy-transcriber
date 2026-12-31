@@ -180,6 +180,9 @@ fn play_file(path: &Path, progress: &Arc<PlaybackProgress>, stop: &Arc<AtomicBoo
     use cpal::traits::HostTrait;
     use cpal::traits::StreamTrait;
 
+    // Hold a shared journal lease through playback. A prune in this or
+    // another process must skip this recording until playback stops.
+    let _lease = crate::recording_prune::playback_lease(path)?;
     let decoded = decode_wav(path)?;
     let host = cpal::default_host();
     let device = host

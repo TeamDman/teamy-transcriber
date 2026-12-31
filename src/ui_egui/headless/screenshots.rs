@@ -292,6 +292,7 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
             ("live", PageKind::Live),
             ("appendix", PageKind::Live),
             ("history", PageKind::History),
+            ("prune", PageKind::Recordings),
             ("session", PageKind::History),
         ] {
             if label == "session" {
@@ -332,6 +333,8 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
                             hotkey_fixture(ui, &mut hotkeys);
                         } else if page == PageKind::EventLog {
                             event_log::show(ui, &mut events, &buffer);
+                        } else if page == PageKind::Recordings {
+                            crate::ui_egui::views::recordings::prune_fixture(ui);
                         } else if page == PageKind::History {
                             browser.show(ui, &mut controls, None);
                         } else {

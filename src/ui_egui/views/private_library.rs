@@ -212,7 +212,7 @@ impl PrivateLibrary {
                 self.journal = None;
             }
         }
-        recordings::show_without_clear(ui, &mut self.audio, &private, player);
+        recordings::show_without_clear(ui, &mut self.audio, home, player);
         true
     }
 }

@@ -1573,7 +1573,9 @@ fn pipeline_with_setup<T>(
                         draining,
                     },
                 )?;
-                if !options.keep_recording {
+                if options.keep_recording {
+                    crate::recording_cleanup::acknowledge(store,id)?;
+                } else {
                     crate::recording_cleanup::remove_completed_capture(store, id).wrap_err_with(|| {
                         format!("output was emitted but cleanup of recording {id} failed; the recording was retained")
                     })?;
@@ -1909,6 +1911,11 @@ impl WindowRecorder<'_> {
         let rate = self
             .rate
             .ok_or_else(|| eyre::eyre!("missing capture sample rate"))?;
+        if matches!(self.source, LiveAudioSource::Microphone)
+            && crate::recording_cleanup::empty_mic_fragment(&samples, rate)
+        {
+            return Ok(());
+        }
         let sample_count = samples.len();
         let (peak, _) = telemetry::level_stats(&samples);
         let peak_dbfs = telemetry::amplitude_to_dbfs(peak);
@@ -1956,6 +1963,7 @@ impl WindowRecorder<'_> {
                 writer.write_sample(sample)?;
             }
             writer.finalize()?;
+            crate::recording_cleanup::mark_pending(self.store, id)?;
             self.store
                 .apply_command(&mut state, Command::CompleteRecording { recording_id: id })?;
             Ok(())
@@ -2213,6 +2221,46 @@ mod tests {
         assert!(error.to_string().contains("broken stdout"));
         assert!(joined.load(Ordering::Relaxed));
         assert_eq!(store.list_recordings().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn tiny_silent_mic_tails_are_skipped_but_one_quiet_sample_survives() -> Result<()> {
+        let fixture = Fixture::new();
+        let store = RecordingStore::new(&fixture.0);
+        let first = Utc::now();
+        let mut saved = Vec::new();
+        CancellationToken::new().with_scope(|cancellation| {
+            pipeline(
+                &store,
+                &pipeline_options(true),
+                None,
+                true,
+                &cancellation,
+                vec![CaptureInput::new(LiveAudioSource::Microphone, |_, sink| {
+                    sink(&[0.0; 10], 1000, first)?;
+                    sink(&[0.0; 110], 1000, first + TimeDelta::seconds(1))?;
+                    sink(&[0.0; 121], 1000, first + TimeDelta::seconds(2))?;
+                    let mut quiet = [0.0; 10];
+                    quiet[9] = 0.000_001;
+                    sink(&quiet, 1000, first + TimeDelta::seconds(3))
+                })],
+                |window, _| {
+                    assert!(
+                        store
+                            .recording_dir(window.id)
+                            .join(".capture-pending")
+                            .exists()
+                    );
+                    saved.push((window.id, window.duration_ms));
+                    Ok(())
+                },
+            )
+        })?;
+        assert_eq!(saved.iter().map(|x| x.1).collect::<Vec<_>>(), [121, 10]);
+        for (id, _) in saved {
+            assert!(!store.recording_dir(id).join(".capture-pending").exists());
+        }
+        Ok(())
     }
 
     #[test]

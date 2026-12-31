@@ -2,9 +2,11 @@
 
 use super::format_count;
 use super::playback_controls;
+use super::prune_panel::PrunePanel;
 use super::slot_rtl;
 use crate::domain::RecordingId;
 use crate::paths::AppHome;
+use crate::recording_prune::Library;
 use crate::storage::RecordingStore;
 use crate::ui_egui::audio_player::AudioPlayer;
 use crate::ui_egui::theme::StudioTheme;
@@ -106,6 +108,7 @@ pub struct RecordingsViewState {
     scan_cancel: Option<Arc<AtomicBool>>,
     pending_scan: Option<Receiver<ScanEvent>>,
     pending_delete: Option<Receiver<DeleteEvent>>,
+    prune: Option<PrunePanel>,
 }
 
 impl Drop for RecordingsViewState {
@@ -177,7 +180,8 @@ impl RecordingsViewState {
         };
         let mut changed = false;
         let mut keep_receiver = true;
-        loop {
+        // Leave time for input even when thousands of scan results are waiting.
+        for _ in 0..8 {
             match receiver.try_recv() {
                 Ok(event) => {
                     changed = true;
@@ -339,6 +343,11 @@ impl RecordingsViewState {
     }
 }
 
+pub(crate) fn prune_fixture(ui: &mut Ui) {
+    let mut panel = PrunePanel::fixture();
+    let _ = panel.show(ui, &AppHome(PathBuf::new()), Library::Regular, false);
+}
+
 /// Render the recordings view.
 pub fn show(
     ui: &mut Ui,
@@ -346,7 +355,7 @@ pub fn show(
     app_home: &AppHome,
     player: &mut AudioPlayer,
 ) {
-    render(ui, state, app_home, player, true);
+    render(ui, state, app_home, player, Library::Regular);
 }
 
 pub(super) fn show_without_clear(
@@ -355,15 +364,29 @@ pub(super) fn show_without_clear(
     app_home: &AppHome,
     player: &mut AudioPlayer,
 ) {
-    render(ui, state, app_home, player, false);
+    render(ui, state, app_home, player, Library::Private);
 }
 fn render(
     ui: &mut Ui,
     state: &mut RecordingsViewState,
-    app_home: &AppHome,
+    root: &AppHome,
     player: &mut AudioPlayer,
-    allow_clear: bool,
+    scope: Library,
 ) {
+    let home;
+    let app_home = if scope == Library::Private {
+        home = AppHome(root.join("private"));
+        &home
+    } else {
+        root
+    };
+    if let Some(panel) = &mut state.prune {
+        if panel.show(ui, root, scope, player.is_playing()) {
+            state.prune = None;
+            state.refresh(app_home);
+        }
+        return;
+    }
     let colors = StudioTheme::for_ui(ui);
     state.poll_scan();
     state.poll_delete(app_home);
@@ -373,7 +396,7 @@ fn render(
     if state.is_scanning() || state.is_deleting() {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
-    show_toolbar(ui, state, app_home, allow_clear);
+    show_toolbar(ui, state, app_home, scope == Library::Regular);
     show_clear_confirmation(ui, state, app_home, player);
     if let Some(error) = &state.error {
         ui.add_space(4.0);
@@ -472,6 +495,7 @@ fn show_toolbar(
             }
         }
         ui.with_layout(slot_rtl(), |ui| {
+            offer_prune(ui, state, allow_clear);
             if !allow_clear {
                 return;
             }
@@ -493,6 +517,26 @@ fn show_toolbar(
             }
         });
     });
+}
+
+fn offer_prune(ui: &mut Ui, state: &mut RecordingsViewState, allow_clear: bool) {
+    let deleting = state.is_deleting();
+    let label = if allow_clear {
+        "Prune..."
+    } else {
+        "Prune private..."
+    };
+    if ui
+        .add_enabled(
+            !deleting && !matches!(state.activity, RecordingsActivity::ConfirmingClear),
+            Button::new(label),
+        )
+        .on_hover_text("Preview very short recordings and optionally move them to quarantine")
+        .clicked()
+    {
+        state.cancel_scan();
+        state.prune = Some(PrunePanel::default());
+    }
 }
 
 fn show_clear_confirmation(
@@ -881,7 +925,7 @@ fn format_modified(modified: Option<SystemTime>) -> String {
     )
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(super) fn format_bytes(bytes: u64) -> String {
     #[expect(
         clippy::cast_precision_loss,
         reason = "file sizes are displayed with one decimal place"
@@ -1004,6 +1048,65 @@ mod tests {
         assert_eq!(view.scanned_dirs, 3);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_large_library_is_consumed_in_bounded_frames() {
+        // Exercise the reported list size entirely in memory.
+        let total = 61_578_usize;
+        let mut view = RecordingsViewState::default();
+        let (tx, rx) = mpsc::channel();
+        view.pending_scan = Some(rx);
+        view.activity = RecordingsActivity::Scanning;
+        let generation = view.generation;
+        tx.send(ScanEvent::TotalDiscovered {
+            generation,
+            total_dirs: total,
+        })
+        .unwrap();
+        for start in (0..total).step_by(SCAN_BATCH_SIZE) {
+            let end = (start + SCAN_BATCH_SIZE).min(total);
+            let entries = (start..end)
+                .map(|index| RecordingEntry {
+                    id: RecordingId::new(),
+                    path: PathBuf::from(format!("generated/{index:05}/source/microphone.wav")),
+                    modified: Some(
+                        SystemTime::UNIX_EPOCH
+                            + Duration::from_millis(u64::try_from(index).unwrap()),
+                    ),
+                    size_bytes: 1988,
+                    duration_secs: 0.01,
+                })
+                .collect();
+            tx.send(ScanEvent::Batch {
+                generation,
+                entries,
+                skipped_incomplete: 0,
+                scanned_dirs: end,
+            })
+            .unwrap();
+        }
+        tx.send(ScanEvent::Finished {
+            generation,
+            error: None,
+        })
+        .unwrap();
+        let mut frames = 0;
+        while view.is_scanning() {
+            let prior = view.scanned_dirs;
+            assert!(view.poll_scan());
+            assert!(view.scanned_dirs - prior <= 8 * SCAN_BATCH_SIZE);
+            frames += 1;
+        }
+        assert!(frames >= total.div_ceil(8 * SCAN_BATCH_SIZE));
+        assert_eq!(view.entries.len(), total);
+        assert_eq!(view.total_dirs, total);
+        assert_eq!(view.scanned_dirs, total);
+        assert!(
+            view.entries
+                .windows(2)
+                .all(|p| p[0].modified >= p[1].modified)
+        );
     }
 
     #[test]

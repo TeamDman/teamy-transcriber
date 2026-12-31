@@ -241,7 +241,7 @@ impl Command {
             Command::Model(args) => args.invoke(app_home, cache_home).await,
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),
-            Command::Recording(args) => args.invoke(app_home, cache_home).await,
+            Command::Recording(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Status(args) => args.invoke(app_home, cancellation).await,
             Command::StudioPreferences(args) => args.invoke(app_home),
             Command::Transcribe(args) => args.invoke(app_home, cache_home, cancellation),

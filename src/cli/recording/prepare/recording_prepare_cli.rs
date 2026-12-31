@@ -44,6 +44,7 @@ impl RecordingPrepareArgs {
     )]
     pub async fn invoke(self, app_home: &AppHome) -> Result<CliOutput> {
         let store = RecordingStore::new(app_home.as_ref());
+        let _pin = store.pin(self.recording_id)?;
         let recording = store
             .load_recording(self.recording_id)
             .wrap_err("failed to load recording manifest")?;

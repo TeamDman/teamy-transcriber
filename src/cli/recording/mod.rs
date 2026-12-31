@@ -4,6 +4,7 @@ pub mod create;
 pub mod export;
 pub mod list;
 pub mod prepare;
+pub mod prune;
 pub mod show;
 pub mod start;
 pub mod stop;

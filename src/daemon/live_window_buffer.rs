@@ -83,6 +83,8 @@ impl LiveWindowBuffer {
         let had_speech = self.speech_detected;
         self.speech_detected = false;
         self.quiet_since = None;
-        (had_speech || keep_silent).then_some((started_at, self.sample_rate, samples))
+        ((had_speech || keep_silent)
+            && !crate::recording_cleanup::empty_mic_fragment(&samples, self.sample_rate))
+        .then_some((started_at, self.sample_rate, samples))
     }
 }

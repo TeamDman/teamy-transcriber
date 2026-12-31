@@ -12,6 +12,26 @@ use eyre::Result;
 use eyre::ensure;
 use std::path::Path;
 
+/// Discard only very short, exactly zero ADC buffers. Never use peak
+/// thresholds or duration alone to discard a final or interrupted thought.
+pub(crate) fn empty_mic_fragment(samples: &[f32], rate: u32) -> bool {
+    rate > 0
+        && samples.len() as u128 * 1000 <= u128::from(rate) * 120
+        && samples.iter().all(|sample| *sample == 0.0)
+}
+
+// Saved is a durable audio state, not a processing acknowledgement. A
+// crash, failed consumer or full queue deliberately leaves this marker.
+pub(crate) fn mark_pending(store: &RecordingStore, id: RecordingId) -> Result<()> {
+    std::fs::File::create_new(store.recording_dir(id).join(".capture-pending"))?;
+    Ok(())
+}
+
+pub(crate) fn acknowledge(store: &RecordingStore, id: RecordingId) -> Result<()> {
+    std::fs::remove_file(store.recording_dir(id).join(".capture-pending"))?;
+    Ok(())
+}
+
 pub(crate) fn is_completed_capture(store: &RecordingStore, recording: &Recording) -> bool {
     if !matches!(
         recording.source.kind,
