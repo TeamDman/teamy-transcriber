@@ -99,10 +99,21 @@ fn disk_full_keeps_pcm_and_completed_streams_until_flush_without_redecode() -> R
         "source-create",
         "source-write",
         "source-finalize",
+        "source-events",
+        "source-manifest",
+        "source-marker",
+        "source-sync",
+        "source-events-sync",
+        "source-manifest-sync",
+        "source-marker-sync",
         "normalize",
+        "normalize-sync",
         "phones.json",
+        "phones-sync",
         "lifecycle-append",
+        "lifecycle-sync",
         "manifest",
+        "manifest-sync",
     ] {
         let root = tempfile::tempdir()?;
         let plan = plan(root.path());
@@ -123,6 +134,34 @@ fn disk_full_keeps_pcm_and_completed_streams_until_flush_without_redecode() -> R
         assert_eq!(item.phonemes, StreamState::Ready);
         assert!(item.can_flush && !item.can_retry);
         assert_eq!(item.source_saved, !stage.starts_with("source-"), "{stage}");
+        if stage.starts_with("source-") {
+            assert!(!row.store.recording_dir(row.id).try_exists()?, "{stage}");
+        } else {
+            let dir = row.store.recording_dir(row.id);
+            let events = fs::read_to_string(row.store.events_path(row.id))?;
+            let manifest = fs::read_to_string(row.store.manifest_path(row.id))?;
+            let log_ready = !stage.starts_with("lifecycle");
+            assert_eq!(
+                events.lines().count(),
+                if log_ready { 6 } else { 3 },
+                "{stage}"
+            );
+            assert_eq!(
+                manifest.contains("synthetic-words"),
+                log_ready && !stage.starts_with("manifest"),
+                "{stage}"
+            );
+            assert_eq!(
+                dir.join("audio/normalized-16khz-mono.wav").try_exists()?,
+                !stage.starts_with("normalize"),
+                "{stage}"
+            );
+            assert_eq!(
+                dir.join("phones.json").try_exists()?,
+                !stage.starts_with("phones"),
+                "{stage}"
+            );
+        }
         assert!(row.diagnostic().unwrap().contains("112"), "{stage}");
         assert!(!facet_json::to_string(&before)?.contains("synthetic-words"));
         assert_eq!(row.pcm()?.len(), 8_000);
@@ -138,6 +177,10 @@ fn disk_full_keeps_pcm_and_completed_streams_until_flush_without_redecode() -> R
             lock(&row.results).phones.as_ref().unwrap()
         ));
         check_once(&row, "synthetic-words")?;
+        assert_eq!(
+            fs::read_to_string(row.store.recording_dir(row.id).join("phones.json"))?,
+            facet_json::to_string_pretty(phones.as_ref())?
+        );
     }
     Ok(())
 }
@@ -666,6 +709,32 @@ fn reject_linked_changed_or_incomplete_sources_without_replacing_data() -> Resul
         .unwrap_err();
     Ok(())
 }
+#[test]
+fn early_checkpoint_is_revalidated_after_the_inference_gap() -> Result<()> {
+    for target in ["source/microphone.wav", "events.ndjson", "manifest.json"] {
+        let tmp = tempfile::tempdir()?;
+        let plan = plan(tmp.path());
+        let row = accept(&plan)?;
+        row.save_source();
+        assert!(row.source_saved());
+        let dir = row.store.recording_dir(row.id);
+        let path = dir.join(target);
+        let original = fs::read(&path)?;
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(&path, &changed)?;
+        row.complete(synthetic_result("verify-after-inference"));
+        assert!(!row.saved());
+        assert!(plan.queue.flush(None)?.unsaved());
+        assert_eq!(fs::read(&path)?, changed);
+        assert!(!dir.join("phones.json").try_exists()?);
+        fs::write(&path, original)?;
+        assert!(!plan.queue.flush(None)?.unsaved());
+        check_once(&row, "verify-after-inference")?;
+    }
+    Ok(())
+}
+
 #[test]
 fn flush_one_respects_order_and_does_not_publish_later_rows() -> Result<()> {
     let root = tempfile::tempdir()?;

@@ -173,7 +173,13 @@ impl RecordingStore {
         }
 
         let file = File::open(events_path)?;
-        let reader = BufReader::new(file);
+        Self::replay(recording_id, BufReader::new(file))
+    }
+
+    pub(crate) fn replay(
+        recording_id: RecordingId,
+        reader: impl BufRead,
+    ) -> Result<AppState, StorageError> {
         let mut records = Vec::new();
         for (line_number, line) in reader.lines().enumerate() {
             let line = line?;

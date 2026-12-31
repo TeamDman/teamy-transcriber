@@ -44,7 +44,7 @@ impl WindowWords {
             last = clip.range.end_us;
         }
         ensure!(
-            facet_json::to_string(self)?.len() <= 256 * 1024,
+            crate::json_budget::fits(self, 256 * 1024)?,
             "word result exceeds the live window budget"
         );
         Ok(())

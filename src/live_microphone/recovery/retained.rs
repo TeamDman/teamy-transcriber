@@ -259,8 +259,7 @@ impl CaptureReceipt {
                     "retry-phonemes"
                 })?;
                 let body = facet_json::to_string_pretty(&artifact)?;
-                disk::publish(&name, body.as_bytes(), false)?;
-                *done = Some(Sha256::digest(body.as_bytes()).into());
+                *done = Some(disk::publish_new(&name, body.as_bytes())?);
                 Ok(())
             })();
             if let Err(e) = outcome {

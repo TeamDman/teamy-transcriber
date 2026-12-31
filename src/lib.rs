@@ -21,6 +21,7 @@ mod dot_share_request;
 mod elapsed_duration;
 pub mod gui;
 mod history;
+mod json_budget;
 pub mod live_microphone;
 pub mod logging_init;
 pub mod media;

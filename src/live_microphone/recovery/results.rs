@@ -5,6 +5,42 @@ use eyre::Result;
 use eyre::ensure;
 use std::sync::Arc;
 
+const MAX_PHONE_CHUNKS: usize = 128;
+const MAX_PHONE_BYTES: usize = 128 * 1024;
+
+/// Each input byte needs at most six bytes when escaped. The fixed allowance
+/// covers the four field names, two 20-digit u64s, separators and delimiters.
+/// Keep the destructure exhaustive if the serialized shape ever changes.
+fn phone_budget(chunks: &[PhoneChunk]) -> Result<bool> {
+    if chunks.len() > MAX_PHONE_CHUNKS {
+        return Ok(false);
+    }
+    let mut upper = 2usize; // outer []
+    for PhoneChunk {
+        start_ms: _start,
+        duration_ms: _duration,
+        phones,
+        ipa,
+    } in chunks
+    {
+        if ipa.len() > MAX_PHONE_BYTES || phones.len() > MAX_PHONE_BYTES / 3 {
+            return Ok(false);
+        }
+        upper = upper.saturating_add(128 + ipa.len() * 6);
+        for phone in phones {
+            if phone.len() > MAX_PHONE_BYTES {
+                return Ok(false);
+            }
+            upper = upper.saturating_add(3 + phone.len() * 6);
+        }
+    }
+    if upper <= MAX_PHONE_BYTES {
+        return Ok(true);
+    }
+    // Retain exact acceptance near the boundary, including non-ASCII IPA.
+    Ok(crate::json_budget::fits(chunks, MAX_PHONE_BYTES)?)
+}
+
 /// Per-stream ownership, independent of files and of each other's failure.
 /// Error strings stay in-process. IPC status contains fixed descriptions.
 #[derive(Clone, Default)]
@@ -34,7 +70,7 @@ impl Results {
     pub(crate) fn set_phones(&mut self, result: Result<Vec<PhoneChunk>>) {
         match result.and_then(|phones| {
             ensure!(
-                phones.len() <= 128 && facet_json::to_string(&phones)?.len() <= 128 * 1024,
+                phone_budget(&phones)?,
                 "phone result exceeds the live window budget"
             );
             Ok(phones)
@@ -115,5 +151,34 @@ impl Results {
 
     pub(crate) fn failed(&self) -> bool {
         self.word_error.is_some() || self.phone_error.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_limits_match_exact_json_for_escaped_utf8_and_count_boundaries() -> Result<()> {
+        let chunk = PhoneChunk {
+            start_ms: u64::MAX,
+            duration_ms: u64::MAX,
+            phones: vec!["ɪ".into(), "\"quoted\"".into(), "\n".into(), "\0".into()],
+            ipa: "tɛst".into(),
+        };
+        assert!(phone_budget(&vec![chunk.clone(); MAX_PHONE_CHUNKS])?);
+        assert!(!phone_budget(&vec![chunk.clone(); MAX_PHONE_CHUNKS + 1])?);
+        let mut chunks = vec![chunk];
+        let left = MAX_PHONE_BYTES - facet_json::to_string(&chunks)?.len();
+        chunks[0].ipa.push_str(&"a".repeat(left));
+        assert_eq!(facet_json::to_string(&chunks)?.len(), MAX_PHONE_BYTES);
+        assert!(phone_budget(&chunks)?);
+        chunks[0].ipa.push('a');
+        assert!(!phone_budget(&chunks)?);
+        let mut result = Results::default();
+        result.set_phones(Ok(chunks));
+        assert!(result.failed());
+        assert!(result.phones.is_none());
+        Ok(())
     }
 }

@@ -22,9 +22,12 @@ pub(crate) fn empty_mic_fragment(samples: &[f32], rate: u32) -> bool {
 
 // Saved is a durable audio state, not a processing acknowledgement. A
 // crash, failed consumer or full queue deliberately leaves this marker.
-pub(crate) fn mark_pending(store: &RecordingStore, id: RecordingId) -> Result<()> {
-    std::fs::File::create_new(store.recording_dir(id).join(".capture-pending"))?;
-    Ok(())
+// Caller syncs this handle with the other staged files before publication.
+pub(crate) fn mark_pending(
+    store: &RecordingStore,
+    id: RecordingId,
+) -> std::io::Result<std::fs::File> {
+    std::fs::File::create_new(store.recording_dir(id).join(".capture-pending"))
 }
 
 pub(crate) fn acknowledge(store: &RecordingStore, id: RecordingId) -> Result<()> {

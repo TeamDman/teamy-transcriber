@@ -2,6 +2,8 @@
 //! Publish the source, original three events and pending marker together. Later
 //! a complete lifecycle suffix replaces the log atomically, then its manifest.
 //! A retry after a manifest failure replays the new log without appending again.
+mod sidecar;
+mod wav;
 use super::CaptureReceipt;
 use super::Fault;
 use super::PendingCapture;
@@ -26,22 +28,11 @@ use eyre::ensure;
 use eyre::eyre;
 use sha2::Digest;
 use sha2::Sha256;
+pub(super) use sidecar::publish_new;
 use std::fs;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
-
-pub(super) fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(|| eyre!("missing parent"))?)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    if replace {
-        tmp.persist(path)?;
-    } else {
-        tmp.persist_noclobber(path)?;
-    }
-    Ok(())
-}
 
 pub(super) fn digest(path: &Path) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
@@ -78,6 +69,20 @@ fn check_dir(root: &Path, path: &Path, suffix: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep the original handle for the publication barrier.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<fs::File> {
+    let mut file = fs::File::create_new(path)?;
+    file.write_all(bytes)?;
+    Ok(file)
+}
+
+fn append_event(state: &mut AppState, events: &mut Vec<u8>, command: Command) -> Result<()> {
+    let event = state.execute(command)?;
+    facet_json::to_writer_std(&mut *events, &event)?;
+    events.push(b'\n');
+    Ok(())
+}
+
 pub(in crate::live_microphone) fn stage_source(
     store: &RecordingStore,
     id: RecordingId,
@@ -104,54 +109,60 @@ pub(in crate::live_microphone) fn stage_source(
         LiveAudioSource::Playback => AssetKind::PlaybackRecording,
     };
     let mut acquisition = AppState::new();
+    let mut events = Vec::new();
     let asset = SourceAsset::new(kind, dest.join(&relative))?;
-    stage.apply_command(
+    append_event(
         &mut acquisition,
+        &mut events,
         Command::CreateRecording {
             recording_id: id,
             source: asset,
         },
     )?;
-    stage.apply_command(
+    append_event(
         &mut acquisition,
+        &mut events,
         Command::StartRecording { recording_id: id },
     )?;
-    let mut file = fs::File::create_new(&path)?;
-    let mut wav = hound::WavWriter::new(
-        std::io::BufWriter::new(&mut file),
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        },
-    )?;
-    for part in samples.chunks(4096) {
-        for &sample in part {
-            wav.write_sample(sample)?;
-        }
-        fault.check("source-write")?;
-    }
-    fault.check("source-finalize")?;
-    wav.finalize()?;
-    file.sync_all()?;
-    drop(file);
-    crate::recording_cleanup::mark_pending(&stage, id)?;
-    stage.apply_command(
+    let mut source_file = fs::File::create_new(&path)?;
+    let hash = wav::write(&mut source_file, samples, rate, Some(fault))?;
+    append_event(
         &mut acquisition,
+        &mut events,
         Command::CompleteRecording { recording_id: id },
     )?;
-    for p in [
-        stage.events_path(id),
-        stage.manifest_path(id),
-        staged.join(".capture-pending"),
+
+    // Only the closed snapshot is observable after rename. Intermediate
+    // manifests caused extra writes and renames without adding durability.
+    let recording = acquisition
+        .recording(id)
+        .ok_or_else(|| eyre!("missing acquired recording"))?;
+    let manifest = RecordingStore::manifest_bytes(recording)?;
+    fault.check("source-events")?;
+    let events_file = write_new(&stage.events_path(id), &events)?;
+    fault.check("source-manifest")?;
+    let manifest_file = write_new(&stage.manifest_path(id), &manifest)?;
+    fault.check("source-marker")?;
+    let marker = crate::recording_cleanup::mark_pending(&stage, id)?;
+    // Submit every write before waiting for durable storage. Never publish
+    // a partial checkpoint, even if the last of the four flushes fails.
+    for (file, point) in [
+        (source_file, "source-sync"),
+        (events_file, "source-events-sync"),
+        (manifest_file, "source-manifest-sync"),
+        (marker, "source-marker-sync"),
     ] {
-        fs::File::options().write(true).open(p)?.sync_all()?;
+        fault.check(point)?;
+        file.sync_all()?;
+    }
+    // Preserve the final single-link and type checks on the staged paths.
+    for file in [path, stage.events_path(id), stage.manifest_path(id)] {
+        checked_file(&file, 32 * 1024 * 1024)?;
     }
     let hashes = [
-        digest(&path)?,
-        digest(&stage.events_path(id))?,
-        digest(&stage.manifest_path(id))?,
+        hash,
+        Sha256::digest(&events).into(),
+        Sha256::digest(&manifest).into(),
     ];
     ensure!(!dest.try_exists()?, "capture ID already in use");
     fs::rename(staged, dest)?;
@@ -178,7 +189,7 @@ impl CaptureReceipt {
         Ok(())
     }
 
-    fn validate(&mut self, row: &PendingCapture) -> Result<()> {
+    fn validate(&mut self, row: &PendingCapture) -> Result<Vec<u8>> {
         self.source = false;
         let dir = row.store.recording_dir(row.id);
         check_dir(
@@ -194,8 +205,14 @@ impl CaptureReceipt {
             "pending recording audio changed. No files were replaced"
         );
         self.source = true;
+        // A different worker may have staged the audio during inference.
+        // Always revalidate, and reuse exactly these verified event bytes for replay.
+        let mut events = Vec::new();
+        checked_file(&row.store.events_path(row.id), 32 * 1024 * 1024)?
+            .take(32 * 1024 * 1024 + 1)
+            .read_to_end(&mut events)?;
         ensure!(
-            Some(digest(&row.store.events_path(row.id))?) == self.events_hash
+            Some(Sha256::digest(&events).into()) == self.events_hash
                 && Some(digest(&row.store.manifest_path(row.id))?)
                     == self.manifest.or(self.initial_manifest),
             "pending capture receipts changed. No files were replaced"
@@ -211,7 +228,7 @@ impl CaptureReceipt {
                 &mut self.normalized,
             )?;
         }
-        Ok(())
+        Ok(events)
     }
 
     pub(super) fn save(
@@ -241,50 +258,8 @@ impl CaptureReceipt {
         let id = row.id;
         let dir = store.recording_dir(id);
         let pin = store.pin(id)?;
-        self.validate(row)?;
-        let mut errors = Vec::new();
-        // A phone output, a prepared WAV and the word event log are separate
-        // effects. ENOSPC on one must not discard a successful sibling.
-        if let Some(phones) = &results.phones
-            && self.phones.is_none()
-        {
-            let outcome = (|| -> Result<()> {
-                row.fault.check("phones.json")?;
-                let body = facet_json::to_string_pretty(phones.as_ref())?;
-                publish(&dir.join("phones.json"), body.as_bytes(), false)?;
-                self.phones = Some(Sha256::digest(body.as_bytes()).into());
-                Ok(())
-            })();
-            if let Err(e) = outcome {
-                errors.push(format!("phones.json: {e:#}"));
-            }
-        }
-        if (row.words || row.phones) && self.normalized.is_none() {
-            let outcome = (|| -> Result<()> {
-                row.fault.check("normalize")?;
-                let audio = dir.join("audio");
-                fs::create_dir_all(&audio)?;
-                check_dir(&dir, &audio, Path::new("audio"))?;
-                let path = audio.join("normalized-16khz-mono.wav");
-                let tmp = tempfile::NamedTempFile::new_in(&audio)?;
-                crate::media::write_normalized_wav(tmp.path(), &row.pcm()?)?;
-                tmp.as_file().sync_all()?;
-                let hash = digest(tmp.path())?;
-                tmp.persist_noclobber(&path)?;
-                self.normalized = Some(hash);
-                Ok(())
-            })();
-            if let Err(e) = outcome {
-                errors.push(format!("normalized WAV: {e:#}"));
-            }
-        }
-        if let Some(words) = &results.words
-            && self.manifest.is_none()
-            && let Err(e) = self.lifecycle(row, words)
-        {
-            errors.push(format!("clip lifecycle: {e:#}"));
-        }
-        ensure!(errors.is_empty(), "{}", errors.join(" / "));
+        let events = self.validate(row)?;
+        self.save_outputs(&dir, row, results, events)?;
         self.issue = None;
         if !results.failed() && journal_done {
             if row.keep_source() {
@@ -298,76 +273,57 @@ impl CaptureReceipt {
         Ok(())
     }
 
-    fn lifecycle(&mut self, row: &PendingCapture, words: &WindowWords) -> Result<()> {
+    fn word_snapshot(
+        &self,
+        row: &PendingCapture,
+        words: &WindowWords,
+        mut bytes: Vec<u8>,
+    ) -> Result<(Option<Vec<u8>>, AppState)> {
         let id = row.id;
-        let mut state = row.store.load_state(id)?;
-        if !self.word_events {
-            let path = row.store.events_path(id);
-            let mut bytes = fs::read(&path)?;
-            let plan = ClipPlan {
-                duration_us: words.duration_us,
-                kind: words.plan.clone(),
-                clips: words
-                    .clips
-                    .iter()
-                    .map(|clip| PlannedClip {
-                        id: ClipId::new(),
-                        source_range: clip.range,
-                    })
-                    .collect(),
-            };
-            let mut append = |cmd| -> Result<()> {
-                bytes.extend_from_slice(facet_json::to_string(&state.execute(cmd)?)?.as_bytes());
-                bytes.push(b'\n');
-                Ok(())
-            };
-            append(Command::PlanClips {
+        let mut state = RecordingStore::replay(id, bytes.as_slice())?;
+        if self.word_events {
+            // A previous attempt already published these events.
+            return Ok((None, state));
+        }
+        let plan = ClipPlan {
+            duration_us: words.duration_us,
+            kind: words.plan.clone(),
+            clips: words
+                .clips
+                .iter()
+                .map(|clip| PlannedClip {
+                    id: ClipId::new(),
+                    source_range: clip.range,
+                })
+                .collect(),
+        };
+        let mut append = |cmd| append_event(&mut state, &mut bytes, cmd);
+        append(Command::PlanClips {
+            recording_id: id,
+            plan: plan.clone(),
+        })?;
+        for (planned, result) in plan.clips.iter().zip(&words.clips) {
+            let clip_id = planned.id;
+            append(Command::BeginTranscription {
                 recording_id: id,
-                plan: plan.clone(),
+                clip_id,
             })?;
-            for (planned, result) in plan.clips.iter().zip(&words.clips) {
-                let clip_id = planned.id;
-                append(Command::BeginTranscription {
+            if result.text.trim().is_empty() {
+                append(Command::CompleteWithoutSpeech {
                     recording_id: id,
                     clip_id,
+                    recognition: result.recognition.clone(),
                 })?;
-                if result.text.trim().is_empty() {
-                    append(Command::CompleteWithoutSpeech {
-                        recording_id: id,
-                        clip_id,
-                        recognition: result.recognition.clone(),
-                    })?;
-                } else {
-                    append(Command::CommitRecognition {
-                        recording_id: id,
-                        clip_id,
-                        transcript_id: TranscriptId::new(),
-                        text: result.text.clone(),
-                        recognition: result.recognition.clone(),
-                    })?;
-                }
+            } else {
+                append(Command::CommitRecognition {
+                    recording_id: id,
+                    clip_id,
+                    transcript_id: TranscriptId::new(),
+                    text: result.text.clone(),
+                    recognition: result.recognition.clone(),
+                })?;
             }
-            row.fault.check("lifecycle-append")?;
-            ensure!(
-                Some(digest(&path)?) == self.events_hash,
-                "capture journal was edited"
-            );
-            publish(&path, &bytes, true)?;
-            self.events_hash = Some(Sha256::digest(&bytes).into());
-            self.word_events = true;
         }
-        row.fault.check("manifest")?;
-        let recording = state
-            .recording(id)
-            .ok_or_else(|| eyre!("missing live recording"))?;
-        let path = row.store.manifest_path(id);
-        ensure!(
-            Some(digest(&path)?) == self.initial_manifest,
-            "capture manifest changed"
-        );
-        let body = RecordingStore::manifest_bytes(recording)?;
-        publish(&path, &body, true)?;
-        self.manifest = Some(Sha256::digest(&body).into());
-        Ok(())
+        Ok((Some(bytes), state))
     }
 }

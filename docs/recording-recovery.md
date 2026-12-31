@@ -72,3 +72,28 @@ cargo test --locked --features dot,tinyasr-cpu --lib headless_retry_missing -- -
 For Standalone use `--features tinyasr-cpu`. The test automatically skips the Dot queue assertion in this profile. The headless check clicks **Retry missing** and **Flush all** on a synthetic recording. It lets the detailed journal succeed while the plain file advances only partway and WAV finalization fails twice. It checks that the same text stays visible, the same recognition result is reused, the outbox stays empty, and the final samples and both transcript projections match. It then exercises a separate explicit retry of the saved source. The pinned 16 kHz fixture has 92,240 samples. The check compares all of them, including the final partial buffer.
 
 An additional opt-in hardware check, `native_words_and_ipa_remain_available_when_the_only_writes_fail`, needs the same synthetic speech and prepared folders in `TEAMY_TEST_WHISPER_PACK` and `TEAMY_TEST_PHONE_PACK`. Run it only with the GPU free and the installed recorder idle. It uses the native engines on generated packets and shuts down their owner before flushing.
+### Save checkpoints and diagnostics
+
+The source writer creates the three acquisition events in memory and writes one event log and one manifest in the staging directory. It synchronizes the WAV, event log, manifest and pending marker before publishing the directory. The last successful sync is required before the directory can become visible to the library. A finalizer can run later than the writer, including after recognition or a disk failure. It verifies the source and metadata at that boundary. It replays the verified event bytes and rechecks a destination immediately before replacing that file. A changed file blocks completion instead of being overwritten.
+
+Writes to the four staging files now precede the first sync so the OS can schedule them together. The writer computes checksums from the event and manifest bytes in memory, and from the finalized WAV header and the exact little-endian PCM. Normal phoneme windows fit a conservative bound without encoding them a second time. Near the limit a counting writer checks the exact compact UTF-8 JSON size, including escapes. Word results use the same counter. No complete temporary JSON string is needed for either size check.
+
+If the transcript writer is busy, let it finish. If Studio reports a writer panic, stop capture and use **Flush all** to reconcile the pending writes. Long local errors retain the operation and the final cause with an explicit omission marker. Malformed receipts and IPC frames report the type of error and the byte offset when available, without quoting input. Recording receipts also identify the failing event line.
+
+The same save worker stages the remaining IPA, normalized WAV, event log and manifest before flushing each temporary file. It publishes a manifest only after its matching events. A failed sync leaves successful independent outputs in place. If only the manifest failed, the next flush replays the already published events instead of appending them again.
+
+### Local save timings
+
+On one Windows desktop, the pre-change release fixture (A, save code from `579b8f9`) and the revised fixture (B) ran on the same local volume in the order A B B A B A A B. Each run used generated input, one warm-up per workload and the same test function. Before and after show the median of the four per-run p50 values followed by the median of the four per-run p95 values, in milliseconds. P95 is the maximum of the 12 long-window trials in each run. Measurements include file synchronization. The finish step includes normalization, IPA and clip metadata with a synthetic recognition result. It excludes model inference and the separate transcript writer.
+
+| Step | Trials per run | Before | After | Faster median in paired runs |
+| --- | ---: | ---: | ---: | ---: |
+| Stage 0.5 s of audio at 48 kHz | 32 | 17.32 / 25.57 | 16.17 / 21.74 | 2/4 |
+| Finish the 0.5 s recording | 32 | 19.58 / 25.41 | 21.43 / 25.51 | 1/4 |
+| Stage 30 s of audio at 48 kHz | 12 | 52.90 / 65.05 | 44.57 / 52.98 | 4/4 |
+
+Long WAV staging improved in all four pairs. For short windows, the median of the finish times rose by 1.85 ms. The tests do not establish a uniform speedup. Storage timings vary with other activity. These trials used local temporary files and did not measure a cloud provider or real audio.
+
+~~~powershell
+cargo test --locked -j1 --release --features tinyasr-cpu --lib -- --test-threads=1 --ignored --nocapture measure_checkpoint_cost
+~~~
