@@ -1,4 +1,5 @@
 //! Opt-in qualification of the actual Studio producer and consumer, with a generated WAV as the only input.
+mod phones;
 mod soak;
 use super::*;
 use crate::daemon::ModelResidencySummary;

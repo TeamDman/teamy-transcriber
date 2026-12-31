@@ -32,7 +32,7 @@ Inspection checks lengths and hashes. Model loading also bounds decompression an
 
 ### Native Whisper and the small model
 
-The native runtime already accepts both dimensional layouts. Use the **multilingual** `openai/whisper-small` package with its own tokenizer, generation configuration, model configuration and weights. The small.en monolingual variant and arbitrary conversions were not qualified.
+The native CUDA backend transcribed the synthetic corpus with both dimensional layouts on an RTX 4090. The packaged CLI and the resident workflow example both ran successfully. See the [local speed, memory and error comparison](speech-qualification.md#local-whisper-comparison). Use the **multilingual** `openai/whisper-small` package with its own tokenizer, generation configuration, model configuration and weights. The small.en monolingual variant and arbitrary conversions were not qualified.
 
 | Input | small | large-v3 |
 |---|---:|---:|

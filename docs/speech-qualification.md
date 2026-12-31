@@ -81,11 +81,52 @@ The Studio test feeds 20 ms packets at real speed, padding the phrase with a sec
 
 The repeat processed the same 325.44 seconds of generated audio with 504 draft updates, 96 finalized windows, 816 words and no failed windows. The test process used 56.14 CPU seconds over 361.23 elapsed seconds (15.5% of one core), with a peak working set of 265.7 MiB. The last three 10-second working set samples were 244.7, 242.5 and 247.4 MiB. Under this load the synthetic producer itself ran as much as 2,256 ms late. The difference in tail latency reflects the whole test environment and cannot be attributed solely to the recognizer. A five-minute run does not establish an all-day memory bound.
 
+## Local Whisper comparison
+
+The same release build of `workflow_bench` ran on the Ryzen 9 5950X and an NVIDIA GeForce RTX 4090. The ordinary, technical, distractor, pause and noise files each ran three times consecutively. Each engine had a fresh process and reused its own resident model across the fifteen jobs. The processes ran one at a time. Both Whisper packages used identical Silero speech detector data (SHA-256 `19e0772ed95376955f10fe346d7df997a4406db17a81da60915b0d7c4fb05ea5`). TinyASR used its own packaged VAD.
+
+| Word recognizer | First spoken job | Warm median | All 15 jobs | Process CPU time | Peak working set | Peak sampled dedicated GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TinyASR CPU INT4 | 637 ms | 299 ms | 4.68 s | 3.72 s | 258.6 MiB | 0 MiB |
+| Whisper small CUDA | 1,676 ms | 102 ms | 3.59 s | 3.03 s | 1,370.3 MiB | 1,670.2 MiB |
+| Whisper large-v3 CUDA | 5,475 ms | 270 ms | 9.26 s | 8.95 s | 3,494.6 MiB | 7,468.2 MiB |
+
+The first speech job includes loading. The warm median uses the next eleven spoken jobs, excluding noise. These two columns measure `transcribe_ms`. The full process total includes import, preparation, final recognition, persistence, export and process startup. Windows GPU Process Memory counters for the measured PID were sampled at roughly 50 ms intervals. A zero indicates no observed dedicated allocation. Peak sampling can miss short allocations. Other builds were active, and file cache warmth and the input order can affect these timings.
+
+Each engine made **one error in 69 reference words** (1.45%) with the same score in every repetition. All three missed “Teamy.” TinyASR returned “Time,” small returned “Timmy” and large-v3 returned “Teami.” Every noise trial was classified as no speech. These few sentences do not establish equal accuracy. On this machine, small delivered the fastest warm results on this input. TinyASR had the lowest initial latency and used no observed GPU memory for words.
+
+For a repeat, set `$smallPackage` and `$largePackage` to separate prepared Whisper folders. The first command below adds the same detector as large-v3 to a fresh small test package. Skip that command if the detector is already present. Leave the original downloads untouched. Use the generated speech directory from the earlier example. Run only when no other process is using the GPU for inference or gaming.
+
+~~~powershell
+teamy-transcriber model prepare-vad --model-dir $smallPackage --source-weights (Join-Path $largePackage 'vad\silero.safetensors')
+$inputs = @('ordinary','technical','distractors','pause','noise') | ForEach-Object {
+    Join-Path $trial "speech\$_.wav"
+}
+$corpus = Join-Path $trial 'comparison.json'
+[IO.File]::WriteAllText($corpus, (ConvertTo-Json -InputObject $inputs -Compress))
+cargo build --release --locked -j1 --features tinyasr-cpu --example workflow_bench
+$bench = Join-Path $env:CARGO_TARGET_DIR 'release\examples\workflow_bench.exe'
+& $bench $model $corpus (Join-Path $trial 'int4') 3 resident tinyasr
+& $bench $smallPackage $corpus (Join-Path $trial 'small') 3 resident whisper
+& $bench $largePackage $corpus (Join-Path $trial 'large-v3') 3 resident whisper
+~~~
+
 ## What this comparison cannot establish
 
 A few generated sentences from a single local voice do not predict performance for an individual, accented speech or uncontrolled background conversation. In the [pinned upstream benchmark](https://github.com/dkaraush/tinyasr/blob/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/benchmark.html) ([interactive table](https://dkaraush.github.io/tinyasr/benchmark.html)) the reported English word error rates for TinyASR versus Whisper Large v3 are 7.77% versus 4.09% on FLEURS and 13.48% versus 8.50% on Common Voice 17 (400 items per model and dataset). Those are published test results, separate from the synthetic cases above. The Windows configuration, GPU scheduling, language mix and model versions can change the trade-off.
 
-The CUDA phone model is independent of both word engines. In the tested PhoneticXeus package at `3a8d860fa68f8936ceb4196651221215bab9dae4`, 761 F32 tensors total 574,999,596 scalars across 39 retained upload arenas. A separate positional convolution buffer adds 8,388,608 scalars. Those model buffers account for 2,333,552,816 bytes (2,225.45 MiB). This calculation uses the safetensors header and native allocation layout. Extra workspaces, runtime allocations and driver overhead are outside that figure. `daemon status` reports `phone_device_bytes` from the native model's device-allocation counter once the phone model is resident. For a process-level comparison, measure the same idle host before and after explicitly enabling phones with the word engine held fixed. Do not attribute a busy desktop's total VRAM to one model.
+## Phonemes with CPU words
+
+The CUDA phone model is independent of both word engines. A real Studio pipeline test used the pinned ordinary synthetic WAV as input. Both finalized windows produced words and phonemes for their own recording IDs. The resident status showed TinyASR and PhoneticXeus with Whisper unloaded. Explicit unload cleared both the model and its device byte count.
+
+The tested PhoneticXeus package at `3a8d860fa68f8936ceb4196651221215bab9dae4` has 761 F32 tensors totaling 574,999,596 scalars across 39 retained upload arenas. A positional convolution buffer adds 8,388,608 scalars. The native resident counter measured exactly **2,333,552,816 bytes (2,225.45 MiB)** in these model buffers. `daemon status` exposes that count as `phone_device_bytes`. Windows reported a process peak of **2,652.2 MiB** of dedicated GPU memory in the combined test and **2,676.2 MiB** for the standalone `phones` command. These process measurements include overhead and temporary workspace. The combined test used the Rust test profile, and the individual CLI measurement used the release build.
+
+To reproduce the combined check with the same generated WAV and CPU package variables as above, point `$phonePackage` to the prepared PhoneticXeus folder. This test uses CUDA and must be requested explicitly.
+
+~~~powershell
+$env:TEAMY_TEST_PHONE_PACK = $phonePackage
+cargo test --locked -j1 --features tinyasr-cpu --lib -- --ignored --nocapture --test-threads=1 --exact live_microphone::synthetic_cpu::phones::tinyasr_and_cuda_phones_share_only_finalized_audio
+~~~
 
 ## Future opt-in experiments
 
