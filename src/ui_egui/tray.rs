@@ -8,6 +8,7 @@ use std::sync::mpsc::Receiver;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
     ShowWindow,
+    OpenTranscriptFolder,
     Exit,
 }
 
@@ -181,6 +182,7 @@ mod platform {
     const CMD_EXIT: usize = 0x5101;
     const CMD_SHOW_LOGS: usize = 0x5102;
     const CMD_HIDE_LOGS: usize = 0x5103;
+    const CMD_OPEN_TRANSCRIPTS: usize = 0x5104;
 
     pub(super) struct Win32Tray {
         hwnd_bits: isize,
@@ -457,6 +459,15 @@ mod platform {
                 w!("Show Teamy Transcriber"),
             )
         };
+        // SAFETY: The label is static and the popup is owned until DestroyMenu below.
+        let _ = unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_TRANSCRIPTS,
+                w!("Open transcripts directory"),
+            )
+        };
         // SAFETY: Appending menu separator to the valid popup menu handle.
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
         // SAFETY: Appending static menu string to the valid popup menu handle.
@@ -503,12 +514,25 @@ mod platform {
             return;
         };
         with_state(hwnd, |state| match cmd {
-            CMD_SHOW_WINDOW => state.emit(TrayCommand::ShowWindow),
             CMD_SHOW_LOGS => state.show_logs(),
             CMD_HIDE_LOGS => state.hide_logs(),
-            CMD_EXIT => state.emit(TrayCommand::Exit),
-            _ => {}
+            id => {
+                if let Some(command) = menu_command(id) {
+                    state.emit(command);
+                }
+            }
         });
+    }
+
+    // Only ShowWindow should restore Studio. Resolve the folder on the
+    // application thread so a settings change never leaves a stale tray path.
+    const fn menu_command(id: usize) -> Option<TrayCommand> {
+        match id {
+            CMD_SHOW_WINDOW => Some(TrayCommand::ShowWindow),
+            CMD_OPEN_TRANSCRIPTS => Some(TrayCommand::OpenTranscriptFolder),
+            CMD_EXIT => Some(TrayCommand::Exit),
+            _ => None,
+        }
     }
 
     fn with_state(hwnd: HWND, f: impl FnOnce(&mut TrayState)) {
@@ -598,6 +622,19 @@ mod platform {
                     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tray_folder_command_is_distinct_from_show_exit_and_console_controls() {
+        assert_eq!(
+            menu_command(CMD_OPEN_TRANSCRIPTS),
+            Some(TrayCommand::OpenTranscriptFolder)
+        );
+        assert_eq!(menu_command(CMD_SHOW_WINDOW), Some(TrayCommand::ShowWindow));
+        assert_eq!(menu_command(CMD_EXIT), Some(TrayCommand::Exit));
+        for id in [0, CMD_SHOW_LOGS, CMD_HIDE_LOGS] {
+            assert_eq!(menu_command(id), None);
         }
     }
 }

@@ -822,6 +822,9 @@ impl StudioApp {
                 TrayCommand::ShowWindow => {
                     self.show_window(ctx);
                 }
+                TrayCommand::OpenTranscriptFolder => {
+                    self.execute_command(StudioCommand::OpenTranscriptFolder, ctx);
+                }
                 TrayCommand::Exit => {
                     self.force_exit = true;
                     self.session.stop();

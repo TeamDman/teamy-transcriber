@@ -96,6 +96,7 @@ const CMD_TOGGLE_HOTKEY: usize = 0x5002;
 const CMD_EXIT: usize = 0x5003;
 const CMD_SHOW_LOGS: usize = 0x5004;
 const CMD_HIDE_LOGS: usize = 0x5005;
+const CMD_OPEN_TRANSCRIPTS: usize = 0x5006;
 
 #[derive(Debug)]
 pub(crate) struct TrayController {
@@ -384,6 +385,12 @@ fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
+            CMD_OPEN_TRANSCRIPTS,
+            w!("Open transcripts directory"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
             CMD_TOGGLE_RECORDING,
             w!("Start or stop recording"),
         );
@@ -425,6 +432,7 @@ fn show_context_menu(hwnd: HWND) {
     }
     with_state(hwnd, |state| match selection.0 as usize {
         CMD_SHOW_WINDOW => state.send_action(TrayAction::ShowWindow),
+        CMD_OPEN_TRANSCRIPTS => state.send_action(TrayAction::OpenTranscriptFolder),
         CMD_TOGGLE_RECORDING => state.send_action(TrayAction::ToggleRecording),
         CMD_TOGGLE_HOTKEY => state.toggle_hotkey(hwnd),
         CMD_SHOW_LOGS => state.show_logs(),

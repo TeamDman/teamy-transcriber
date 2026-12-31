@@ -1779,7 +1779,7 @@ pub struct SessionSettings {
 }
 
 impl SessionSettings {
-    fn destination(&self, home: &AppHome) -> (AppHome, TranscriptDirectory) {
+    pub(crate) fn destination(&self, home: &AppHome) -> (AppHome, TranscriptDirectory) {
         if self.private {
             (AppHome(home.join("private")), TranscriptDirectory::Default)
         } else {

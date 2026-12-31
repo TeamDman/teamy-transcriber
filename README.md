@@ -339,6 +339,12 @@ Click the tray icon or its Show command to restore Studio. Turn the option
 off to keep minimized Studio on the taskbar. Close and Exit still quit.
 Minimizing or restoring leaves recording and sharing alone.
 
+Right-click the Windows tray icon and choose **Open transcripts directory**
+to open the current transcript folder in Explorer without restoring Studio.
+Private mode uses its separate transcripts directory. The legacy Vulkan UI
+reads the saved Studio choice on each click. A missing custom folder is
+reported instead of opening a different location.
+
 Both profiles accept `teamy-transcriber studio-preferences --minimize-to-tray off`.
 In the Dot profile, append `--send-phonemes on` to include IPA in shared speech.
 Each switch takes `on`, `off` or `default`. No permission to share is saved.

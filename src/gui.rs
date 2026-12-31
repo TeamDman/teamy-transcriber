@@ -28,6 +28,8 @@ use crate::transcription::NativeWhisperBackend;
 use crate::transcription::NativeWhisperConfig;
 use crate::transcription::NativeWhisperReadiness;
 use crate::transcription::RuntimeAssetStatus;
+use crate::ui_egui::session::SessionSettings;
+use crate::ui_egui::studio_settings::StudioSettings;
 use crate::ui_egui::win32_window;
 use crate::workflow::ClipAppendReport;
 use crate::workflow::ClipDeleteReport;
@@ -584,6 +586,25 @@ impl GuiApplication {
         self.state.save_dir = path;
         self.persist_preferences();
         self.state.status_line = format!("Save directory: {}", display_path(&self.state.save_dir));
+    }
+
+    fn open_transcripts_directory(&mut self) {
+        let home = self.app_home.clone();
+        let sender = self.message_tx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("legacy-open-transcripts".into())
+            .spawn(move || {
+                let result = saved_transcript_directory(&home)
+                    .and_then(|path| open::that_detached(path).map_err(Into::into));
+                if let Err(error) = result {
+                    let _ = sender.send(GuiMessage::TrayStatus {
+                        message: format!("Could not open transcripts directory: {error:#}"),
+                    });
+                }
+            })
+        {
+            self.state.status_line = format!("Could not launch folder opener: {error}");
+        }
     }
 
     fn reveal_recording(&mut self) {
@@ -1231,6 +1252,7 @@ impl GuiApplication {
                     }
                     self.request_redraw();
                 }
+                TrayAction::OpenTranscriptFolder => self.open_transcripts_directory(),
                 TrayAction::ToggleRecording => self.handle_action(GuiAction::ToggleRecording),
                 TrayAction::Exit => {
                     self.close_requested = true;
@@ -1792,6 +1814,7 @@ enum GuiAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TrayAction {
     ShowWindow,
+    OpenTranscriptFolder,
     ToggleRecording,
     Exit,
 }
@@ -2350,6 +2373,15 @@ fn is_supported_media_path(path: &Path) -> bool {
                 | "avi"
         )
     )
+}
+
+// Legacy Vulkan has no live Studio settings. Read the saved choice on each
+// click, independently of this window's recording and export destinations.
+fn saved_transcript_directory(home: &AppHome) -> Result<PathBuf> {
+    let mut settings = SessionSettings::default();
+    StudioSettings::load(home)?.apply_to(&mut settings);
+    let (root, directory) = settings.destination(home);
+    directory.ensure_available(&root)
 }
 
 fn default_save_dir(app_home: &AppHome) -> PathBuf {
@@ -3949,6 +3981,36 @@ mod tests {
         };
 
         assert_eq!(state.click(size), Some(GuiAction::ChooseMediaTools));
+    }
+
+    #[test]
+    fn tray_folder_follows_saved_settings_without_opening_explorer() -> eyre::Result<()> {
+        use super::saved_transcript_directory;
+        use crate::paths::AppHome;
+        use crate::ui_egui::studio_settings::StudioSettings;
+        use crate::ui_egui::transcript_directory::TranscriptDirectory;
+
+        let temp = tempfile::tempdir()?;
+        let home = AppHome(temp.path().join("app"));
+        assert_eq!(saved_transcript_directory(&home)?, home.join("transcripts"));
+        let custom = temp.path().join("Notes & résumé");
+        let mut settings = StudioSettings {
+            transcript_directory: TranscriptDirectory::Custom(custom.clone()),
+            ..StudioSettings::default()
+        };
+        settings.save(&home)?;
+        let _error = saved_transcript_directory(&home).unwrap_err();
+        assert!(!custom.exists());
+        std::fs::create_dir(&custom)?;
+        assert_eq!(saved_transcript_directory(&home)?, custom);
+        settings.private = true;
+        settings.save(&home)?;
+        let private = home.join("private").join("transcripts");
+        assert_eq!(saved_transcript_directory(&home)?, private);
+        assert!(private.is_dir());
+        assert_eq!(std::fs::read_dir(&private)?.count(), 0);
+        assert_eq!(std::fs::read_dir(&custom)?.count(), 0);
+        Ok(())
     }
 
     #[test]
