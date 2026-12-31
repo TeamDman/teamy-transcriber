@@ -1358,6 +1358,8 @@ pub struct Model {
 pub struct LangInfo {
     pub code: String,
     /// `code` NUL-terminated (the C API hands it out).
+    // Teamy Transcriber: only the optional upstream C API reads this copy.
+    #[cfg_attr(not(feature = "c-api"), expect(dead_code, reason = "NUL-terminated C API view"))]
     pub code0: String,
     /// The full stop a sentence gets when the model wrote none.
     pub full_stop: char,
