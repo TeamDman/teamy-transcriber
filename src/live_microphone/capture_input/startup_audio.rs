@@ -5,13 +5,14 @@ use super::LiveAudioSource;
 use super::LiveTelemetrySink;
 use super::SampleSink;
 use super::SharedVadLevel;
-use crate::daemon::CapturedAudioChunk;
+mod packet;
 use crate::live_microphone::Activation;
 use crate::live_microphone::recovery::CapturePlan;
 use crate::live_microphone::recovery::MAX_RATE;
 use eyre::Result;
 use eyre::ensure;
 use eyre::eyre;
+use packet::Packet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -24,7 +25,7 @@ const PACKETS: usize = 4096;
 const SAMPLES: usize = 2_097_152;
 
 struct StartupAudio {
-    input: Receiver<CapturedAudioChunk>,
+    input: Receiver<Packet>,
     worker: Option<JoinHandle<Result<()>>>,
     activation: Arc<Activation>,
     fallback: CapturePlan,
@@ -71,15 +72,8 @@ impl CaptureInput<'static> {
                             (1..=MAX_RATE).contains(&rate),
                             "unsupported microphone rate"
                         );
-                        // Also protect a direct device whose first driver
-                        // packet spans the boundary. Shared input has already
-                        // applied the same cut before its waveform meter.
-                        let skip = super::pre_trigger_frames(Some(clock.boundary), at, rate);
-                        if skip >= pcm.len() {
-                            return Ok(());
-                        }
-                        let pcm = &pcm[skip..];
-                        let at = at + crate::live_microphone::sample_span_delta(skip, rate)?;
+                        // Input is already authorized. Only a reused microphone
+                        // can straddle the key, and its lease trims before metering.
                         let used = count.fetch_add(pcm.len(), Ordering::AcqRel) + pcm.len();
                         let items = slots.fetch_add(1, Ordering::AcqRel) + 1;
                         if used > SAMPLES || items > PACKETS {
@@ -88,8 +82,8 @@ impl CaptureInput<'static> {
                                 "microphone startup queue full. A packet could not be admitted"
                             ));
                         }
-                        tx.try_send(CapturedAudioChunk {
-                            samples: Arc::from(pcm),
+                        tx.try_send(Packet {
+                            samples: Box::from(pcm),
                             sample_rate: rate,
                             captured_at: at,
                         })
@@ -176,7 +170,7 @@ impl StartupAudio {
         let mut packets = self.input.try_iter().peekable();
         while let Some(first) = packets.next() {
             let rate = first.sample_rate;
-            let mut pcm = first.samples.to_vec();
+            let mut pcm = first.samples.into_vec();
             let max = usize::try_from(rate)? * 30;
             while packets
                 .peek()
@@ -200,10 +194,10 @@ impl Drop for StartupAudio {
                 .input_stop
                 .request_cancel("dictation input released");
             if let Err(error) = self.join() {
-                tracing::warn!(%error,"Input stopped during setup");
+                tracing::warn!(%error, "Input stopped during setup");
             }
             if let Err(error) = self.rescue() {
-                tracing::error!(%error,"Could not retain all interrupted startup packets");
+                tracing::error!(%error, "Could not retain all interrupted startup packets");
             }
         }
     }

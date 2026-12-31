@@ -1334,7 +1334,10 @@ fn pipeline_with_setup<T>(
                     queued_windows: Arc::clone(&queued_windows),
                     queued_audio_ms: Arc::clone(&queued_audio_ms),
                     vad_level: Some(input.early_vad.clone().unwrap_or_default()),
-                    seen_flush_epoch: options.flush_signal.as_ref().map_or(0,|s|s.completed_epoch()),
+                    seen_flush_epoch: options
+                        .flush_signal
+                        .as_ref()
+                        .map_or(0, |signal| signal.completed_epoch()),
                 };
                 let source = input.source.name();
                 let queued_windows = Arc::clone(&queued_windows);
@@ -1734,7 +1737,7 @@ impl WindowRecorder<'_> {
                     endpoint.as_deref(),
                     None,
                     &scope,
-                    &mut |samples, rate, started| {
+                    &mut |samples, rate, started, _| {
                         // The producer honors cancellation. Drain callbacks already admitted.
                         self.push(samples, rate, started)
                     },
@@ -2823,6 +2826,7 @@ mod tests {
                             samples: Arc::from([0.0_f32; 160]),
                             sample_rate: 16_000,
                             captured_at: Utc::now(),
+                            first_frame: Instant::now(),
                         });
                         std::thread::sleep(Duration::from_millis(10));
                     }

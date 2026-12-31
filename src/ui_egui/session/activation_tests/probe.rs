@@ -42,7 +42,7 @@ impl Probe {
         self.done.store(false, Ordering::Release);
         self.first_us.store(0, Ordering::Release);
         let start = activation.start;
-        *self.epoch.lock().unwrap() = Some((start, activation.boundary));
+        *self.epoch.lock().unwrap() = Some((start, activation.opened_utc));
         start
     }
 }
@@ -90,6 +90,7 @@ impl MicCaptureDriver for Probe {
                     samples: Arc::from(chunk),
                     sample_rate: 16_000,
                     captured_at: wall + TimeDelta::milliseconds(i64::try_from(ms).unwrap()),
+                    first_frame: start + Duration::from_millis(ms),
                 });
             }
             done.store(true, Ordering::Release);

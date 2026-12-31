@@ -1,5 +1,7 @@
 //! Windows global hotkey listener (`RegisterHotKey`) and `Ctrl+V` paste injector (`SendInput`).
 
+mod finish_request;
+mod paste_target;
 use super::HotkeyAction;
 use super::HotkeyBinding;
 use super::HotkeyChord;
@@ -21,6 +23,8 @@ use arboard::Clipboard;
 use chrono::Local;
 use chrono::Utc;
 use eframe::egui::Context;
+use finish_request::FinishRequest;
+use paste_target::PasteTarget;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -58,9 +62,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RWIN;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_V;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::Win32::UI::WindowsAndMessaging::MSG;
 use windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE;
 use windows::Win32::UI::WindowsAndMessaging::PeekMessageW;
@@ -76,6 +78,9 @@ const KEY_RELEASE_POLL: Duration = Duration::from_millis(10);
 const CLIPBOARD_SETTLE_DELAY: Duration = Duration::from_millis(20);
 const FLUSH_ACK_TIMEOUT: Duration = Duration::from_millis(400);
 const TRANSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
+// A cold first recognition can spend most of six seconds in model startup
+// alone. Only an overlay waiting for its first final gets this extra grace.
+const FIRST_WINDOW_TIMEOUT: Duration = Duration::from_secs(20);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(super) struct Win32HotkeyListener {
@@ -288,7 +293,14 @@ fn handle_hotkey_trigger(
 ) {
     match binding.action {
         HotkeyAction::CopyNewDocAndPaste => {
-            let feedback = execute_copy_new_doc_and_paste(binding.chord, studio, copy_options, ctx);
+            let feedback = execute_copy_new_doc_and_paste(
+                binding.chord,
+                studio,
+                copy_options,
+                ctx,
+                PasteTarget::current(),
+                || true,
+            );
             if let Ok(mut state) = shared.lock() {
                 state.last_feedback = Some(feedback);
             }
@@ -339,18 +351,22 @@ fn toggle_dictation_overlay(
         }
         OverlayPhase::Listening => {
             info!(hotkey = %chord.display_label(), "Finishing dictation overlay and flushing speech");
-            let generation = if let Ok(mut state) = shared.lock() {
+            let mut request = if let Ok(mut state) = shared.lock() {
                 state.overlay.phase = OverlayPhase::Finishing;
                 if let Some(timer) = &state.overlay.activation {
                     timer.finish_input();
                 }
-                state.overlay.open_generation
+                FinishRequest::new(&state.overlay)
             } else {
                 return;
             };
             overlay_notifier.notify();
             ctx.request_repaint();
 
+            request.document = studio
+                .lock()
+                .ok()
+                .map(|data| data.active_document().sequence);
             let shared = Arc::clone(shared);
             let studio = Arc::clone(studio);
             let flush_signal = Arc::clone(flush_signal);
@@ -362,7 +378,7 @@ fn toggle_dictation_overlay(
                 .name("hotkey-overlay-commit".to_owned())
                 .spawn(move || {
                     finish_overlay_and_paste(
-                        generation,
+                        &request,
                         chord,
                         &shared,
                         &studio,
@@ -385,7 +401,7 @@ fn toggle_dictation_overlay(
     reason = "overlay drain worker coordinates shared hotkey, studio, flush, rotation, clipboard, and UI handles"
 )]
 fn finish_overlay_and_paste(
-    generation: u64,
+    request: &FinishRequest,
     chord: HotkeyChord,
     shared: &Arc<Mutex<SharedHotkeyState>>,
     studio: &Arc<Mutex<StudioData>>,
@@ -398,6 +414,10 @@ fn finish_overlay_and_paste(
     // A cold overlay-only launch may still be admitting its first audio.
     // Closing its input drains the queue through the real final window. A
     // zero-recorder flush acknowledgment alone cannot certify this.
+    let generation = request.generation;
+    if is_overlay_cancelled(shared, generation) {
+        return;
+    }
     let wait_for_end = shared.lock().is_ok_and(|s| s.overlay.owns_input());
     let target_epoch = (!wait_for_end).then(|| flush_signal.request_flush());
     let flushed = || target_epoch.is_none_or(|epoch| flush_signal.is_flushed(epoch));
@@ -412,8 +432,11 @@ fn finish_overlay_and_paste(
     // Give telemetry a brief moment to record any freshly flushed window as queued.
     thread::sleep(Duration::from_millis(25));
 
-    let drain_deadline = Instant::now() + TRANSCRIPTION_DRAIN_TIMEOUT;
-    while Instant::now() < drain_deadline {
+    let drain_deadline = Instant::now() + request.budget;
+    let drained = loop {
+        if Instant::now() >= drain_deadline {
+            break false;
+        }
         if is_overlay_cancelled(shared, generation) {
             return;
         }
@@ -421,10 +444,10 @@ fn finish_overlay_and_paste(
             .lock()
             .is_ok_and(|data| data.has_pending_transcription());
         if !pending && shared.lock().is_ok_and(|s| !s.overlay.draining_input()) {
-            break;
+            break Instant::now() < drain_deadline;
         }
         thread::sleep(DRAIN_POLL_INTERVAL);
-    }
+    };
 
     if is_overlay_cancelled(shared, generation) {
         return;
@@ -438,25 +461,29 @@ fn finish_overlay_and_paste(
     };
     let ended = shared.lock().is_ok_and(|s| !s.overlay.draining_input());
     let (committed, dot_discarded) = studio.lock().map_or((false, false), |mut data| {
-        let complete = ended && !data.has_pending_transcription() && flushed();
+        let same_document = request.document == Some(data.active_document().sequence);
+        let complete =
+            same_document && drained && ended && !data.has_pending_transcription() && flushed();
         #[cfg(feature = "dot")]
         let discarded = data.finish_dot_popup(complete);
         #[cfg(not(feature = "dot"))]
         let discarded = false;
-        if !paste {
+        if !paste && same_document {
             data.close_typed_document();
         }
         (complete, discarded)
     });
     let mut feedback = if paste && committed {
-        execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx)
+        execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx, request.target, || {
+            !is_overlay_cancelled(shared, generation)
+        })
     } else {
         TriggerFeedback {
             at: Local::now(),
             message: if committed {
                 "Dictation finished without clipboard or paste"
             } else {
-                "Dictation still pending in Studio. Nothing pasted."
+                "Check the pending dictation in Studio. Nothing pasted."
             }
             .into(),
             ok: true,
@@ -497,40 +524,51 @@ fn execute_copy_new_doc_and_paste(
     studio: &Arc<Mutex<StudioData>>,
     copy_options: &Arc<TranscriptCopyOptions>,
     ctx: &Context,
+    target: Option<PasteTarget>,
+    still_active: impl Fn() -> bool,
 ) -> TriggerFeedback {
-    let (line_count, new_sequence) = match copy_active_transcript_and_start_new_doc(
-        studio,
-        copy_options,
-        write_clipboard_with_retry,
-    ) {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => {
-            debug!("global hotkey skipped: active document is empty");
-            return TriggerFeedback {
-                at: Local::now(),
-                message: "Skipped: active document is empty".to_owned(),
-                ok: false,
-            };
-        }
-        Err(error) => {
-            warn!("global hotkey clipboard write failed: {error}");
-            return TriggerFeedback {
-                at: Local::now(),
-                message: format!("Clipboard error: {error}"),
-                ok: false,
-            };
-        }
-    };
+    // The user may have switched applications while the model was warming.
+    // Don't copy, change documents or paste into a newly focused window.
+    let valid = || still_active() && target.is_some_and(|t| t.matches(PasteTarget::current()));
+    if !valid() {
+        return TriggerFeedback {
+            at: Local::now(),
+            message: "Paste target changed. Review the text in Studio.".into(),
+            ok: false,
+        };
+    }
+    let (line_count, new_sequence) =
+        match copy_active_transcript_and_start_new_doc(studio, copy_options, |text| {
+            write_clipboard_with_retry(text, valid)
+        }) {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                debug!("global hotkey skipped: active document is empty");
+                return TriggerFeedback {
+                    at: Local::now(),
+                    message: "Skipped: active document is empty".to_owned(),
+                    ok: false,
+                };
+            }
+            Err(error) => {
+                warn!("global hotkey clipboard write failed: {error}");
+                return TriggerFeedback {
+                    at: Local::now(),
+                    message: format!("Clipboard error: {error}"),
+                    ok: false,
+                };
+            }
+        };
 
     ctx.request_repaint();
 
-    let pasted = if is_self_foreground() {
+    let pasted = if target.is_some_and(PasteTarget::is_studio) {
         debug!("foreground window is teamy-transcriber; skipping synthetic Ctrl+V");
         false
     } else {
         wait_for_hotkey_release(chord);
         thread::sleep(CLIPBOARD_SETTLE_DELAY);
-        send_ctrl_v()
+        valid() && send_ctrl_v()
     };
 
     TriggerFeedback {
@@ -540,9 +578,12 @@ fn execute_copy_new_doc_and_paste(
     }
 }
 
-fn write_clipboard_with_retry(text: &str) -> Result<(), String> {
+fn write_clipboard_with_retry(text: &str, valid: impl Fn() -> bool) -> Result<(), String> {
     let mut last_error = String::new();
     for attempt in 0..3 {
+        if !valid() {
+            return Err("Paste target changed. Text kept in Studio.".into());
+        }
         match Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned())) {
             Ok(()) => return Ok(()),
             Err(error) => {
@@ -554,18 +595,6 @@ fn write_clipboard_with_retry(text: &str) -> Result<(), String> {
         }
     }
     Err(last_error)
-}
-
-fn is_self_foreground() -> bool {
-    // SAFETY: Querying the current foreground HWND has no preconditions.
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_invalid() {
-        return false;
-    }
-    let mut pid = 0_u32;
-    // SAFETY: `hwnd` is a valid foreground window handle and `pid` is a writable stack u32.
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
-    pid == std::process::id()
 }
 
 fn is_vk_down(vk: i32) -> bool {
@@ -656,6 +685,68 @@ mod tests {
     use super::*;
     use eframe::egui::Key;
     use eframe::egui::Modifiers;
+
+    #[test]
+    fn no_target_cannot_touch_clipboard_or_document() {
+        let studio = Arc::new(Mutex::new(StudioData::default()));
+        let before = studio.lock().unwrap().active_document().sequence;
+        let feedback = execute_copy_new_doc_and_paste(
+            HotkeyChord::from_egui(Modifiers::NONE, Key::F23).unwrap(),
+            &studio,
+            &Arc::new(TranscriptCopyOptions::default()),
+            &Context::default(),
+            None,
+            || true,
+        );
+        assert!(!feedback.ok);
+        assert!(feedback.message.contains("target changed"));
+        assert_eq!(studio.lock().unwrap().active_document().sequence, before);
+    }
+
+    #[test]
+    #[ignore = "real-time synthetic first decode beyond the old six-second deadline"]
+    fn f23_slow_first_job_finishes_without_clipboard_or_sharing() {
+        use crate::live_microphone::Activation;
+        use std::sync::atomic::Ordering;
+
+        let clock = Arc::new(Activation::new());
+        clock.overlay_only.store(true, Ordering::Release);
+        let shared = Arc::new(Mutex::new(SharedHotkeyState::default()));
+        let mut state = shared.lock().unwrap();
+        state.overlay.activation = Some(Arc::clone(&clock));
+        state.overlay.phase = OverlayPhase::Listening;
+        state.overlay.delivery.paste_on_close = false;
+        drop(state);
+        let studio = Arc::new(Mutex::new(StudioData::default()));
+        toggle_dictation_overlay(
+            HotkeyChord::from_egui(Modifiers::NONE, Key::F23).unwrap(),
+            &shared,
+            &studio,
+            &Arc::new(SpeechFlushSignal::default()),
+            &Arc::new(TranscriptRotateSignal::default()),
+            &Arc::new(TranscriptCopyOptions::default()),
+            &OverlayNotifier::default(),
+            &Context::default(),
+        );
+        assert!(clock.input_stop.is_cancelled());
+        thread::sleep(Duration::from_millis(6_400));
+        assert_eq!(
+            shared.lock().unwrap().overlay.phase,
+            OverlayPhase::Finishing
+        );
+        clock.mark(&clock.finalized);
+        clock.ended.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while shared.lock().unwrap().overlay.phase != OverlayPhase::Hidden {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let state = shared.lock().unwrap();
+        let feedback = state.last_feedback.as_ref().unwrap();
+        assert!(feedback.ok);
+        assert!(feedback.message.contains("without clipboard or paste"));
+        assert_eq!(studio.lock().unwrap().sharing_status(), (false, 0));
+    }
 
     #[test]
     fn f23_dispatch_opens_one_overlay_without_arming_or_pasting() {

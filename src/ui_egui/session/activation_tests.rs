@@ -33,6 +33,15 @@ fn retained(session: &SessionController) -> Result<Vec<f32>> {
     Ok(samples)
 }
 
+fn reset_fixture(session: &mut SessionController) {
+    session.poll();
+    assert!(!session.is_running());
+    let mut data = session.lock();
+    data.clear_timeline();
+    data.waveform_bins.clear();
+    data.levels.clear();
+}
+
 fn run_one(
     session: &mut SessionController,
     mic: &Probe,
@@ -40,13 +49,7 @@ fn run_one(
     stall_ms: u64,
     scenario: &str,
 ) -> Result<()> {
-    session.poll();
-    assert!(!session.is_running());
-    let mut data = session.lock();
-    data.clear_timeline();
-    data.waveform_bins.clear();
-    data.levels.clear();
-    drop(data);
+    reset_fixture(session);
     let before = mic.starts.load(Ordering::Acquire);
     session.offer_overlay(settings);
     assert_eq!(mic.starts.load(Ordering::Acquire), before);
@@ -112,9 +115,32 @@ fn run_one(
     let expected = &mic.samples[lost..];
     let onset = audio.starts_with(&mic.samples[..5]);
     let point = |p: &std::sync::OnceLock<Duration>| p.get().map_or(0, Duration::as_micros);
-    tracing::info!(target:"speech_measure","activation case={scenario} dot={} ui_delay_ms={stall_ms} dispatch_us={dispatch_us} tick_us={launch_us} subscription_us={} first_frame_us={} wave_us={} draft_us={} recognized_us={} lost_samples={lost} retained={} total={} onset={onset} request_us={} input_us={} config_us={} consumed_us={} bins_us={} partial_us={} local_us={} final_us={} peak_samples={}",
-        cfg!(feature="dot"),mic.subscribed_us.load(Ordering::Acquire),mic.first_us.load(Ordering::Acquire),wave.unwrap_or_default(),draft.unwrap_or_default(),recognized.unwrap_or_default(),audio.len(),mic.samples.len(),point(&clock.requested),point(&clock.first_packet),point(&clock.checked),point(&clock.consumed),
-        point(&clock.waveform),point(&clock.partial),point(&clock.recognition),point(&clock.finalized),clock.peak_samples.load(Ordering::Acquire));
+    tracing::info!(
+        target: "speech_measure",
+        "activation case={scenario} dot={} ui_delay_ms={stall_ms} \
+         dispatch_us={dispatch_us} tick_us={launch_us} subscription_us={} \
+         first_frame_us={} wave_us={} draft_us={} recognized_us={} \
+         lost_samples={lost} retained={} total={} onset={onset} request_us={} \
+         input_us={} config_us={} consumed_us={} bins_us={} partial_us={} \
+         local_us={} final_us={} peak_samples={}",
+        cfg!(feature = "dot"),
+        mic.subscribed_us.load(Ordering::Acquire),
+        mic.first_us.load(Ordering::Acquire),
+        wave.unwrap_or_default(),
+        draft.unwrap_or_default(),
+        recognized.unwrap_or_default(),
+        audio.len(),
+        mic.samples.len(),
+        point(&clock.requested),
+        point(&clock.first_packet),
+        point(&clock.checked),
+        point(&clock.consumed),
+        point(&clock.waveform),
+        point(&clock.partial),
+        point(&clock.recognition),
+        point(&clock.finalized),
+        clock.peak_samples.load(Ordering::Acquire),
+    );
     assert_eq!(session.lock().sharing_status(), (false, 0));
     if settings.mode.includes_words() {
         assert_complete_words(session);

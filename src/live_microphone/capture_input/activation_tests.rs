@@ -27,27 +27,43 @@ fn plan(home: &tempfile::TempDir, queue: &Arc<RecoveryQueue>) -> CapturePlan {
 
 #[test]
 fn overlay_activation_never_borrows_pre_keydown_frames() {
-    let now = Utc::now();
+    let now = Instant::now();
     assert_eq!(pre_trigger_frames(None, now, 16_000), 0);
     assert_eq!(pre_trigger_frames(Some(now), now, 16_000), 0);
     assert_eq!(
-        pre_trigger_frames(Some(now), now + TimeDelta::milliseconds(1), 16_000),
+        pre_trigger_frames(Some(now), now + Duration::from_millis(1), 16_000),
         0
     );
     assert_eq!(
-        pre_trigger_frames(Some(now), now - TimeDelta::milliseconds(5), 16_000),
+        pre_trigger_frames(
+            Some(now),
+            now.checked_sub(Duration::from_millis(5)).unwrap(),
+            16_000
+        ),
         80
     );
     assert_eq!(
-        pre_trigger_frames(Some(now), now - TimeDelta::nanoseconds(1), 16_000),
+        pre_trigger_frames(
+            Some(now),
+            now.checked_sub(Duration::from_nanos(1)).unwrap(),
+            16_000
+        ),
         1
     );
     assert_eq!(
-        pre_trigger_frames(Some(now), now - TimeDelta::milliseconds(1), 44_100),
+        pre_trigger_frames(
+            Some(now),
+            now.checked_sub(Duration::from_millis(1)).unwrap(),
+            44_100
+        ),
         45
     );
     assert_eq!(
-        pre_trigger_frames(Some(now), now - TimeDelta::milliseconds(40), 48_000),
+        pre_trigger_frames(
+            Some(now),
+            now.checked_sub(Duration::from_millis(40)).unwrap(),
+            48_000
+        ),
         1_920
     );
 }
@@ -182,18 +198,16 @@ fn overlay_activation_already_accepted_packet_drains_even_if_closed_before_reade
 }
 
 #[test]
-fn overlay_activation_direct_callback_excludes_pretrigger_samples_before_recovery() -> Result<()> {
+fn overlay_activation_fresh_direct_device_keeps_backdated_first_callback() -> Result<()> {
     let home = tempfile::tempdir()?;
     let queue = Arc::new(RecoveryQueue::default());
     let clock = Arc::new(Activation::new());
-    let key = clock.boundary;
+    let key = clock.opened_utc;
     let input = CaptureInput::new(LiveAudioSource::Microphone, move |_, sink| {
-        sink(&[0.75; 80], 16_000, key - TimeDelta::milliseconds(10))?;
-        sink(
-            &[vec![0.5; 80], vec![0.25; 80]].concat(),
-            16_000,
-            key - TimeDelta::milliseconds(5),
-        )
+        // A fresh device is authorized before it is opened. The UTC estimate
+        // for packet one may precede key-down even though all audio is new.
+        sink(&[0.75; 80], 16_000, key - TimeDelta::milliseconds(5))?;
+        sink(&[0.25; 80], 16_000, key)
     });
     let buffered =
         input.start_at_hotkey(Arc::clone(&clock), Arc::new(|_| {}), plan(&home, &queue))?;
@@ -202,7 +216,14 @@ fn overlay_activation_direct_callback_excludes_pretrigger_samples_before_recover
         (buffered.capture)(
             &scope,
             &mut |s, _, at| {
-                assert_eq!(at, key);
+                assert_eq!(
+                    at,
+                    if samples.is_empty() {
+                        key - TimeDelta::milliseconds(5)
+                    } else {
+                        key
+                    }
+                );
                 samples.extend_from_slice(s);
                 Ok(())
             },
@@ -210,8 +231,8 @@ fn overlay_activation_direct_callback_excludes_pretrigger_samples_before_recover
             None,
         )
     })?;
-    assert_eq!(samples, vec![0.25; 80]);
-    assert_eq!(clock.peak_samples.load(Ordering::Acquire), 80);
+    assert_eq!(samples, [vec![0.75; 80], vec![0.25; 80]].concat());
+    assert_eq!(clock.peak_samples.load(Ordering::Acquire), 160);
     assert!(!queue.unsaved());
     Ok(())
 }

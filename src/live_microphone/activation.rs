@@ -1,5 +1,5 @@
 //! All latency measurements share an Instant captured by the hotkey handler.
-//! Wall time is used only for the audio boundary and transcript timestamps.
+//! Wall time is reserved for journal rotation, message consent and display.
 use super::LiveTelemetryEvent;
 use crate::capture::LiveAudioSource;
 use chrono::DateTime;
@@ -15,7 +15,7 @@ use teamy_cancellation::CancellationToken;
 #[derive(Debug)]
 pub(crate) struct Activation {
     pub(crate) start: Instant,
-    pub(crate) boundary: DateTime<Utc>,
+    pub(crate) opened_utc: DateTime<Utc>,
     pub(crate) requested: OnceLock<Duration>,
     pub(crate) first_packet: OnceLock<Duration>,
     pub(crate) consumed: OnceLock<Duration>,
@@ -38,7 +38,7 @@ impl Activation {
     pub(crate) fn new() -> Self {
         Self {
             start: Instant::now(),
-            boundary: Utc::now(),
+            opened_utc: Utc::now(),
             requested: OnceLock::new(),
             first_packet: OnceLock::new(),
             consumed: OnceLock::new(),
@@ -113,13 +113,21 @@ impl Activation {
             return;
         }
         let us = |point: &OnceLock<Duration>| point.get().map(Duration::as_micros);
-        tracing::info!(target:"teamy_transcriber::activation",
-            request_us=?us(&self.requested), first_packet_us=?us(&self.first_packet),
-            overlay_frame_us=?us(&self.visible), waveform_us=?us(&self.waveform),
-            overlay_waveform_us=?us(&self.presented_waveform),
-            configuration_us=?us(&self.checked), recorder_us=?us(&self.consumed),
-            partial_us=?us(&self.partial), recognized_us=?us(&self.recognition),
-            finalized_us=?us(&self.finalized), peak_buffer_samples=self.peak_samples.load(Ordering::Acquire),
-            pressure=self.pressure.load(Ordering::Acquire), "Dictation activation");
+        tracing::info!(
+            target: "teamy_transcriber::activation",
+            request_us = ?us(&self.requested),
+            first_packet_us = ?us(&self.first_packet),
+            overlay_frame_us = ?us(&self.visible),
+            waveform_us = ?us(&self.waveform),
+            overlay_waveform_us = ?us(&self.presented_waveform),
+            configuration_us = ?us(&self.checked),
+            recorder_us = ?us(&self.consumed),
+            partial_us = ?us(&self.partial),
+            recognized_us = ?us(&self.recognition),
+            finalized_us = ?us(&self.finalized),
+            peak_buffer_samples = self.peak_samples.load(Ordering::Acquire),
+            pressure = self.pressure.load(Ordering::Acquire),
+            "Dictation activation"
+        );
     }
 }

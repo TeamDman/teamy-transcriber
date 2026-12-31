@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 use teamy_cancellation::CancellationToken;
 use teamy_transcriber::cli::live_transcribe_mode::LiveTranscribeMode;
 use teamy_transcriber::daemon::AudioChunkPublisher;
@@ -60,6 +61,7 @@ impl MicCaptureDriver for SyntheticDriver {
                 samples,
                 sample_rate: 16_000,
                 captured_at: Utc::now(),
+                first_frame: Instant::now(),
             });
         }))
     }

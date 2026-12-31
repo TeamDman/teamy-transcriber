@@ -15,6 +15,7 @@ pub struct MicSessionLease {
     session_id: SessionId,
     device_key: MicDeviceKey,
     audio_rx: broadcast::Receiver<CapturedAudioChunk>,
+    joined_existing: bool,
     event_tx: broadcast::Sender<SessionEvent>,
     session_token: CancellationToken,
     multiplexer: Arc<MicrophoneMultiplexer>,
@@ -36,6 +37,7 @@ impl MicSessionLease {
         session_id: SessionId,
         device_key: MicDeviceKey,
         audio_rx: broadcast::Receiver<CapturedAudioChunk>,
+        joined_existing: bool,
         event_tx: broadcast::Sender<SessionEvent>,
         session_token: CancellationToken,
         multiplexer: Arc<MicrophoneMultiplexer>,
@@ -44,11 +46,17 @@ impl MicSessionLease {
             session_id,
             device_key,
             audio_rx,
+            joined_existing,
             event_tx,
             session_token,
             multiplexer,
             released: false,
         }
+    }
+
+    /// Set while acquiring the receiver, under the same device lock.
+    pub(crate) const fn joined_existing(&self) -> bool {
+        self.joined_existing
     }
 
     /// Unique identifier for this leased session.

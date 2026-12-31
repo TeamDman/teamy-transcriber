@@ -28,10 +28,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::sync::mpsc;
-#[cfg(windows)]
 use std::time::Instant;
 
 pub(crate) type SampleSink<'a> = dyn FnMut(&[f32], u32, DateTime<Utc>) -> Result<()> + 'a;
+type TimedSampleSink<'a> = dyn FnMut(&[f32], u32, DateTime<Utc>, Instant) -> Result<()> + 'a;
 
 #[cfg(windows)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -56,6 +56,7 @@ struct AudioPacket {
     samples: Vec<f32>,
     sample_rate: u32,
     captured_at: DateTime<Utc>,
+    first_frame: Instant,
 }
 
 #[cfg(windows)]
@@ -73,7 +74,18 @@ impl PacketSender {
     const MAX_PACKETS: usize = 4096;
     const MAX_SAMPLES: usize = 2 * 1024 * 1024;
 
+    // Playback does not use the microphone activation cut.
     fn send(&self, samples: Vec<f32>, sample_rate: u32, captured_at: DateTime<Utc>) {
+        self.send_at(samples, sample_rate, captured_at, Instant::now());
+    }
+
+    fn send_at(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        captured_at: DateTime<Utc>,
+        first_frame: Instant,
+    ) {
         let len = samples.len();
         if len == 0 || self.pressure.load(Ordering::Acquire) == 2 {
             return;
@@ -97,6 +109,7 @@ impl PacketSender {
             samples,
             sample_rate,
             captured_at,
+            first_frame,
         };
         if self.sender.try_send(packet).is_err() {
             self.pressure.store(2, Ordering::Release);
@@ -305,7 +318,7 @@ pub(crate) fn capture(
     endpoint_id: Option<&str>,
     duration: Option<Duration>,
     cancellation: &CancellationScope,
-    on_samples: &mut SampleSink<'_>,
+    on_samples: &mut TimedSampleSink<'_>,
     telemetry: Option<&LiveTelemetrySink>,
     vad_level: Option<&SharedVadLevel>,
 ) -> Result<()> {
@@ -349,7 +362,12 @@ pub(crate) fn capture(
                 )
             });
             heartbeat.observe(&packet, queued);
-            on_samples(&packet.samples, packet.sample_rate, packet.captured_at)
+            on_samples(
+                &packet.samples,
+                packet.sample_rate,
+                packet.captured_at,
+                packet.first_frame,
+            )
         });
         drop(stop);
         let captured = capture_thread
@@ -381,7 +399,7 @@ pub(crate) fn capture(
     _endpoint_id: Option<&str>,
     _duration: Option<Duration>,
     _cancellation: &CancellationScope,
-    _on_samples: &mut SampleSink<'_>,
+    _on_samples: &mut TimedSampleSink<'_>,
     _telemetry: Option<&LiveTelemetrySink>,
     _vad_level: Option<&SharedVadLevel>,
 ) -> Result<()> {

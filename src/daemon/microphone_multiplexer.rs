@@ -97,9 +97,9 @@ impl MicrophoneMultiplexer {
             .lock()
             .map_err(|_poisoned| eyre::eyre!("microphone multiplexer lock poisoned"))?;
 
-        let audio_rx = if let Some(existing) = guard.mics.get_mut(&device_key) {
+        let (audio_rx, joined_existing) = if let Some(existing) = guard.mics.get_mut(&device_key) {
             existing.lease_count = existing.lease_count.saturating_add(1);
-            existing.audio_tx.subscribe()
+            (existing.audio_tx.subscribe(), true)
         } else {
             let (audio_tx, audio_rx) = broadcast::channel(AUDIO_BROADCAST_CAPACITY);
             let master_token = CancellationToken::new();
@@ -121,7 +121,7 @@ impl MicrophoneMultiplexer {
                     started_at: now_rfc3339(),
                 },
             );
-            audio_rx
+            (audio_rx, false)
         };
 
         let session_id = SessionId::new();
@@ -152,6 +152,7 @@ impl MicrophoneMultiplexer {
             session_id,
             device_key,
             audio_rx,
+            joined_existing,
             event_tx,
             session_token,
             Arc::clone(self),
@@ -332,6 +333,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
+    use std::time::Instant;
 
     struct CountingDriver {
         starts: Arc<AtomicUsize>,
@@ -360,6 +362,7 @@ mod tests {
                         samples: Arc::from([sample; 4]),
                         sample_rate: 16_000,
                         captured_at: Utc::now(),
+                        first_frame: Instant::now(),
                     });
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -391,6 +394,8 @@ mod tests {
             "words",
         )?;
 
+        assert!(!studio_lease.joined_existing());
+        assert!(notebook_lease.joined_existing());
         assert_ne!(studio_lease.session_id(), notebook_lease.session_id());
         assert_eq!(starts.load(Ordering::Acquire), 1);
         assert_eq!(stops.load(Ordering::Acquire), 0);

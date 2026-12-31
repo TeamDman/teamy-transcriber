@@ -259,7 +259,7 @@ impl SessionLaunch {
                 CaptureInput::from_multiplexed_lease(
                     lease,
                     Some(token.clone()),
-                    clock.map(|t| t.boundary),
+                    clock.map(|t| t.start),
                 ),
                 mirror,
             ))
@@ -393,7 +393,7 @@ impl SessionLaunch {
                 Ok(()) => tracing::info!("Studio live session stopped"),
                 Err(error) => {
                     let message = format!("{error:#}");
-                    tracing::error!(error=%message,"Studio live session failed");
+                    tracing::error!(error = %message, "Studio live session failed");
                     data.last_error = Some(message);
                 }
             }

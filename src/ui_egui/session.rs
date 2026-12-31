@@ -3170,6 +3170,7 @@ mod tests {
                             samples: Arc::from([0.0_f32; 160]),
                             sample_rate: 16_000,
                             captured_at: Utc::now(),
+                            first_frame: Instant::now(),
                         });
                         std::thread::sleep(Duration::from_millis(10));
                     }

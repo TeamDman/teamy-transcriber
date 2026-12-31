@@ -83,7 +83,7 @@ impl CaptureInput<'static> {
                     endpoint_id.as_deref(),
                     duration,
                     cancellation,
-                    sink,
+                    &mut |samples, rate, utc, _| sink(samples, rate, utc),
                     telemetry,
                     vad_level,
                 )
@@ -101,8 +101,11 @@ impl CaptureInput<'static> {
     pub(crate) fn from_multiplexed_lease(
         mut lease: MicSessionLease,
         on_lease_stopped: Option<CancellationToken>,
-        boundary: Option<chrono::DateTime<chrono::Utc>>,
+        boundary: Option<Instant>,
     ) -> Self {
+        // A device opened by this lease cannot contain hardware samples
+        // from an earlier user. Only a pre-existing publisher needs a cut.
+        let boundary = boundary.filter(|_| lease.joined_existing());
         Self::from_capture(
             LiveAudioSource::Microphone,
             Box::new(move |cancellation, sink, telemetry_sink, vad_level| {
@@ -119,7 +122,7 @@ impl CaptureInput<'static> {
                 let mut remaining = None;
                 while let Some(chunk) = next_packet(&mut lease, cancellation, &mut remaining)? {
                     eyre::ensure!(chunk.sample_rate > 0, "invalid microphone sample rate");
-                    let skip = pre_trigger_frames(boundary, chunk.captured_at, chunk.sample_rate);
+                    let skip = pre_trigger_frames(boundary, chunk.first_frame, chunk.sample_rate);
                     if skip >= chunk.samples.len() {
                         continue;
                     }
@@ -236,15 +239,11 @@ fn next_packet(
 
 // An existing shared device may publish a packet whose first samples
 // precede this lease. Round up, never replay those samples in the overlay.
-fn pre_trigger_frames(
-    boundary: Option<chrono::DateTime<chrono::Utc>>,
-    at: chrono::DateTime<chrono::Utc>,
-    rate: u32,
-) -> usize {
+fn pre_trigger_frames(boundary: Option<Instant>, at: Instant, rate: u32) -> usize {
     let Some(cut) = boundary.filter(|cut| *cut > at) else {
         return 0;
     };
-    let delta = (cut - at).to_std().unwrap_or(Duration::MAX);
+    let delta = cut.duration_since(at);
     usize::try_from((delta.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000))
         .unwrap_or(usize::MAX)
 }

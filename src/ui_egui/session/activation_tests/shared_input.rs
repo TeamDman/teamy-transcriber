@@ -29,8 +29,9 @@ impl MicCaptureDriver for ManualMic {
     }
 }
 
-fn packet(at: DateTime<Utc>, samples: Vec<f32>) -> CapturedAudioChunk {
+fn packet(at: DateTime<Utc>, first_frame: Instant, samples: Vec<f32>) -> CapturedAudioChunk {
     CapturedAudioChunk {
+        first_frame,
         captured_at: at,
         samples: Arc::from(samples),
         sample_rate: 16_000,
@@ -66,18 +67,27 @@ fn private_handoff(
     Ok(())
 }
 
-fn publish_onset(publish: &AudioChunkPublisher, at: DateTime<Utc>, continuous: bool) {
+fn publish_onset(publish: &AudioChunkPublisher, at: DateTime<Utc>, key: Instant, continuous: bool) {
     if continuous {
-        publish(packet(at, vec![-0.125; 80]));
+        publish(packet(at, key, vec![-0.125; 80]));
     } else {
-        publish(packet(at - TimeDelta::milliseconds(15), vec![0.875; 160]));
+        publish(packet(
+            at - TimeDelta::milliseconds(15),
+            key.checked_sub(Duration::from_millis(15)).unwrap(),
+            vec![0.875; 160],
+        ));
         // The initial 80 frames predate key-down. Never persist or meter these.
         publish(packet(
             at - TimeDelta::milliseconds(5),
+            key.checked_sub(Duration::from_millis(5)).unwrap(),
             [vec![0.75; 80], vec![-0.125; 80]].concat(),
         ));
     }
-    publish(packet(at + TimeDelta::milliseconds(5), vec![0.125; 3200]));
+    publish(packet(
+        at + TimeDelta::milliseconds(5),
+        key + Duration::from_millis(5),
+        vec![0.125; 3200],
+    ));
 }
 
 fn assert_retained(session: &SessionController, root: &Path, continuous: bool) -> Result<()> {
@@ -102,7 +112,7 @@ fn assert_retained(session: &SessionController, root: &Path, continuous: bool) -
     Ok(())
 }
 
-async fn shared_input(continuous: bool) -> Result<()> {
+async fn shared_input(continuous: bool, utc_skew: TimeDelta) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = AppHome(temp.path().join("app"));
     let cache = CacheHome(temp.path().join("cache"));
@@ -140,6 +150,9 @@ async fn shared_input(continuous: bool) -> Result<()> {
     // No subscriber should see this previous packet, even if Studio attaches later.
     publish(packet(
         Utc::now() - TimeDelta::milliseconds(20),
+        Instant::now()
+            .checked_sub(Duration::from_millis(20))
+            .unwrap(),
         vec![0.75; 160],
     ));
     if continuous {
@@ -167,10 +180,14 @@ async fn shared_input(continuous: bool) -> Result<()> {
         private_handoff(&mut session, &settings, &shared, &clock)?;
     }
     wait_for(|| mux.active_session_count() == 2);
-    let at = clock.boundary;
-    publish_onset(&publish, at, continuous);
+    let at = clock.opened_utc + utc_skew;
+    publish_onset(&publish, at, clock.start, continuous);
     wait_for(|| clock.listening() && !session.lock().levels.is_empty());
-    publish(packet(at + TimeDelta::milliseconds(205), vec![-0.5; 1]));
+    publish(packet(
+        at + TimeDelta::milliseconds(205),
+        clock.start + Duration::from_millis(205),
+        vec![-0.5; 1],
+    ));
     shared.lock().unwrap().overlay.close();
     if continuous {
         assert!(session.is_running());
@@ -200,11 +217,14 @@ async fn shared_input(continuous: bool) -> Result<()> {
 #[tokio::test]
 async fn overlay_activation_shared_master_trims_part_of_a_packet_and_drains_its_exact_tail()
 -> Result<()> {
-    shared_input(false).await
+    for seconds in [-3, 0, 3] {
+        shared_input(false, TimeDelta::seconds(seconds)).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn overlay_activation_existing_studio_input_is_neither_duplicated_nor_cancelled() -> Result<()>
 {
-    shared_input(true).await
+    shared_input(true, TimeDelta::zero()).await
 }

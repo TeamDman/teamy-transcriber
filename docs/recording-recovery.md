@@ -48,6 +48,10 @@ A live window owns its native mono samples before the capture queue hands it off
 * **Retry missing** runs the current model for each missing stream only. Newly recognized content for a journaled window goes to a separate supplemental pair in the original folder, or a `.recovered-<id>.txt` sibling of an explicit file. It never rewrites an already published utterance or typed appendix.
 * **Retry a saved recording** accepts a verified, finalized microphone or playback source in the selected library. It requires the original native mono float WAV of at most 30 seconds at the path in the matching acquisition record. It rejects redirected and linked inputs. Successful streams create `recovery-<attempt>-words.json` and/or `recovery-<attempt>-phonemes.json` in that recording's directory. They include the recording ID, attempt, request time and source checksum. Existing audio, edits, journals and phone files are unchanged.
 
+### Synced folders on Windows
+
+History, recording validation and paired journal appends recognize Windows Cloud Files (including OneDrive), legacy OneDrive and File Placeholder tags. The metadata query opens the entry without following redirections. Unknown reparse tags, symlinks and junctions fail the recording checks. The journal writer still checks link count and file identity. An unavailable cloud provider can still fail a real read or write. Restore access and use **Flush** while the original Studio or daemon still holds the pending data.
+
 ## Memory and failure limits
 
 Per library, capture requests a stop at 96 pending windows, 64 MiB of native PCM or 32 journal owners. The hard limits are 128 windows, 128 MiB of native PCM and 40 journal owners, leaving room for already accepted tails. Each window is bounded to 30 seconds at up to 192 kHz. The serialized word and IPA result limits are 256 KiB and 128 KiB per window respectively, each with at most 128 entries. Models, intermediate buffers, UI history and I/O buffers use additional memory.

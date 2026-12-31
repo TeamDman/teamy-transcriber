@@ -62,7 +62,7 @@ fn cloud_filter_after_create_keeps_both_journals_visible_and_writable() -> Resul
     FIXTURE_TAG.set(Some(IO_REPARSE_TAG_MOUNT_POINT));
     let _denied = checked_directory(dir).unwrap_err();
     let _denied = checked_file(&plain, u64::MAX).unwrap_err();
-    assert!(folder.list()?.is_empty());
+    assert_eq!(folder.list()?.len(), 0);
     let _denied = folder.select(&item.id).unwrap_err();
 
     FIXTURE_TAG.set(Some(IO_REPARSE_TAG_CLOUD));

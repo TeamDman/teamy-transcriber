@@ -46,11 +46,12 @@ impl MicCaptureDriver for LiveMicCaptureDriver {
                         device_key.endpoint_id(),
                         None,
                         &scope,
-                        &mut |samples, sample_rate, captured_at| {
+                        &mut |samples, sample_rate, captured_at, first_frame| {
                             publish(CapturedAudioChunk {
                                 samples: Arc::from(samples),
                                 sample_rate,
                                 captured_at,
+                                first_frame,
                             });
                             Ok(())
                         },

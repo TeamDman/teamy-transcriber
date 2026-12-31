@@ -1,5 +1,7 @@
+mod packet_clock;
 use super::CaptureProducer;
 use super::POLL_INTERVAL;
+use super::PacketSender;
 use super::sample_duration;
 use crate::capture::LiveAudioSource;
 use chrono::DateTime;
@@ -11,6 +13,7 @@ use cpal::traits::StreamTrait;
 use eyre::Context;
 use eyre::Result;
 use eyre::ensure;
+use packet_clock::PacketClock;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::mpsc;
@@ -143,6 +146,61 @@ fn signed_delta<T: ClockInstant>(current: T, origin: T) -> Option<TimeDelta> {
         })
 }
 
+fn input_stream<S: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    queue: PacketSender,
+    callback: Arc<OnceLock<Duration>>,
+    requested: Instant,
+    fail: mpsc::SyncSender<cpal::StreamError>,
+) -> std::result::Result<cpal::Stream, cpal::BuildStreamError>
+where
+    f32: cpal::FromSample<S>,
+{
+    let channels = usize::from(config.channels);
+    let channel_count = f32::from(config.channels);
+    let rate = config.sample_rate.0;
+    let mut clock = MicrophoneClock::default();
+    let mut packet_clock = PacketClock::default();
+    device.build_input_stream(
+        config,
+        move |data: &[S], info| {
+            // Timestamp the first frame before conversion, queuing and
+            // publication. Only the journal uses the wall-clock estimate.
+            let arrived = Instant::now();
+            if !data.is_empty() {
+                callback.get_or_init(|| arrived.duration_since(requested));
+            }
+            let frames = u32::try_from(data.len() / channels).unwrap_or(u32::MAX);
+            let timestamp = info.timestamp();
+            let first_frame = packet_clock.first_frame(
+                timestamp.capture,
+                timestamp.callback,
+                frames,
+                rate,
+                arrived,
+            );
+            let captured_at = clock.packet_time(timestamp.capture, frames, rate, Utc::now());
+            let mono = data
+                .chunks_exact(channels)
+                .map(|frame| {
+                    frame
+                        .iter()
+                        .copied()
+                        .map(<f32 as cpal::FromSample<S>>::from_sample_)
+                        .sum::<f32>()
+                        / channel_count
+                })
+                .collect();
+            queue.send_at(mono, rate, captured_at, first_frame);
+        },
+        move |error| {
+            let _ = fail.try_send(error);
+        },
+        None,
+    )
+}
+
 pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>) -> Result<()> {
     if producer.cancellation.is_cancelled() {
         return Ok(());
@@ -156,7 +214,6 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
         config.channels > 0 && config.sample_rate.0 > 0,
         "invalid microphone format"
     );
-    let channels = usize::from(config.channels);
     let rate = config.sample_rate.0;
     let configured = requested.elapsed();
     if producer.cancellation.is_cancelled() {
@@ -164,40 +221,16 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
     }
     let (fail, errors) = mpsc::sync_channel(1);
     macro_rules! stream {
-        ($sample:ty) => {{
-            let queue = producer.packet_sender.clone();
-            let mut clock = MicrophoneClock::default();
-            let callback = Arc::clone(&first);
-            device.build_input_stream(
+        ($sample:ty) => {
+            input_stream::<$sample>(
+                &device,
                 &config,
-                move |data: &[$sample], info| {
-                    // Record only a monotonic point in the CPAL callback. Emit
-                    // diagnostics on the producer, off the real-time thread.
-                    if !data.is_empty() {
-                        callback.get_or_init(|| requested.elapsed());
-                    }
-                    let frames = u32::try_from(data.len() / channels).unwrap_or(u32::MAX);
-                    let captured_at =
-                        clock.packet_time(info.timestamp().capture, frames, rate, Utc::now());
-                    let mono = data
-                        .chunks_exact(channels)
-                        .map(|frame| {
-                            frame
-                                .iter()
-                                .copied()
-                                .map(<f32 as cpal::FromSample<$sample>>::from_sample_)
-                                .sum::<f32>()
-                                / f32::from(config.channels)
-                        })
-                        .collect();
-                    queue.send(mono, rate, captured_at);
-                },
-                move |error| {
-                    let _ = fail.try_send(error);
-                },
-                None,
+                producer.packet_sender.clone(),
+                Arc::clone(&first),
+                requested,
+                fail,
             )?
-        }};
+        };
     }
     let stream = match supported.sample_format() {
         cpal::SampleFormat::I8 => stream!(i8),
@@ -226,9 +259,13 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
     while running() {
         if !reported && let Some(callback) = first.get() {
             reported = true;
-            tracing::info!(target:"teamy_transcriber::activation",
-                configuration_us=configured.as_micros(), playing_us=playing.as_micros(),
-                first_callback_us=callback.as_micros(), "Microphone device startup");
+            tracing::info!(
+                target: "teamy_transcriber::activation",
+                configuration_us = configured.as_micros(),
+                playing_us = playing.as_micros(),
+                first_callback_us = callback.as_micros(),
+                "Microphone device startup"
+            );
         }
         match errors.recv_timeout(POLL_INTERVAL) {
             Ok(error) => return Err(error).wrap_err("microphone stream failed"),

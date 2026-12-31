@@ -842,7 +842,7 @@ pub(crate) fn open_dictation_overlay(
     hotkey_label: String,
     clock: Arc<crate::live_microphone::Activation>,
 ) {
-    let opened_at = clock.boundary;
+    let opened_at = clock.opened_utc;
     let mut handled = false;
     rotate_signal.request_rotate(opened_at);
     if let Ok(mut data) = studio.lock() {
