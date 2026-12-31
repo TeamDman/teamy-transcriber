@@ -22,8 +22,11 @@ use std::fmt::Write as _;
 use std::fs::File;
 #[cfg(any(test, feature = "dot"))]
 use std::fs::OpenOptions;
+#[cfg(any(test, feature = "dot"))]
 use std::io::Read;
+#[cfg(any(test, feature = "dot"))]
 use std::io::Seek;
+#[cfg(any(test, feature = "dot"))]
 use std::io::SeekFrom;
 #[cfg(any(test, feature = "dot"))]
 use std::io::Write as _;
