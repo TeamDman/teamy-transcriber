@@ -26,6 +26,33 @@ fn plan(home: &tempfile::TempDir, queue: &Arc<RecoveryQueue>) -> CapturePlan {
 }
 
 #[test]
+fn overlay_activation_fresh_mux_reports_driver_error_after_its_entire_tail() -> Result<()> {
+    let key = Instant::now();
+    let lease = crate::daemon::failing_lease()?;
+    let input = CaptureInput::from_multiplexed_lease(lease, None, Some(key));
+    let mut received = Vec::new();
+    let result = CancellationToken::new().with_scope(|scope| {
+        (input.capture)(
+            &scope,
+            &mut |pcm, _, _| {
+                received.extend_from_slice(pcm);
+                Ok(())
+            },
+            None,
+            None,
+        )
+    });
+    assert_eq!(received, vec![0.25; 160]);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("synthetic device disconnected")
+    );
+    Ok(())
+}
+
+#[test]
 fn overlay_activation_never_borrows_pre_keydown_frames() {
     let now = Instant::now();
     assert_eq!(pre_trigger_frames(None, now, 16_000), 0);
@@ -203,14 +230,20 @@ fn overlay_activation_fresh_direct_device_keeps_backdated_first_callback() -> Re
     let queue = Arc::new(RecoveryQueue::default());
     let clock = Arc::new(Activation::new());
     let key = clock.opened_utc;
+    let (sent, admitted) = mpsc::channel();
     let input = CaptureInput::new(LiveAudioSource::Microphone, move |_, sink| {
         // A fresh device is authorized before it is opened. The UTC estimate
         // for packet one may precede key-down even though all audio is new.
         sink(&[0.75; 80], 16_000, key - TimeDelta::milliseconds(5))?;
-        sink(&[0.25; 80], 16_000, key)
+        sink(&[0.25; 80], 16_000, key)?;
+        sent.send(())?;
+        Ok(())
     });
     let buffered =
         input.start_at_hotkey(Arc::clone(&clock), Arc::new(|_| {}), plan(&home, &queue))?;
+    // Hold the consumer until both callbacks have entered the queue so
+    // peak occupancy is independent of OS scheduling.
+    admitted.recv_timeout(Duration::from_secs(3))?;
     let mut samples = Vec::new();
     CancellationToken::new().with_scope(|scope| {
         (buffered.capture)(

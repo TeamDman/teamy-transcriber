@@ -1,4 +1,6 @@
 //! Scope every simulated failure to the fixture's own recovery owner.
+mod checkpoint;
+mod diagnostics;
 use super::*;
 use crate::capture::LiveAudioSource;
 use crate::domain::ClipPlanKind;

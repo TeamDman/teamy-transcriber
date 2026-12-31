@@ -183,7 +183,7 @@ impl RecordingStore {
             let record = facet_json::from_str::<EventRecord>(&line).map_err(|source| {
                 StorageError::InvalidEventLine {
                     line: line_number + 1,
-                    detail: source.to_string(),
+                    detail: crate::diagnostic::json(&source),
                 }
             })?;
             if record.event.recording_id() != recording_id {
@@ -228,7 +228,7 @@ impl RecordingStore {
         contents: &str,
     ) -> Result<Recording, StorageError> {
         let manifest: RecordingManifest = facet_json::from_str(contents)
-            .map_err(|error| StorageError::Json(error.to_string()))?;
+            .map_err(|error| StorageError::Json(crate::diagnostic::json(&error)))?;
         if manifest.schema_version != EVENT_SCHEMA_VERSION {
             return Err(StorageError::UnsupportedManifestSchema {
                 expected: EVENT_SCHEMA_VERSION,
@@ -291,13 +291,13 @@ struct RecordingManifest {
 pub enum StorageError {
     #[error("filesystem operation failed")]
     Io(#[from] std::io::Error),
-    #[error("JSON serialization failed: {0}")]
+    #[error("JSON processing failed: {0}")]
     Json(String),
     #[error("domain transition failed")]
     Domain(#[from] DomainError),
     #[error("recording {0} was not found in storage")]
     MissingRecording(RecordingId),
-    #[error("event line {line} is malformed")]
+    #[error("event line {line} is malformed: {detail}")]
     InvalidEventLine { line: usize, detail: String },
     #[error("event belongs to recording {actual}, expected {expected}")]
     WrongRecording {

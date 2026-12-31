@@ -218,12 +218,7 @@ fn next_packet(
                 if remaining.is_some() {
                     return Ok(None);
                 }
-                if lease.device_stopped() {
-                    // The producer could have published a final packet between
-                    // the empty poll and this check. Drain before reporting it.
-                    if !lease.audio_receiver_mut().is_empty() {
-                        continue;
-                    }
+                if lease.device_stopped()? {
                     if cancellation.is_cancelled() || lease.cancellation_token().is_cancelled() {
                         return Ok(None);
                     }

@@ -25,7 +25,9 @@ impl Results {
                 self.words = Some(Arc::new(words));
                 self.word_error = None;
             }
-            Err(error) => self.word_error = Some(format!("{error:#}").chars().take(512).collect()),
+            Err(error) => {
+                self.word_error = Some(crate::diagnostic::bounded(&format!("{error:#}"), 512));
+            }
         }
     }
 
@@ -41,7 +43,9 @@ impl Results {
                 self.phones = Some(Arc::new(phones));
                 self.phone_error = None;
             }
-            Err(error) => self.phone_error = Some(format!("{error:#}").chars().take(512).collect()),
+            Err(error) => {
+                self.phone_error = Some(crate::diagnostic::bounded(&format!("{error:#}"), 512));
+            }
         }
     }
 

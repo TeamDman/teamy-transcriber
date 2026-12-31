@@ -10,6 +10,7 @@ pub mod crash_report;
 #[cfg(feature = "ctmp-provider")]
 mod ctmp_provider;
 pub mod daemon;
+mod diagnostic;
 pub mod domain;
 #[cfg(feature = "dot")]
 mod dot_bridge;

@@ -18,7 +18,10 @@ use eyre::ensure;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::TryLockError;
 use std::sync::atomic::Ordering;
+
+const INTERRUPTED_WRITER: &str = "Transcript writer panicked. Finish capture and flush pending transcripts before opening another file.";
 
 #[derive(Default)]
 pub(crate) struct RecoveryQueue {
@@ -100,8 +103,11 @@ impl RecoveryQueue {
         if let Some(path) = &explicit {
             let requested = std::path::absolute(path)?;
             for active in &*journals {
-                let active = active.try_lock().map_err(|_error| {
-                    eyre::eyre!("a transcript is busy. Retry opening the file")
+                let active = active.try_lock().map_err(|error| match error {
+                    TryLockError::WouldBlock => {
+                        eyre::eyre!("a transcript is busy. Retry opening the file")
+                    }
+                    TryLockError::Poisoned(_) => eyre::eyre!(INTERRUPTED_WRITER),
                 })?;
                 if let Some(existing) = &active.explicit {
                     let existing = std::path::absolute(existing)?;
@@ -144,11 +150,13 @@ impl RecoveryQueue {
         // journal is saved while its owner still holds the write lock.
         let mut pending_journals = 0;
         let mut needs_flush = false;
+        let mut interrupted = false;
         for file in journals {
             match file.try_lock() {
                 Ok(writer) if !writer.pending() => continue,
-                Err(std::sync::TryLockError::WouldBlock) => {}
-                _ => needs_flush = true,
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => interrupted = true,
+                Ok(_) => needs_flush = true,
             }
             pending_journals += 1;
         }
@@ -162,9 +170,13 @@ impl RecoveryQueue {
             pcm_bytes: bytes(&rows),
             high_water: self.high(),
             pending_journals,
-            issue: needs_flush.then(|| {
-                "A transcript is waiting to be saved. Check the destination and flush.".into()
-            }),
+            issue: if interrupted {
+                Some(INTERRUPTED_WRITER.into())
+            } else {
+                needs_flush.then(|| {
+                    "A transcript is waiting to be saved. Check the destination and flush.".into()
+                })
+            },
         }
     }
 
@@ -216,6 +228,11 @@ impl RecoveryQueue {
             let mut journal = lock(&j);
             if selected.is_none_or(|id| journal.contains(id)) {
                 journal.flush_through(selected);
+                // A prior unwind is recoverable only once this writer has
+                // reconciled every queued row and its closing marker.
+                if journal.finished() && journal.issue.is_none() {
+                    j.clear_poison();
+                }
             }
         }
         for (row, was_pending) in rows.into_iter().zip(waiting) {
@@ -230,16 +247,17 @@ impl RecoveryQueue {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        matches!(
-            self.operation.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock)
-        )
+        matches!(self.operation.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     pub(crate) fn journal_issue(&self) -> Option<String> {
         lock(&self.journals)
             .iter()
-            .find_map(|journal| journal.try_lock().ok()?.issue.clone())
+            .find_map(|journal| match journal.try_lock() {
+                Ok(writer) => writer.issue.clone(),
+                Err(TryLockError::Poisoned(_)) => Some(INTERRUPTED_WRITER.into()),
+                Err(TryLockError::WouldBlock) => None,
+            })
     }
 
     pub(crate) fn local_detail(&self, id: RecordingId) -> Option<(Results, Option<String>)> {

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::TryLockError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -91,7 +92,10 @@ impl PendingCapture {
             && let Err(error) = receipt.save_source(self)
         {
             self.local_only.store(true, Ordering::Release);
-            receipt.issue = Some(format!("audio: {error:#}").chars().take(480).collect());
+            receipt.issue = Some(crate::diagnostic::bounded(
+                &format!("audio: {error:#}"),
+                480,
+            ));
         }
     }
 
@@ -205,12 +209,14 @@ impl PendingCapture {
         }
         let results = lock(&self.results).clone();
         match receipt.save(self, &results, self.journal_done()) {
-            Ok(()) => self
-                .released
-                .store(receipt.phase == SavePhase::Released, Ordering::Release),
+            Ok(()) => {
+                self.receipt.clear_poison();
+                self.released
+                    .store(receipt.phase == SavePhase::Released, Ordering::Release);
+            }
             Err(e) => {
                 self.local_only.store(true, Ordering::Release);
-                receipt.issue = Some(format!("{e:#}").chars().take(480).collect());
+                receipt.issue = Some(crate::diagnostic::bounded(&format!("{e:#}"), 480));
             }
         }
     }
@@ -219,7 +225,11 @@ impl PendingCapture {
         let ready = self.ready.load(Ordering::Acquire);
         let pending = !self.journal_done();
         let results = lock(&self.results);
-        let receipt = self.receipt.try_lock().ok();
+        let (receipt, interrupted) = match self.receipt.try_lock() {
+            Ok(receipt) => (Some(receipt), false),
+            Err(TryLockError::WouldBlock) => (None, false),
+            Err(TryLockError::Poisoned(_)) => (None, true),
+        };
         let source = receipt.as_ref().is_some_and(|r| r.source);
         let metadata = receipt.as_ref().is_some_and(|r| {
             r.source
@@ -235,7 +245,9 @@ impl PendingCapture {
                 || (!self.retained && (self.words || self.phones) && r.normalized.is_none())
         });
         let io = receipt.as_ref().is_some_and(|r| r.issue.is_some());
-        let issue = if io {
+        let issue = if interrupted {
+            Some("Recording save worker panicked. Flush to recheck this window.".into())
+        } else if io {
             Some("Saving failed. Free space or restore the destination, then flush.".into())
         } else if results.failed() {
             Some("Recognition incomplete. Retry the missing stream.".into())
@@ -253,7 +265,7 @@ impl PendingCapture {
             metadata_saved: metadata,
             journal_pending: pending,
             can_retry: ready && !self.saved() && results.failed(),
-            can_flush: ready && !self.saved() && (io || pending || missing_file),
+            can_flush: ready && !self.saved() && (interrupted || io || pending || missing_file),
             retry_id: self.retained.then(|| self.session.to_string()),
             issue,
         }
@@ -269,10 +281,10 @@ impl PendingCapture {
             errors.push(format!("IPA: {e}"));
         }
         drop(results);
-        if let Ok(receipt) = self.receipt.try_lock()
-            && let Some(e) = &receipt.issue
-        {
-            errors.push(e.clone());
+        match self.receipt.try_lock() {
+            Ok(receipt) => errors.extend(receipt.issue.iter().cloned()),
+            Err(TryLockError::Poisoned(_)) => errors.push("Recording save worker panicked".into()),
+            Err(TryLockError::WouldBlock) => {}
         }
         (!errors.is_empty()).then(|| errors.join(" / "))
     }

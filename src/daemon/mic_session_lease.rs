@@ -117,8 +117,15 @@ impl MicSessionLease {
         self.release_inner(reason);
     }
 
-    pub(crate) fn device_stopped(&self) -> bool {
-        self.multiplexer.device_stopped(&self.device_key)
+    pub(crate) fn device_stopped(&self) -> eyre::Result<bool> {
+        let status = self.multiplexer.device_stopped(&self.device_key);
+        // A last callback can land between the empty poll and observing
+        // thread completion. A driver failure must not hide its tail.
+        if self.audio_rx.is_empty() {
+            status
+        } else {
+            Ok(false)
+        }
     }
 
     fn release_inner(&mut self, reason: &str) {

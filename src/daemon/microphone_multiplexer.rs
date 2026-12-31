@@ -194,9 +194,10 @@ impl MicrophoneMultiplexer {
     /// Request cooperative cancellation of one specific session without affecting siblings.
     #[must_use]
     pub fn stop_session(&self, session_id: SessionId) -> bool {
-        let Ok(guard) = self.state.lock() else {
-            return false;
-        };
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.sessions.get(&session_id) {
             entry
                 .session_token
@@ -210,9 +211,10 @@ impl MicrophoneMultiplexer {
     /// Cancel all active sessions and stop all master capture listeners.
     pub fn shutdown_all(&self) {
         let threads: Vec<JoinHandle<()>> = {
-            let Ok(mut guard) = self.state.lock() else {
-                return;
-            };
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for session in guard.sessions.values() {
                 session.session_token.request_cancel("daemon shutting down");
             }
@@ -286,21 +288,36 @@ impl MicrophoneMultiplexer {
         })
     }
 
-    pub(super) fn device_stopped(&self, key: &MicDeviceKey) -> bool {
-        self.state.lock().map_or(true, |state| {
-            state
-                .mics
-                .get(key)
-                .and_then(|m| m.capture_thread.as_ref())
-                .is_none_or(JoinHandle::is_finished)
-        })
+    pub(super) fn device_stopped(&self, key: &MicDeviceKey) -> Result<bool> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_poisoned| eyre::eyre!("microphone multiplexer lock poisoned"))?;
+        let Some(entry) = guard.mics.get(key) else {
+            return Ok(true);
+        };
+        if entry
+            .capture_thread
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return Ok(false);
+        }
+        // Normal cancellation removes the entry first. A reason on a
+        // finished, still-leased device came from its capture driver.
+        if let Some(reason) = entry.master_token.cancellation_reason() {
+            eyre::bail!("Microphone capture failed: {reason}");
+        }
+        Ok(true)
     }
 
     pub(super) fn release_session(&self, session_id: SessionId, device_key: &MicDeviceKey) {
         let handle_to_join = {
-            let Ok(mut guard) = self.state.lock() else {
-                return;
-            };
+            // Even a poisoned state must release the last physical listener.
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.sessions.remove(&session_id);
             let mut stopped_handle = None;
             if let Some(entry) = guard.mics.get_mut(device_key) {
@@ -369,6 +386,31 @@ mod tests {
                 stops.fetch_add(1, Ordering::AcqRel);
             }))
         }
+    }
+
+    #[test]
+    fn poisoned_multiplexer_reports_the_fault_and_releases_the_device() -> Result<()> {
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+        use std::panic::resume_unwind;
+
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mux = MicrophoneMultiplexer::with_driver(Arc::new(CountingDriver {
+            starts: Arc::default(),
+            stops: Arc::clone(&stops),
+        }));
+        let key = MicDeviceKey::new(None);
+        let lease =
+            mux.acquire_session(key.clone(), MicSessionKind::Studio, "fixture", "monitor")?;
+        let _interruption = catch_unwind(AssertUnwindSafe(|| {
+            let _held = mux.state.lock().unwrap();
+            resume_unwind(Box::new(()));
+        }));
+        let cause = mux.device_stopped(&key).unwrap_err();
+        assert!(cause.to_string().contains("lock poisoned"));
+        drop(lease);
+        assert_eq!(stops.load(Ordering::Acquire), 1);
+        Ok(())
     }
 
     #[test]

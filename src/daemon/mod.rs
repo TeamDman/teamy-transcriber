@@ -25,6 +25,10 @@ mod daemon_status_report;
 mod daemon_transcribe_job;
 mod daemon_transport;
 mod detached_process;
+#[cfg(test)]
+mod failing_input;
+#[cfg(test)]
+pub(crate) use failing_input::failing_lease;
 mod idle_shutdown_state;
 mod idle_shutdown_tracker;
 mod inference_priority;

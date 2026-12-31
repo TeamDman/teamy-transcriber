@@ -136,7 +136,7 @@ impl Journal {
         self.issue = self
             .try_flush(through)
             .err()
-            .map(|error| format!("{error:#}").chars().take(480).collect());
+            .map(|error| crate::diagnostic::bounded(&format!("{error:#}"), 480));
         if self.issue.is_none() && !self.rows.is_empty() {
             self.issue = Some("More transcript rows are waiting for a flush.".into());
         }

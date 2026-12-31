@@ -16,7 +16,9 @@ pub trait MicCaptureDriver: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns an error if the capture thread cannot be spawned.
+    /// Returns an error if the capture thread cannot be spawned. On a later
+    /// device failure, stop the master token with a device-only diagnostic
+    /// after publishing the accepted tail. Never include PCM or speech.
     fn start_capture(
         &self,
         device_key: MicDeviceKey,
@@ -62,9 +64,12 @@ impl MicCaptureDriver for LiveMicCaptureDriver {
                 if let Err(error) = outcome
                     && !cancellation.is_cancelled()
                 {
+                    let failure = crate::diagnostic::bounded(&format!("{error:#}"), 480);
+                    // The session tokens remain live to drain their queues.
+                    cancellation.request_cancel(failure.clone());
                     tracing::warn!(
                         device = %device_key,
-                        error = %format!("{error:#}"),
+                        error = %failure,
                         "Daemon master microphone capture exited with error"
                     );
                 }

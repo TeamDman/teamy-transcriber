@@ -16,6 +16,7 @@ use crate::recording_prune::checked_directory;
 use crate::recording_prune::checked_file;
 use crate::storage::RecordingStore;
 use chrono::Utc;
+use eyre::Context;
 use eyre::Result;
 use eyre::ensure;
 use eyre::eyre;
@@ -52,11 +53,20 @@ fn confirmed_source(store: &RecordingStore, id: RecordingId) -> Result<LiveAudio
         let first = buf
             .split(|b| *b == b'\n')
             .take(3)
-            .map(|line| -> Result<EventRecord> {
-                Ok(facet_json::from_str(std::str::from_utf8(line)?)?)
+            .enumerate()
+            .map(|(index, line)| -> Result<EventRecord> {
+                let line_no = index + 1;
+                let text = std::str::from_utf8(line)
+                    .wrap_err_with(|| format!("capture receipt line {line_no}"))?;
+                facet_json::from_str(text).map_err(|error| {
+                    eyre!(
+                        "capture receipt line {line_no}: {}",
+                        crate::diagnostic::json(&error)
+                    )
+                })
             })
             .collect::<Result<Vec<_>>>()
-            .map_err(|_error| eyre!("capture receipts are incomplete"))?;
+            .map_err(|e| eyre!("capture receipts are incomplete: {e:#}"))?;
         let [
             EventRecord {
                 event: Event::RecordingCreated { source, .. },
@@ -80,12 +90,14 @@ fn confirmed_source(store: &RecordingStore, id: RecordingId) -> Result<LiveAudio
         );
         source.clone()
     } else {
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         checked_file(&store.manifest_path(id), 4 * 1024 * 1024)?
             .take(4 * 1024 * 1024 + 1)
-            .read_to_string(&mut text)?;
-        let rec = RecordingStore::parse_manifest(id, &text)
-            .map_err(|_error| eyre!("capture manifest is incomplete"))?;
+            .read_to_end(&mut bytes)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| eyre!("invalid capture manifest encoding: {e}"))?;
+        let rec = RecordingStore::parse_manifest(id, text)
+            .map_err(|e| eyre!("capture manifest is incomplete: {e}"))?;
         ensure!(
             rec.status == RecordingStatus::Saved,
             "only finalized live recordings can be retried"

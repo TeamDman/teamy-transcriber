@@ -4906,6 +4906,7 @@ dependencies = [
  "teamy-dot-bridge-protocol",
  "teamy-facet",
  "teamy-facet-csv",
+ "teamy-facet-format",
  "teamy-facet-json",
  "teamy-facet-pretty",
  "teamy-figue",

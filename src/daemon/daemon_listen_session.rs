@@ -276,7 +276,7 @@ async fn receive_packet(
             );
         }
         Ok(Err(RecvError::Closed)) => return Ok(false),
-        Err(_timeout) => {}
+        Err(_timeout) => return Ok(!lease.device_stopped()?),
     }
     Ok(true)
 }
@@ -433,4 +433,37 @@ fn amplitude_to_permille(value: f32) -> u16 {
     )]
     let permille = (clamped * 1000.0).round() as u16;
     permille.min(1000)
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daemon_listen_drains_before_reporting_a_failed_master() -> Result<()> {
+        let mut lease = crate::daemon::failing_lease()?;
+        let mut window = LiveWindowBuffer::new(5000);
+        let mut level = (0.0, 0.0, 0, Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancellation = CancellationToken::new();
+        let error = loop {
+            match receive_packet(
+                &mut lease,
+                "fixture",
+                &mut window,
+                &mut level,
+                Some(deadline),
+                &cancellation,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Err(eyre::eyre!("failed master ended without its cause")),
+                Err(reason) => break reason,
+            }
+        };
+        assert!(error.to_string().contains("synthetic device disconnected"));
+        assert_eq!(window.take_all(true).unwrap().2, vec![0.25; 160]);
+        Ok(())
+    }
 }
