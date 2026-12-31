@@ -1,0 +1,26 @@
+# Source-only distribution. See PROVENANCE.md. No build scripts or binaries.
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+crate-type = ["rlib"]
+doctest = false
+
+[features]
+default = ["std"]
+std = []
+c-api = []
+
+[package.metadata.upstream]
+rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
+src-tree = "f596a55ada330c910aa9c13bd56b6475279cfb08"
