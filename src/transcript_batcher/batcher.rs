@@ -922,6 +922,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep one deterministic batch timeline beside its expected payloads"
+    )]
     fn toggling_ipa_while_armed_applies_immediately_and_preserves_queued_payloads_verbatim() {
         use crate::transcript::TranscriptTextMode;
         let now = Instant::now();

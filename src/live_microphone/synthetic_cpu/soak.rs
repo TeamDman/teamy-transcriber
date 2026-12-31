@@ -36,7 +36,7 @@ impl Counters {
                 phonemes,
                 ..
             } => {
-                assert!(phonemes.is_empty());
+                assert_eq!(phonemes.len(), 0);
                 if let Some(queued) = self.pending.remove(&recording_id) {
                     self.latencies.push(queued.elapsed().as_millis());
                 }
@@ -59,9 +59,8 @@ fn paced_studio_cpu_soak() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = AppHome(temp.path().join("app"));
     let store = RecordingStore::new(home.as_ref());
-    let package = WhisperModelDir::from(
-        PathBuf::from(std::env::var("TEAMY_TEST_TINYASR_PACK")?).canonicalize()?,
-    );
+    let dir = PathBuf::from(std::env::var("TEAMY_TEST_TINYASR_PACK")?);
+    let package = WhisperModelDir::from(dir.canonicalize()?);
     let mut samples = synthetic_utterance()?;
     // Pad each utterance to a 20ms packet boundary and force speech end.
     samples.resize(samples.len().next_multiple_of(320) + 16_000, 0.0);

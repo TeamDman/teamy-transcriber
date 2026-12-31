@@ -126,7 +126,7 @@ fn legacy_defaults_are_read_only_and_invalid_candidates_never_replace_them() -> 
             "--save",
         ],
     ] {
-        assert!(!run(home, args, false)?.is_empty());
+        assert!(run(home, args, false)?.split_whitespace().next().is_some());
         assert!(!file.exists());
     }
     assert_eq!(inventory(home)?.selected, SpeechEngine::Whisper);
@@ -146,9 +146,7 @@ fn unknown_schema_fails_closed() -> Result<()> {
 }
 
 #[cfg(feature = "tinyasr-cpu")]
-#[test]
-#[ignore = "requires the pinned data-only model and synthetic SAPI fixture directory"]
-fn real_int4_package_uses_cpu_preserves_times_and_rejects_invalid_replacement() -> Result<()> {
+fn check_finalized_speech_and_silence(home: &Path, fixtures: &Path, wav: &str) -> Result<()> {
     use facet::Facet;
     use teamy_transcriber::cli::transcribe::TranscribeSegment;
     use teamy_transcriber::speech::Comparison;
@@ -163,74 +161,6 @@ fn real_int4_package_uses_cpu_preserves_times_and_rejects_invalid_replacement() 
         output_path: Option<String>,
     }
 
-    let temp = tempfile::tempdir()?;
-    let home = temp.path();
-    let file = home.join("speech-model.json");
-    let dir = std::env::var("TEAMY_TEST_TINYASR_PACK")?;
-    let fixtures = std::path::PathBuf::from(std::env::var("TEAMY_TEST_SAPI_FIXTURES")?);
-    let ordinary = fixtures.join("ordinary.wav");
-    for (name, digest) in [
-        (
-            "ordinary.wav",
-            "f8530fc4df580da1341a34b2249a5789b682a54600023227bf6a4066ba8e9a54",
-        ),
-        (
-            "noise.wav",
-            "b3808edf7f2f53b8ce810dbb42b3d76d6fa3ee54ad21f6beb921da90aa54c5af",
-        ),
-    ] {
-        use sha2::Digest;
-        assert_eq!(
-            format!(
-                "{:x}",
-                sha2::Sha256::digest(std::fs::read(fixtures.join(name))?)
-            ),
-            digest
-        );
-    }
-    let wav = ordinary.to_str().unwrap();
-    let check = [
-        "model",
-        "speech",
-        "--engine",
-        "tinyasr",
-        "--model-dir",
-        &dir,
-        "--language",
-        "en",
-        "--device",
-        "cpu",
-    ];
-    let result: Inventory = facet_json::from_str(&run(home, &check, true)?)?;
-    assert_eq!(result.selected, SpeechEngine::Whisper);
-    assert!(!result.saved && !file.exists());
-    let mut select = check.to_vec();
-    select.push("--save");
-    run(home, &select, true)?;
-    let saved = std::fs::read(&file)?;
-    let listing = inventory(home)?;
-    assert_eq!(listing.selected, SpeechEngine::Tinyasr);
-    let tiny = listing
-        .packages
-        .iter()
-        .find(|p| p.engine == SpeechEngine::Tinyasr)
-        .unwrap();
-    assert!(tiny.available && tiny.vad_present && tiny.revision.is_some());
-    let show = run(home, &["model", "show"], true)?;
-    assert!(show.contains("en-ru-uk") && show.contains("No automatic download"));
-    assert!(run(home, &["doctor"], true)?.contains("tinyasr-int4-cpu-en"));
-    // The unrelated legacy selector cannot strand an otherwise usable CPU engine.
-    std::fs::write(
-        home.join("model-selection.json"),
-        b"invalid legacy selection",
-    )?;
-    assert!(
-        inventory(home)?
-            .packages
-            .iter()
-            .any(|p| p.available && p.engine == SpeechEngine::Tinyasr)
-    );
-    run(home, &select, true)?;
     let report: Comparison =
         facet_json::from_str(&run(home, &["model", "compare", "--audio", wav], true)?)?;
     assert!(report.partial_updates > 0);
@@ -302,11 +232,87 @@ fn real_int4_package_uses_cpu_preserves_times_and_rejects_invalid_replacement() 
     )?)?;
     assert!(empty.no_speech && empty.segments.is_empty());
     let recording = store.load_recording(id)?;
-    assert!(recording.transcripts.is_empty());
+    assert!(recording.transcripts.is_empty() && recording.clips.len() == 1);
     assert_eq!(
         recording.clips[0].status,
         teamy_transcriber::domain::ClipStatus::NoSpeech
     );
+    Ok(())
+}
+
+#[cfg(feature = "tinyasr-cpu")]
+#[test]
+#[ignore = "requires the pinned data-only model and synthetic SAPI fixture directory"]
+fn real_int4_package_uses_cpu_preserves_times_and_rejects_invalid_replacement() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let file = home.join("speech-model.json");
+    let dir = std::env::var("TEAMY_TEST_TINYASR_PACK")?;
+    let fixtures = std::path::PathBuf::from(std::env::var("TEAMY_TEST_SAPI_FIXTURES")?);
+    let ordinary = fixtures.join("ordinary.wav");
+    for (name, digest) in [
+        (
+            "ordinary.wav",
+            "f8530fc4df580da1341a34b2249a5789b682a54600023227bf6a4066ba8e9a54",
+        ),
+        (
+            "noise.wav",
+            "b3808edf7f2f53b8ce810dbb42b3d76d6fa3ee54ad21f6beb921da90aa54c5af",
+        ),
+    ] {
+        use sha2::Digest;
+        assert_eq!(
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(std::fs::read(fixtures.join(name))?)
+            ),
+            digest
+        );
+    }
+    let wav = ordinary.to_str().unwrap();
+    let check = [
+        "model",
+        "speech",
+        "--engine",
+        "tinyasr",
+        "--model-dir",
+        &dir,
+        "--language",
+        "en",
+        "--device",
+        "cpu",
+    ];
+    let result: Inventory = facet_json::from_str(&run(home, &check, true)?)?;
+    assert_eq!(result.selected, SpeechEngine::Whisper);
+    assert!(!result.saved && !file.exists());
+    let mut select = check.to_vec();
+    select.push("--save");
+    run(home, &select, true)?;
+    let saved = std::fs::read(&file)?;
+    let listing = inventory(home)?;
+    assert_eq!(listing.selected, SpeechEngine::Tinyasr);
+    let tiny = listing
+        .packages
+        .iter()
+        .find(|p| p.engine == SpeechEngine::Tinyasr)
+        .unwrap();
+    assert!(tiny.available && tiny.vad_present && tiny.revision.is_some());
+    let show = run(home, &["model", "show"], true)?;
+    assert!(show.contains("en-ru-uk") && show.contains("No automatic download"));
+    assert!(run(home, &["doctor"], true)?.contains("tinyasr-int4-cpu-en"));
+    // The unrelated legacy selector cannot strand an otherwise usable CPU engine.
+    std::fs::write(
+        home.join("model-selection.json"),
+        b"invalid legacy selection",
+    )?;
+    assert!(
+        inventory(home)?
+            .packages
+            .iter()
+            .any(|p| p.available && p.engine == SpeechEngine::Tinyasr)
+    );
+    run(home, &select, true)?;
+    check_finalized_speech_and_silence(home, &fixtures, wav)?;
     run(
         home,
         &[

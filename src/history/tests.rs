@@ -4,6 +4,10 @@ use crate::paths::AppHome;
 use crate::ui_egui::transcript_directory::TranscriptDirectory;
 use chrono::DateTime;
 use chrono::Utc;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file;
 
 #[test]
 fn groups_pairs_orphans_legacy_and_interrupted_writers_without_rewriting() -> Result<()> {
@@ -68,7 +72,7 @@ fn groups_pairs_orphans_legacy_and_interrupted_writers_without_rewriting() -> Re
     let recovered = folder.select(&open.id)?;
     assert_eq!(recovered.entry.state, "Incomplete");
     assert_eq!(recovered.text.trim(), "torn");
-    assert!(!recovered.warnings.is_empty());
+    assert_ne!(recovered.warnings.len(), 0);
     assert_eq!(fs::read(path)?, bytes);
     assert_eq!(folder.select("lone")?.text, "text only");
     assert_eq!(folder.select("file:older.txt")?.text, "legacy");
@@ -78,9 +82,9 @@ fn groups_pairs_orphans_legacy_and_interrupted_writers_without_rewriting() -> Re
             .journal
             .contains("notes")
     );
-    assert!(folder.select("../older.txt").is_err());
-    assert!(folder.select("other/unused").is_err());
-    assert!(folder.select(&path.display().to_string()).is_err());
+    let _rejection = folder.select("../older.txt").unwrap_err();
+    let _rejection = folder.select("other/unused").unwrap_err();
+    let _rejection = folder.select(&path.display().to_string()).unwrap_err();
     Ok(())
 }
 
@@ -104,7 +108,7 @@ fn invalid_or_unavailable_message_links_cannot_pull_in_unrelated_text() -> Resul
         unavailable: 0,
     };
     message.save(&root)?;
-    assert!(folder.select(&key).is_err());
+    let _rejection = folder.select(&key).unwrap_err();
     message.sources[0].0 = "bounded.detailed.ndjson".into();
     message.save(&root)?;
     let missing = folder.select(&key)?;
@@ -116,15 +120,14 @@ fn invalid_or_unavailable_message_links_cannot_pull_in_unrelated_text() -> Resul
     let duplicate = folder.select(&key)?;
     assert!(!duplicate.text.contains("wrong") && !duplicate.warnings.is_empty());
     let home = AppHome(tmp.path().to_owned());
-    assert!(TranscriptFolder::resolve(&home, &TranscriptDirectory::Default, true).is_err());
-    assert!(
-        TranscriptFolder::resolve(
-            &home,
-            &TranscriptDirectory::Custom(home.join("private/transcripts")),
-            false
-        )
-        .is_err()
-    );
+    let _rejection =
+        TranscriptFolder::resolve(&home, &TranscriptDirectory::Default, true).unwrap_err();
+    let _rejection = TranscriptFolder::resolve(
+        &home,
+        &TranscriptDirectory::Custom(home.join("private/transcripts")),
+        false,
+    )
+    .unwrap_err();
     Ok(())
 }
 
@@ -133,10 +136,10 @@ fn private_aliases_and_missing_custom_folders_fail_closed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = AppHome(tmp.path().to_owned());
     let folder = |path| TranscriptFolder::resolve(&home, &TranscriptDirectory::Custom(path), false);
-    assert!(folder(home.join("other/../private/transcripts")).is_err());
+    let _rejection = folder(home.join("other/../private/transcripts")).unwrap_err();
     let missing = home.join("never-created");
     let custom = folder(missing.clone())?;
-    assert!(custom.list().is_err());
+    let _rejection = custom.list().unwrap_err();
     assert!(custom.validate(true).is_err());
     assert!(!missing.exists());
     fs::create_dir_all(home.join("private/transcripts"))?;
@@ -148,13 +151,13 @@ fn private_aliases_and_missing_custom_folders_fail_closed() -> Result<()> {
     );
     let alias = home.join("alias");
     #[cfg(windows)]
-    let link = std::os::windows::fs::symlink_dir(home.join("private/transcripts"), &alias);
+    let link = symlink_dir(home.join("private/transcripts"), &alias);
     #[cfg(unix)]
     let link = std::os::unix::fs::symlink(home.join("private/transcripts"), &alias);
     #[cfg(any(unix, windows))]
     if link.is_ok() {
         let aliased = folder(alias)?;
-        assert!(aliased.list().is_err());
+        let _rejection = aliased.list().unwrap_err();
         assert!(aliased.validate(true).is_err());
     }
     Ok(())
@@ -189,7 +192,7 @@ fn never_follow_a_file_link_or_recurse() -> Result<()> {
     fs::write(&target, "synthetic")?;
     let link = root.join("link.plain.txt");
     #[cfg(windows)]
-    if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+    if let Err(e) = symlink_file(&target, &link) {
         if e.raw_os_error() == Some(1314) {
             return Ok(());
         }
@@ -198,7 +201,7 @@ fn never_follow_a_file_link_or_recurse() -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link)?;
     assert!(checked(&root, &link).is_err());
-    assert!(TranscriptFolder::fixture(root).list()?.is_empty());
+    assert_eq!(TranscriptFolder::fixture(root).list()?.len(), 0);
     Ok(())
 }
 
@@ -226,7 +229,7 @@ fn recovers_legacy_and_multi_block_interwoven_appendices_in_chronological_order(
     );
     fs::write(root.join(format!("{legacy_id}.appendix.json")), legacy_json)?;
     let legacy_preview = folder.select(&format!("message:{legacy_id}"))?;
-    assert!(legacy_preview.warnings.is_empty());
+    assert_eq!(legacy_preview.warnings.len(), 0);
     assert_eq!(legacy_preview.typed, "legacy middle note");
     assert_eq!(
         legacy_preview.text,
@@ -265,7 +268,7 @@ fn recovers_legacy_and_multi_block_interwoven_appendices_in_chronological_order(
     };
     multi_message.save(&root)?;
     let multi_preview = folder.select(&format!("message:{multi_id}"))?;
-    assert!(multi_preview.warnings.is_empty());
+    assert_eq!(multi_preview.warnings.len(), 0);
     assert_eq!(
         multi_preview.text,
         concat!(

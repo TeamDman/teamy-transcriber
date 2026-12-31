@@ -139,6 +139,7 @@ mod tests {
     use crate::daemon::write_json_line;
     use teamy_cancellation::CancellationToken;
     use tokio::io::BufReader;
+    use tokio::sync::mpsc::channel;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ctmp_listen_stream_from_spawn_blocking_delivers_daemon_utterances_without_panicking()
@@ -174,7 +175,7 @@ mod tests {
 
         DaemonEndpoint::new(&app_home, 15, address).publish(&app_home)?;
 
-        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel::<CtmpStreamEvent>(16);
+        let (events_tx, mut events_rx) = channel::<CtmpStreamEvent>(16);
         let token = CancellationToken::new();
         let stream_home = app_home.clone();
         let stream_cache = cache_home.clone();

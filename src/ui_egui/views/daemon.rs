@@ -1656,6 +1656,122 @@ mod tests {
         assert!(format_idle_policy(false, 15, None).contains("not running"));
     }
 
+    fn check_embedded_buttons(
+        ctx: &Context,
+        state: &mut DaemonViewState,
+        status: &DaemonStatusReport,
+        studio_id: SessionId,
+    ) {
+        // Clicking "Open Backlog" emits DaemonViewAction::OpenBacklog.
+        let jumped = click_button(
+            ctx,
+            state,
+            DaemonHostingMode::Embedded,
+            status,
+            false,
+            true,
+            "Open Backlog",
+        );
+        assert_eq!(jumped.action, Some(DaemonViewAction::OpenBacklog));
+
+        // Clicking "Refresh" triggers a refresh request cleanly.
+        let refreshed = click_button(
+            ctx,
+            state,
+            DaemonHostingMode::Embedded,
+            status,
+            false,
+            true,
+            "Refresh",
+        );
+        assert!(refreshed.refresh_requested);
+
+        // Clicking "Stop observing all" toggles off both concurrent observed sessions.
+        let stopped_all = click_button(
+            ctx,
+            state,
+            DaemonHostingMode::Embedded,
+            status,
+            false,
+            true,
+            "Stop observing all",
+        );
+        assert_eq!(stopped_all.observe_toggles.len(), 2);
+        assert!(stopped_all.observe_toggles.iter().all(|(_, obs)| !obs));
+
+        // Clicking "Stop" emits the corresponding active session ID.
+        let stopped_session = click_button(
+            ctx,
+            state,
+            DaemonHostingMode::Embedded,
+            status,
+            false,
+            true,
+            "Stop",
+        );
+        assert_eq!(stopped_session.stop_sessions, vec![studio_id]);
+
+        // While active sessions/backlog exist, clicking "Unload idle models" must NOT fire.
+        let blocked_unload = click_button(
+            ctx,
+            state,
+            DaemonHostingMode::Embedded,
+            status,
+            false,
+            true,
+            "Unload idle models",
+        );
+        assert!(!blocked_unload.unload_requested);
+    }
+
+    fn check_external_and_disconnected(ctx: &Context, state: &mut DaemonViewState) {
+        // 2. External idle daemon with models loaded -> Unload idle models IS allowed.
+        state.detach_all_observers();
+        let mut external_status = populated_status();
+        external_status.active_leases.clear();
+        external_status.active_sessions.clear();
+        external_status.backlog_queued = 0;
+        external_status.backlog_running = 0;
+        let external = run_frame(
+            ctx,
+            state,
+            DaemonHostingMode::External,
+            &external_status,
+            false,
+            false,
+            vec![],
+        );
+        assert!(external.contains("External resident daemon"));
+        assert!(external.contains("CONNECTED"));
+        let unloaded = click_button(
+            ctx,
+            state,
+            DaemonHostingMode::External,
+            &external_status,
+            false,
+            false,
+            "Unload idle models",
+        );
+        assert!(unloaded.unload_requested);
+
+        // 3. Disconnected state renders cleanly without panicking.
+        let offline = DaemonStatusReport::not_running(15);
+        let mut offline_state = DaemonViewState::fixture(None);
+        let disconnected = run_frame(
+            ctx,
+            &mut offline_state,
+            DaemonHostingMode::Disconnected,
+            &offline,
+            false,
+            false,
+            vec![],
+        );
+        assert!(disconnected.contains("Disconnected"));
+        assert!(disconnected.contains("DISCONNECTED"));
+        assert!(disconnected.contains("No active microphone leases."));
+        assert!(disconnected.contains("No active live sessions."));
+    }
+
     #[test]
     fn daemon_view_renders_embedded_external_disconnected_and_live_session_monitors() {
         let ctx = Context::default();
@@ -1724,112 +1840,9 @@ mod tests {
         assert!(embedded.contains("Live Voice notebook utterance"));
         assert!(embedded.contains("transcripts/studio.detailed.ndjson"));
 
-        // Clicking "Open Backlog" emits DaemonViewAction::OpenBacklog.
-        let jumped = click_button(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::Embedded,
-            &status,
-            false,
-            true,
-            "Open Backlog",
-        );
-        assert_eq!(jumped.action, Some(DaemonViewAction::OpenBacklog));
+        check_embedded_buttons(&ctx, &mut state, &status, studio_id);
 
-        // Clicking "Refresh" triggers a refresh request cleanly.
-        let refreshed = click_button(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::Embedded,
-            &status,
-            false,
-            true,
-            "Refresh",
-        );
-        assert!(refreshed.refresh_requested);
-
-        // Clicking "Stop observing all" toggles off both concurrent observed sessions.
-        let stopped_all = click_button(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::Embedded,
-            &status,
-            false,
-            true,
-            "Stop observing all",
-        );
-        assert_eq!(stopped_all.observe_toggles.len(), 2);
-        assert!(stopped_all.observe_toggles.iter().all(|(_, obs)| !obs));
-
-        // Clicking "Stop" emits the corresponding active session ID.
-        let stopped_session = click_button(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::Embedded,
-            &status,
-            false,
-            true,
-            "Stop",
-        );
-        assert_eq!(stopped_session.stop_sessions, vec![studio_id]);
-
-        // While active sessions/backlog exist, clicking "Unload idle models" must NOT fire.
-        let blocked_unload = click_button(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::Embedded,
-            &status,
-            false,
-            true,
-            "Unload idle models",
-        );
-        assert!(!blocked_unload.unload_requested);
-
-        // 2. External idle daemon with models loaded -> Unload idle models IS allowed.
-        state.detach_all_observers();
-        let mut external_status = populated_status();
-        external_status.active_leases.clear();
-        external_status.active_sessions.clear();
-        external_status.backlog_queued = 0;
-        external_status.backlog_running = 0;
-        let external = run_frame(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::External,
-            &external_status,
-            false,
-            false,
-            vec![],
-        );
-        assert!(external.contains("External resident daemon"));
-        assert!(external.contains("CONNECTED"));
-        let unloaded = click_button(
-            &ctx,
-            &mut state,
-            DaemonHostingMode::External,
-            &external_status,
-            false,
-            false,
-            "Unload idle models",
-        );
-        assert!(unloaded.unload_requested);
-
-        // 3. Disconnected state renders cleanly without panicking.
-        let offline = DaemonStatusReport::not_running(15);
-        let mut offline_state = DaemonViewState::fixture(None);
-        let disconnected = run_frame(
-            &ctx,
-            &mut offline_state,
-            DaemonHostingMode::Disconnected,
-            &offline,
-            false,
-            false,
-            vec![],
-        );
-        assert!(disconnected.contains("Disconnected"));
-        assert!(disconnected.contains("DISCONNECTED"));
-        assert!(disconnected.contains("No active microphone leases."));
-        assert!(disconnected.contains("No active live sessions."));
+        check_external_and_disconnected(&ctx, &mut state);
     }
 
     #[test]

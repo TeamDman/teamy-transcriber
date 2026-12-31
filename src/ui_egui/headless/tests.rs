@@ -35,7 +35,7 @@ fn paint(
 
 fn click(ctx: &Context, draw: &mut impl FnMut(&mut Ui), text: &str) -> Result<Vec<OutputCommand>> {
     let (frame, commands) = paint(ctx, vec![], draw);
-    assert!(commands.is_empty());
+    assert_eq!(commands.len(), 0);
     let pos = frame.center(text)?;
     let button = |pressed| Event::PointerButton {
         pos,
@@ -43,10 +43,11 @@ fn click(ctx: &Context, draw: &mut impl FnMut(&mut Ui), text: &str) -> Result<Ve
         pressed,
         modifiers: Modifiers::NONE,
     };
-    assert!(
+    assert_eq!(
         paint(ctx, vec![Event::PointerMoved(pos), button(true)], draw)
             .1
-            .is_empty()
+            .len(),
+        0
     );
     Ok(paint(ctx, vec![button(false)], draw).1)
 }
@@ -75,36 +76,37 @@ fn overlay_editor_and_history_copy_keep_one_local_message() -> Result<()> {
     let ctx = Context::default();
     {
         let mut show = |ui: &mut Ui| editor.popup_body(ui, &viewport.studio, document);
-        assert!(paint(&ctx, vec![], &mut show).1.is_empty());
-        assert!(
+        assert_eq!(paint(&ctx, vec![], &mut show).1.len(), 0);
+        assert_eq!(
             paint(&ctx, vec![Event::Paste("typed context".into())], &mut show)
                 .1
-                .is_empty()
+                .len(),
+            0
         );
-        assert!(click(&ctx, &mut show, "Done")?.is_empty());
-    }
+        assert_eq!(click(&ctx, &mut show, "Done")?.len(), 0);
+    };
     assert!(!editor.visible);
     {
         let data = viewport.studio.lock().unwrap();
         assert_eq!(data.active_document().appendix.text(), "typed context");
         assert_eq!(data.active_document().appendix.revision, 1);
         assert_eq!(data.sharing_status(), (false, 0));
-    }
+    };
     drop(viewport);
     let preview = folder.select(&format!("message:{document}"))?;
-    assert!(preview.warnings.is_empty());
+    assert_eq!(preview.warnings.len(), 0);
     let mut history = HistoryView::fixture(folder.list()?, preview);
     let mut controls = ControlBarState::default();
     let mut show = |ui: &mut Ui| history.show(ui, &mut controls, None);
     let ctx = Context::default();
-    assert!(paint(&ctx, vec![], &mut show).1.is_empty());
+    assert_eq!(paint(&ctx, vec![], &mut show).1.len(), 0);
     let copied = click(&ctx, &mut show, "Copy message")?;
     assert!(
         matches!(copied.as_slice(),[OutputCommand::CopyText(text)] if text=="Blue bird\n\nAppendix (typed)\ntyped context")
     );
     // A fresh frame accommodates the new confirmation bar.
-    assert!(paint(&ctx, vec![], &mut show).1.is_empty());
-    assert!(click(&ctx, &mut show, "Typed only")?.is_empty());
+    assert_eq!(paint(&ctx, vec![], &mut show).1.len(), 0);
+    assert_eq!(click(&ctx, &mut show, "Typed only")?.len(), 0);
     let copied = click(&ctx, &mut show, "Copy text")?;
     assert!(matches!(copied.as_slice(),[OutputCommand::CopyText(text)] if text=="typed context"));
     Ok(())
@@ -165,7 +167,7 @@ fn multi_block_appendix_editor_adds_and_deletes_timestamped_blocks() -> Result<(
         assert_eq!(entries[0].text, "first block");
         assert_eq!(entries[1].text, "second block");
         assert!(entries[1].created_at >= entries[0].created_at);
-    }
+    };
 
     // Clicking the first visible "Delete" button removes the first block cleanly.
     let after_delete = viewport.click(&with_both, "Delete")?;
@@ -192,7 +194,7 @@ fn compact_hotkeys_keep_both_actions_beside_their_binding_in_each_theme() {
             ui.set_width(634.0);
             screenshots::hotkey_fixture(ui, &mut state);
         });
-        assert!(actions.is_empty());
+        assert_eq!(actions.len(), 0);
         let rows = |label: &str| {
             frame
                 .0
@@ -242,10 +244,10 @@ fn theme_switch_preserves_log_filters_and_retained_records() {
         for (filter, found) in [("missing", false), ("FIXTURE", true)] {
             state.view.filter = filter.into();
             let (frame, actions) = paint(&ctx, vec![], &mut |ui| {
-                event_log::show(ui, &mut state, &buffer)
+                event_log::show(ui, &mut state, &buffer);
             });
             assert_eq!(frame.contains("Synthetic issue"), found);
-            assert!(actions.is_empty());
+            assert_eq!(actions.len(), 0);
         }
         assert_eq!(buffer.records_since(&mut 0).len(), 1);
     }
@@ -271,10 +273,10 @@ fn theme_picker_operates_while_capture_controls_are_disabled() -> Result<()> {
         ("Light", "Dark", Theme::Dark),
         ("Dark", "System", Theme::Dark),
     ] {
-        assert!(click(&ctx, &mut draw, label)?.is_empty());
-        assert!(click(&ctx, &mut draw, choice)?.is_empty());
+        assert_eq!(click(&ctx, &mut draw, label)?.len(), 0);
+        assert_eq!(click(&ctx, &mut draw, choice)?.len(), 0);
         let (frame, commands) = paint(&ctx, vec![], &mut draw);
-        assert!(commands.is_empty());
+        assert_eq!(commands.len(), 0);
         assert!(frame.contains(choice));
         assert_eq!(ctx.theme(), expected);
     }

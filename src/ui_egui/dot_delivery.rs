@@ -1832,6 +1832,10 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a single trace subscriber observes the complete mock delivery and retry sequence"
+    )]
     fn live_ipa_off_to_on_preserves_in_flight_and_queued_payloads_and_logs_transition() {
         use teamy_tracing::capture::CaptureLayer;
         use teamy_tracing::capture::LogBuffer;

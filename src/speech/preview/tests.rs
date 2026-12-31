@@ -31,7 +31,7 @@ fn dropped_block_invalidates_a_whole_preview_until_the_next_boundary() {
     preview.push(&[0.5; 512], true);
     rx.try_recv().unwrap_err();
     preview.clear();
-    assert!(rx.try_recv().unwrap().1.is_empty());
+    assert_eq!(rx.try_recv().unwrap().1.len(), 0);
     preview.push(&[0.25; 512], true);
     assert_eq!(rx.try_recv().unwrap().1, [0.25; 512]);
 }

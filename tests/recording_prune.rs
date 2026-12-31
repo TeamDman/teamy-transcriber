@@ -240,10 +240,9 @@ fn preview_only_quiet_finished_originals_then_quarantine_and_restore() -> Result
     assert_eq!(run(home, &restore)?.moved, 1);
     assert_eq!(fs::read(path)?, original);
     assert_eq!(run(home, &restore)?.moved, 0);
-    assert!(
-        run(home, &["--below-ms", "120"])?
-            .available_batches
-            .is_empty()
+    assert_eq!(
+        run(home, &["--below-ms", "120"])?.available_batches,
+        Vec::<String>::new()
     );
     Ok(())
 }
@@ -275,10 +274,9 @@ fn partial_private_batch_is_recoverable_but_modified_audio_stays_quarantined() -
     assert!(private.recording_dir(busy).exists());
     drop(lease);
     let batch = moved.batch_id.unwrap();
-    assert!(
-        run(home, &["--below-ms", "120"])?
-            .available_batches
-            .is_empty()
+    assert_eq!(
+        run(home, &["--below-ms", "120"])?.available_batches,
+        Vec::<String>::new()
     );
     assert_eq!(
         run(home, &options)?.available_batches,

@@ -223,7 +223,7 @@ mod tests {
             r#"{{"document":"{doc_id}","revision":2,"updated_at":"2026-12-23T11:01:02Z","typed":"legacy note\nline 2","sources":[],"unavailable":0}}"#
         );
         let parsed: SavedMessage = facet_json::from_str(&legacy_json).unwrap();
-        assert!(parsed.entries.is_empty());
+        assert_eq!(parsed.entries.len(), 0);
         let resolved = parsed.resolved_entries();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, doc_id);

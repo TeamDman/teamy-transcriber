@@ -45,8 +45,10 @@ fn appendix_recovers_exact_document_after_loss_of_live_owner() -> Result<()> {
     let original = event(1, "earlier")? + &event(2, "chosen")? + &event(3, "later")?;
     fs::write(&path, &original)?;
     fs::write(&second, event(2, "rotated")?)?;
-    let mut studio = StudioData::default();
-    studio.composer_folder = Some(folder.clone());
+    let mut studio = StudioData {
+        composer_folder: Some(folder.clone()),
+        ..StudioData::default()
+    };
     studio.append_utterance(speech(1, path.clone(), "earlier"));
     studio.new_document();
     studio.append_utterance(speech(2, path.clone(), "chosen"));
@@ -57,7 +59,7 @@ fn appendix_recovers_exact_document_after_loss_of_live_owner() -> Result<()> {
         text: "initial".into(),
     };
     studio.composer(first.clone()).unwrap();
-    assert!(studio.composer(first).is_err());
+    let _rejection = studio.composer(first).unwrap_err();
     studio
         .composer(ComposerCommand::Edit {
             document,
@@ -77,7 +79,7 @@ fn appendix_recovers_exact_document_after_loss_of_live_owner() -> Result<()> {
     assert!(!format!("{reply:?}").contains("note α"));
     assert_eq!(studio.sharing_status(), (false, 0));
     #[cfg(feature = "dot")]
-    assert!(studio.collect_unsent_dot_utterances().is_empty());
+    assert_eq!(studio.collect_unsent_dot_utterances().len(), 0);
     // Recover the completed atomic revision from disk BEFORE Drop or normal shutdown.
     let key = reply.history_id.unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -90,18 +92,16 @@ fn appendix_recovers_exact_document_after_loss_of_live_owner() -> Result<()> {
         before.text,
         "chosen\nrotated\n\nAppendix (typed)\nnote α\nhttps://example.invalid"
     );
-    assert!(before.warnings.is_empty());
+    assert_eq!(before.warnings.len(), 0);
     assert!(before.timeline.contains("[2026-12-23T10:00:00Z] Mic"));
     studio.new_document();
-    assert!(
-        studio
-            .composer(ComposerCommand::Edit {
-                document,
-                revision: 3,
-                text: "stale".into()
-            })
-            .is_err()
-    );
+    let _rejection = studio
+        .composer(ComposerCommand::Edit {
+            document,
+            revision: 3,
+            text: "stale".into(),
+        })
+        .unwrap_err();
     studio.append_utterance(speech(3, path.clone(), "later"));
     drop(studio);
     let restarted = StudioData::default();
@@ -127,19 +127,15 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
         revision: 0,
         text: text.into(),
     };
-    assert!(
-        studio
-            .handle_composer(&home, &settings, edit("private"))
-            .is_err()
-    );
+    let _rejection = studio
+        .handle_composer(&home, &settings, edit("private"))
+        .unwrap_err();
     assert!(!home.join("transcripts").exists());
     settings.private = false;
-    assert!(
-        studio
-            .handle_composer(&home, &settings, edit(&"é".repeat(MAX_TYPED_BYTES / 2 + 1)))
-            .is_err()
-    );
-    assert!(studio.composer(edit("line\0break")).is_err());
+    let _rejection = studio
+        .handle_composer(&home, &settings, edit(&"é".repeat(MAX_TYPED_BYTES / 2 + 1)))
+        .unwrap_err();
+    let _rejection = studio.composer(edit("line\0break")).unwrap_err();
     studio.composer(edit("typed only")).unwrap();
     assert!(!studio.active_document().is_empty());
     assert!(
@@ -151,10 +147,9 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
     let shared = Arc::new(Mutex::new(studio));
     let options = TranscriptCopyOptions::default();
     let mut pasted = String::new();
-    assert!(
+    let _rejection =
         copy_active_transcript_and_start_new_doc(&shared, &options, |_| Err("blocked".into()))
-            .is_err()
-    );
+            .unwrap_err();
     let result = copy_active_transcript_and_start_new_doc(&shared, &options, |text| {
         pasted = text.into();
         Ok(())
@@ -170,7 +165,7 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
     let state = shared.lock().unwrap();
     assert!(state.active_document().is_empty());
     #[cfg(feature = "dot")]
-    assert!(state.collect_unsent_dot_utterances().is_empty());
+    assert_eq!(state.collect_unsent_dot_utterances().len(), 0);
     assert_eq!(state.sharing_status(), (false, 0));
     assert_eq!(compose("untouched speech".into(), ""), "untouched speech");
     Ok(())
@@ -179,8 +174,10 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
 #[test]
 fn changing_the_appendix_during_clipboard_write_never_finishes_a_different_draft() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut data = StudioData::default();
-    data.composer_folder = Some(TranscriptFolder::fixture(tmp.path().to_owned()));
+    let mut data = StudioData {
+        composer_folder: Some(TranscriptFolder::fixture(tmp.path().to_owned())),
+        ..StudioData::default()
+    };
     let document = data.active_document().appendix.id;
     data.composer(ComposerCommand::Edit {
         document,
@@ -202,7 +199,7 @@ fn changing_the_appendix_during_clipboard_write_never_finishes_a_different_draft
             Ok(())
         },
     );
-    assert!(result.is_err());
+    let _rejection = result.unwrap_err();
     let mut data = studio.lock().unwrap();
     assert_eq!(data.active_document().appendix.text(), "B");
     data.close_typed_document();
@@ -219,8 +216,10 @@ fn a_live_note_stays_in_its_original_folder_until_cleared() -> Result<()> {
     let second = TranscriptFolder::fixture(tmp.path().join("second"));
     fs::create_dir(&first.path)?;
     fs::create_dir(&second.path)?;
-    let mut state = StudioData::default();
-    state.composer_folder = Some(first.clone());
+    let mut state = StudioData {
+        composer_folder: Some(first.clone()),
+        ..StudioData::default()
+    };
     let original = state.active_document_id;
     let document = state.active_document().appendix.id;
     let edit = |revision, text: &str| ComposerCommand::Edit {
@@ -230,8 +229,8 @@ fn a_live_note_stays_in_its_original_folder_until_cleared() -> Result<()> {
     };
     state.composer(edit(0, "only in first")).unwrap();
     state.composer_folder = Some(second.clone());
-    assert!(state.composer(ComposerCommand::Status).is_err());
-    assert!(state.composer(edit(1, "wrong destination")).is_err());
+    let _rejection = state.composer(ComposerCommand::Status).unwrap_err();
+    let _rejection = state.composer(edit(1, "wrong destination")).unwrap_err();
     state.composer_folder = Some(first.clone());
     let cleared = state.composer(edit(1, "  \r\n  ")).unwrap();
     assert_eq!(cleared.typed_bytes, 0);
@@ -245,15 +244,15 @@ fn a_live_note_stays_in_its_original_folder_until_cleared() -> Result<()> {
     let current = state.composer(edit(2, "only in second")).unwrap();
     state.new_document();
     assert!(state.select_document(original));
-    assert!(state.composer(ComposerCommand::Status).is_err());
-    assert!(state.composer(edit(3, "closed")).is_err());
+    let _rejection = state.composer(ComposerCommand::Status).unwrap_err();
+    let _rejection = state.composer(edit(3, "closed")).unwrap_err();
     state.return_to_live_document();
     assert_ne!(
         state.composer(ComposerCommand::Status).unwrap().document,
         document
     );
     drop(state);
-    assert!(first.list()?.is_empty());
+    assert_eq!(first.list()?.len(), 0);
     assert_eq!(
         second.select(&current.history_id.unwrap())?.typed,
         "only in second"
@@ -265,8 +264,10 @@ fn a_live_note_stays_in_its_original_folder_until_cleared() -> Result<()> {
 fn missing_journal_reports_partial_without_making_an_extra_copy_of_speech() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let folder = TranscriptFolder::fixture(tmp.path().to_owned());
-    let mut state = StudioData::default();
-    state.composer_folder = Some(folder.clone());
+    let mut state = StudioData {
+        composer_folder: Some(folder.clone()),
+        ..StudioData::default()
+    };
     let document = state.active_document().appendix.id;
     let mut voice = speech(7, PathBuf::new(), "never save these words");
     voice.detailed_transcript_path = None;
@@ -284,7 +285,7 @@ fn missing_journal_reports_partial_without_making_an_extra_copy_of_speech() -> R
         std::thread::yield_now();
     }
     let preview = folder.select(&status.history_id.unwrap())?;
-    assert!(!preview.warnings.is_empty());
+    assert_ne!(preview.warnings.len(), 0);
     assert_eq!(preview.text, "Appendix (typed)\ntyped");
     assert!(!fs::read_to_string(preview.entry.message.unwrap())?.contains("never save"));
     assert_eq!(state.sharing_status(), (false, 0));
@@ -297,8 +298,10 @@ fn completion_updates_recovery_links_without_changing_typed_time_or_adding_a_sen
     use crate::live_microphone::StudioTranscriptFile;
     let temp = tempfile::tempdir()?;
     let folder = TranscriptFolder::fixture(temp.path().to_owned());
-    let mut studio = StudioData::default();
-    studio.composer_folder = Some(folder.clone());
+    let mut studio = StudioData {
+        composer_folder: Some(folder.clone()),
+        ..StudioData::default()
+    };
     let at = DateTime::<Utc>::UNIX_EPOCH;
     let mut writer =
         StudioTranscriptFile::create_in_dir(temp.path(), at, ["Mic".into(), "Playback".into()])?;
@@ -360,7 +363,7 @@ fn completion_updates_recovery_links_without_changing_typed_time_or_adding_a_sen
     assert!(message.timeline.contains(&edited.to_rfc3339()));
     assert!(message.timeline.contains("[1970-01-01"));
     assert_eq!(message.text, "blue bird\n\nAppendix (typed)\nlocal link");
-    assert!(message.warnings.is_empty());
+    assert_eq!(message.warnings.len(), 0);
     Ok(())
 }
 
@@ -368,8 +371,10 @@ fn completion_updates_recovery_links_without_changing_typed_time_or_adding_a_sen
 fn clearing_does_not_resurrect_a_previous_revision() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let folder = TranscriptFolder::fixture(tmp.path().to_owned());
-    let mut state = StudioData::default();
-    state.composer_folder = Some(folder.clone());
+    let mut state = StudioData {
+        composer_folder: Some(folder.clone()),
+        ..StudioData::default()
+    };
     let document = state.active_document().appendix.id;
     for revision in 0..50 {
         let text = if revision == 49 {
@@ -386,7 +391,7 @@ fn clearing_does_not_resurrect_a_previous_revision() -> Result<()> {
             .unwrap();
     }
     drop(state);
-    assert!(folder.list()?.is_empty());
+    assert_eq!(folder.list()?.len(), 0);
     Ok(())
 }
 
@@ -395,8 +400,10 @@ fn interwoven_copy_places_timestamped_blocks_chronologically_and_preserves_creat
 -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let folder = TranscriptFolder::fixture(tmp.path().to_owned());
-    let mut studio = StudioData::default();
-    studio.composer_folder = Some(folder);
+    let mut studio = StudioData {
+        composer_folder: Some(folder),
+        ..StudioData::default()
+    };
     let document = studio.active_document().appendix.id;
 
     let t_before = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z")

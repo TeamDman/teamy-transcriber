@@ -575,7 +575,7 @@ mod tests {
             *state
         })?;
         assert_eq!(value, Some(15));
-        assert!(scheduler.snapshot().is_empty());
+        assert_eq!(scheduler.snapshot().len(), 0);
 
         let started = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));

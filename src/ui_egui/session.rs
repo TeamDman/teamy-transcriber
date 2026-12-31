@@ -2622,7 +2622,7 @@ mod tests {
                 text: text.into(),
             });
             assert_eq!(data.word_previews[0], text);
-            assert!(data.word_previews[1].is_empty());
+            assert_eq!(data.word_previews[1].len(), 0);
             assert!(data.active_document().is_empty());
             assert_eq!(data.active_document_id, original);
             assert_eq!(data.sharing_status(), (false, 0));

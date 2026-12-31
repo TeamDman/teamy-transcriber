@@ -1335,6 +1335,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the simulated overlay interactions and their assertions form one ordered session"
+    )]
     fn cycling_overlay_text_mode_updates_copy_paste_studio_and_dot_delivery() {
         let shared = Arc::new(Mutex::new(SharedHotkeyState::default()));
         let studio = Arc::new(Mutex::new(StudioData::default()));

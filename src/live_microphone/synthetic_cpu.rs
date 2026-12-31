@@ -140,7 +140,7 @@ fn studio_uses_one_cpu_model_for_drafts_vad_and_final_output() -> Result<()> {
             .count(),
         1
     );
-    assert!(store.list_recordings()?.is_empty());
+    assert_eq!(store.list_recordings()?.len(), 0);
     let previous = Arc::downgrade(guard.tiny.as_ref().unwrap());
     drop(guard);
 
@@ -240,7 +240,7 @@ async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Re
                             && !status.models.whisper_loaded
                             && !status.models.phone_loaded
                     );
-                    assert!(status.active_leases.is_empty());
+                    assert_eq!(status.active_leases.len(), 0);
                     let stamp = Utc::now();
                     for (i, block) in samples.chunks(320).enumerate() {
                         sink(block, 16_000, packet_sample_time(stamp, i * 320, 16_000)?)?;
@@ -294,7 +294,7 @@ async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Re
                 assert_eq!(observer.status_snapshot().window_streams, 1);
             }
             let kept = store.list_recordings()?;
-            assert!(!kept.is_empty());
+            assert_ne!(kept.len(), 0);
             let error = other.words(kept[0].id).unwrap_err();
             assert!(error.to_string().contains("not a pending"), "{error}");
             Ok(())

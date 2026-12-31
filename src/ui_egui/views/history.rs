@@ -499,39 +499,6 @@ impl HistoryView {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::time::Instant;
-
-    #[test]
-    fn obsolete_read_error_cannot_replace_latest_selection_or_escape_folder_switch()
-    -> eyre::Result<()> {
-        let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("latest.plain.txt"), "selected")?;
-        let ctx = Context::default();
-        let mut view = HistoryView::default();
-        view.set_folder(Some(TranscriptFolder::fixture(temp.path().to_owned())));
-        view.select(&ctx, "missing".into());
-        view.select(&ctx, "latest".into());
-        view.select(&ctx, "latest".into());
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while view.read.is_some() || view.list.is_some() {
-            view.poll(&ctx);
-            assert!(Instant::now() < deadline, "history read stalled");
-            std::thread::yield_now();
-        }
-        assert_eq!(view.error, "");
-        assert_eq!(view.tabs, ["missing", "latest"]);
-        assert_eq!(view.preview.as_ref().unwrap().text, "selected");
-        view.set_folder(None);
-        assert!(view.entries.is_empty() && view.tabs.is_empty() && view.preview.is_none());
-        assert!(view.selected.is_none() && view.read.is_none());
-        Ok(())
-    }
-}
-
 fn render_interwoven_message_preview(ui: &mut Ui, body: &str, colors: &Theme) {
     let mut blocks = Vec::new();
     let mut current_is_appendix = false;
@@ -623,4 +590,36 @@ fn file_actions(
             *notice = format!("Copied {label} path");
         }
     });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Instant;
+
+    #[test]
+    fn obsolete_read_error_cannot_replace_latest_selection_or_escape_folder_switch()
+    -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("latest.plain.txt"), "selected")?;
+        let ctx = Context::default();
+        let mut view = HistoryView::default();
+        view.set_folder(Some(TranscriptFolder::fixture(temp.path().to_owned())));
+        view.select(&ctx, "missing".into());
+        view.select(&ctx, "latest".into());
+        view.select(&ctx, "latest".into());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while view.read.is_some() || view.list.is_some() {
+            view.poll(&ctx);
+            assert!(Instant::now() < deadline, "history read stalled");
+            std::thread::yield_now();
+        }
+        assert_eq!(view.error, "");
+        assert_eq!(view.tabs, ["missing", "latest"]);
+        assert_eq!(view.preview.as_ref().unwrap().text, "selected");
+        view.set_folder(None);
+        assert!(view.entries.is_empty() && view.tabs.is_empty() && view.preview.is_none());
+        assert!(view.selected.is_none() && view.read.is_none());
+        Ok(())
+    }
 }

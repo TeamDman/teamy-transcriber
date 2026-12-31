@@ -383,7 +383,7 @@ mod tests {
         assert!(saved.private && saved.listen_only_in_overlay && !saved.minimize_to_tray);
         assert_eq!(StudioSettings::decode(saved.encode()?.as_bytes())?, saved);
         let unknown = original.replacen('{', r#"{"theme":"unknown","#, 1);
-        assert!(StudioSettings::decode(unknown.as_bytes()).is_err());
+        let _rejection = StudioSettings::decode(unknown.as_bytes()).unwrap_err();
         Ok(())
     }
 
