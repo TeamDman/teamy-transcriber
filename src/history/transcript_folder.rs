@@ -129,8 +129,13 @@ impl TranscriptFolder {
             } else {
                 continue;
             };
-            if requested.is_some_and(|wanted| id != wanted) || !super::regular(&path) {
+            if requested.is_some_and(|wanted| id != wanted) {
                 continue;
+            }
+            match super::regular(&path) {
+                Ok(true) => {}
+                Err(error) if requested.is_some() => return Err(error),
+                Ok(false) | Err(_) => continue,
             }
             let row = rows.entry(id.clone()).or_insert_with(|| Entry {
                 id,

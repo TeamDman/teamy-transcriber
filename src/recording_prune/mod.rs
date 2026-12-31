@@ -9,6 +9,7 @@ mod prune_request;
 
 use crate::domain::RecordingId;
 use crate::paths::AppHome;
+use crate::storage::path_safety::direct;
 use crate::storage::recording_access;
 use candidate::Candidate;
 use eyre::Result;
@@ -29,22 +30,11 @@ use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
 
-fn plain(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    !meta.file_type().is_symlink()
-}
-
 /// Shared with explicit retry. Never decode a linked file or a manifest path.
 pub(crate) fn checked_file(path: &Path, limit: u64) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        plain(&meta) && meta.is_file() && meta.len() <= limit,
+        meta.is_file() && meta.len() <= limit && direct(path, &meta)?,
         "not an owned file within the size limit"
     );
     let file = File::open(path)?;
@@ -58,7 +48,7 @@ pub(crate) fn checked_file(path: &Path, limit: u64) -> Result<File> {
 pub(crate) fn checked_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_dir() && plain(&meta),
+        meta.is_dir() && direct(path, &meta)?,
         "refusing redirected recording storage"
     );
     Ok(())

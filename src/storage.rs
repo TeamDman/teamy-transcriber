@@ -1,3 +1,4 @@
+pub(crate) mod path_safety;
 pub(crate) mod recording_access;
 use crate::domain::AppState;
 use crate::domain::Command;

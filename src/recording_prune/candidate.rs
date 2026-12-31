@@ -1,11 +1,11 @@
 use super::checked_directory;
-use super::plain;
 use crate::domain::AssetKind;
 use crate::domain::Event;
 use crate::domain::EventRecord;
 use crate::domain::RecordingId;
 use crate::domain::RecordingStatus;
 use crate::storage::RecordingStore;
+use crate::storage::path_safety::direct;
 use eyre::Result;
 use eyre::ensure;
 use eyre::eyre;
@@ -51,7 +51,10 @@ pub(super) fn one_link(_: &File) -> Result<bool> {
 
 pub(super) fn owned_file(path: &Path, hash: &mut Sha256) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
-    ensure!(plain(&meta) && meta.is_file(), "not a regular capture file");
+    ensure!(
+        meta.is_file() && direct(path, &meta)?,
+        "not a regular capture file"
+    );
     let file = File::open(path)?;
     ensure!(one_link(&file)?, "linked recording");
     let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?;

@@ -7,6 +7,7 @@ mod preview;
 mod tests;
 mod transcript_folder;
 
+use crate::storage::path_safety::direct;
 pub(crate) use entry::Entry;
 use eyre::Result;
 use eyre::ensure;
@@ -17,25 +18,15 @@ use std::io::Read;
 use std::path::Path;
 pub(crate) use transcript_folder::TranscriptFolder;
 
-fn regular(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Avoid following junctions, symbolic links and other reparse points.
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    meta.is_file()
+fn regular(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(meta.is_file() && direct(path, &meta)?)
 }
 
 /// Revalidate a direct sibling immediately before reading or opening it.
 pub(crate) fn checked(root: &Path, path: &Path) -> Result<()> {
     ensure!(
-        path.parent() == Some(root) && regular(path),
+        path.parent() == Some(root) && regular(path)?,
         "Missing or unsafe transcript file"
     );
     ensure!(
