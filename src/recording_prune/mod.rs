@@ -40,7 +40,22 @@ fn plain(meta: &fs::Metadata) -> bool {
     !meta.file_type().is_symlink()
 }
 
-fn checked_directory(path: &Path) -> Result<()> {
+/// Shared with explicit retry. Never decode a linked file or a manifest path.
+pub(crate) fn checked_file(path: &Path, limit: u64) -> Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        plain(&meta) && meta.is_file() && meta.len() <= limit,
+        "not an owned file within the size limit"
+    );
+    let file = File::open(path)?;
+    ensure!(
+        candidate::one_link(&file)? && file.metadata()?.len() <= limit,
+        "linked or oversized recording"
+    );
+    Ok(file)
+}
+
+pub(crate) fn checked_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_dir() && plain(&meta),

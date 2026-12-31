@@ -207,6 +207,7 @@ fn preview_freezes_completed_window_across_matching_offsets_and_multiple_phone_s
         let started_at = Utc::now();
         let complete = |source, words: &str, first: &str, second: &str| {
             LiveTelemetryEvent::WindowTranscribed {
+                local_only: false,
                 recording_id: RecordingId::new(),
                 utterance_seq: None,
                 source,

@@ -23,6 +23,8 @@ pub struct DaemonEndpoint {
     #[facet(default)]
     pub speech_selection: bool,
     #[facet(default)]
+    pub window_pcm: bool,
+    #[facet(default)]
     pub tinyasr_cpu: bool,
     pub pid: u32,
     pub address: String,
@@ -38,6 +40,7 @@ impl DaemonEndpoint {
         Self {
             protocol: DAEMON_PROTOCOL_VERSION,
             speech_selection: true,
+            window_pcm: true,
             tinyasr_cpu: cfg!(feature = "tinyasr-cpu"),
             pid: std::process::id(),
             address,

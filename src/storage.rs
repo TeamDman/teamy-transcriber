@@ -243,6 +243,20 @@ impl RecordingStore {
         Ok(manifest.recording)
     }
 
+    /// Used by live window recovery to atomically publish the materialized
+    /// snapshot only after the corresponding events are durable.
+    pub(crate) fn manifest_bytes(recording: &Recording) -> Result<Vec<u8>, StorageError> {
+        let manifest = RecordingManifest {
+            schema_version: EVENT_SCHEMA_VERSION,
+            recording: recording.clone(),
+        };
+        let mut bytes = facet_json::to_string_pretty(&manifest)
+            .map_err(|error| StorageError::Json(error.to_string()))?
+            .into_bytes();
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
     fn write_manifest(&self, recording: &Recording) -> Result<(), StorageError> {
         let directory = self.recording_dir(recording.id);
         let manifest = RecordingManifest {

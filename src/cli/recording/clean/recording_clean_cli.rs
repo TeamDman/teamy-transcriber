@@ -42,12 +42,19 @@ impl RecordingCleanArgs {
             .wrap_err("failed to inspect recordings before cleanup")?;
         let eligible: Vec<_> = recordings
             .iter()
-            .filter(|recording| recording_cleanup::is_completed_capture(&store, recording))
+            .filter(|recording| {
+                recording_cleanup::is_completed_capture(&store, recording)
+                    && !recording_cleanup::protected_from_clean(&store, recording.id)
+            })
             .map(|recording| recording.id)
             .collect();
         let mut removed = 0;
         if !self.dry_run {
             for id in &eligible {
+                eyre::ensure!(
+                    !recording_cleanup::protected_from_clean(&store, *id),
+                    "recording {id} changed during cleanup"
+                );
                 recording_cleanup::remove_completed_capture(&store, *id).wrap_err_with(|| {
                     format!(
                         "recording clean removed {removed} recording(s) before stopping at {id}; rerun after resolving the error"

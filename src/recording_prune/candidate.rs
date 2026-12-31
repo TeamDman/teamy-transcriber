@@ -27,7 +27,7 @@ pub(super) struct Candidate {
 }
 
 #[cfg(windows)]
-fn one_link(file: &File) -> Result<bool> {
+pub(super) fn one_link(file: &File) -> Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
@@ -39,13 +39,13 @@ fn one_link(file: &File) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn one_link(file: &File) -> Result<bool> {
+pub(super) fn one_link(file: &File) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink() == 1)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn one_link(_: &File) -> Result<bool> {
+pub(super) fn one_link(_: &File) -> Result<bool> {
     Ok(false)
 }
 

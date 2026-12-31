@@ -1,4 +1,5 @@
 //! Opt-in qualification of the actual Studio producer and consumer, with a generated WAV as the only input.
+mod disk_full;
 mod phones;
 mod soak;
 use super::*;
@@ -6,7 +7,7 @@ use crate::daemon::ModelResidencySummary;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
 use sha2::Digest;
 
-fn synthetic_utterance() -> Result<Vec<f32>> {
+pub(crate) fn synthetic_utterance() -> Result<Vec<f32>> {
     let wav = PathBuf::from(std::env::var("TEAMY_TEST_SAPI_FIXTURES")?).join("ordinary.wav");
     ensure!(
         format!("{:x}", sha2::Sha256::digest(std::fs::read(&wav)?))
@@ -18,6 +19,10 @@ fn synthetic_utterance() -> Result<Vec<f32>> {
 
 #[test]
 #[ignore = "pinned English weights and SHA-verified speech fixture required"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fixture follows one model lease through setup, streaming, verification and release"
+)]
 fn studio_uses_one_cpu_model_for_drafts_vad_and_final_output() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = RecordingStore::new(root.path());
@@ -62,6 +67,7 @@ fn studio_uses_one_cpu_model_for_drafts_vad_and_final_output() -> Result<()> {
         })),
         flush_signal: None,
         rotate_signal: None,
+        recovery: None,
         utterance_sequence: None,
     };
     let try_unload = || -> Result<bool> {
@@ -177,7 +183,11 @@ impl crate::daemon::MicCaptureDriver for NoDevice {
 
 #[tokio::test]
 #[ignore = "pinned English weights, SHA-verified fixture and isolated local IPC required"]
-async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Result<()> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fixture follows one model lease through setup, streaming, verification and release"
+)]
+async fn playback_and_attached_studio_share_pcm_without_opening_devices() -> Result<()> {
     use crate::daemon::DaemonHost;
     use crate::paths::AppHome;
     use crate::paths::CacheHome;
@@ -199,7 +209,8 @@ async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Re
             let package = WhisperModelDir::from(
                 PathBuf::from(std::env::var("TEAMY_TEST_TINYASR_PACK")?).canonicalize()?,
             );
-            let options = LiveTranscriptionOptions {
+            let memory = Arc::new(recovery::RecoveryQueue::default());
+            let mut options = LiveTranscriptionOptions {
                 engine: SpeechEngine::Tinyasr,
                 cuda: CudaWhisperOptions::default(),
                 chunk_ms: MicrophoneChunkMilliseconds::try_from(10_000).unwrap(),
@@ -210,6 +221,7 @@ async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Re
                 telemetry: None,
                 flush_signal: None,
                 rotate_signal: None,
+                recovery: None,
                 utterance_sequence: None,
             };
             let other = WindowClient::connect(
@@ -227,6 +239,8 @@ async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Re
             let local = LiveModelCache::for_home(&home);
             for studio in [false, true] {
                 if studio {
+                    memory.fault.hold(&["source-create"]);
+                    options.recovery = Some(Arc::clone(&memory));
                     local.load_for_test();
                     assert!(local.is_loaded());
                 }
@@ -289,6 +303,19 @@ async fn playback_and_attached_studio_share_windows_not_audio_or_devices() -> Re
                         .count(),
                     1
                 );
+                if studio {
+                    let queued = memory.snapshot();
+                    assert!(
+                            queued.unsaved()
+                                && queued
+                                    .pending
+                                    .iter()
+                                    .all(|r| !r.source_saved
+                                        && r.words == recovery::StreamState::Ready)
+                        );
+                    memory.fault.hold(&[]);
+                    assert!(!memory.flush(None)?.unsaved());
+                }
                 assert!(!local.is_loaded());
                 // No polling. The next session must be able to switch immediately.
                 assert_eq!(observer.status_snapshot().window_streams, 1);

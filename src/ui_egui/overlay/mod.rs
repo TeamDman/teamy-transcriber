@@ -698,6 +698,14 @@ mod platform {
                         text_mode,
                         show_timestamps,
                     );
+                    if let Some((_, text)) = &data.saving_text
+                        && !text.is_empty()
+                    {
+                        if !transcript.is_empty() {
+                            transcript.push('\n');
+                        }
+                        transcript.push_str(text);
+                    }
                     // Display-only hypothesis. Closing/copying still reads finalized utterances.
                     if data.session == SessionStatus::Live
                         && !matches!(text_mode, crate::transcript::TranscriptTextMode::IpaOnly)

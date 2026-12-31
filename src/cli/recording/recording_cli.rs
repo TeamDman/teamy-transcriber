@@ -6,6 +6,8 @@ use crate::cli::recording::export::RecordingExportArgs;
 use crate::cli::recording::list::RecordingListArgs;
 use crate::cli::recording::prepare::RecordingPrepareArgs;
 use crate::cli::recording::prune::RecordingPruneArgs;
+use crate::cli::recording::recovery::RecordingRecoveryArgs;
+use crate::cli::recording::retry::RecordingRetryArgs;
 use crate::cli::recording::show::RecordingShowArgs;
 use crate::cli::recording::start::RecordingStartArgs;
 use crate::cli::recording::stop::RecordingStopArgs;
@@ -44,6 +46,10 @@ pub enum RecordingCommand {
     Prepare(RecordingPrepareArgs),
     /// Preview, quarantine or restore short unedited recordings.
     Prune(RecordingPruneArgs),
+    /// Inspect and flush pending captures, or retry failed recognition.
+    Recovery(RecordingRecoveryArgs),
+    /// Retry selected recognition streams on a retained live recording.
+    Retry(RecordingRetryArgs),
     /// Show a recording manifest or inspect current live recording state.
     Show(RecordingShowArgs),
     /// Request starting live recording.
@@ -74,6 +80,8 @@ impl RecordingArgs {
             RecordingCommand::List(args) => args.invoke(app_home).await,
             RecordingCommand::Prepare(args) => args.invoke(app_home).await,
             RecordingCommand::Prune(args) => args.run(app_home, cancellation),
+            RecordingCommand::Recovery(args) => args.run(app_home, cache_home, cancellation).await,
+            RecordingCommand::Retry(args) => args.run(app_home, cache_home, cancellation).await,
             RecordingCommand::Show(args) => args.invoke(app_home).await,
             RecordingCommand::Start(args) => args.invoke(app_home).await,
             RecordingCommand::Stop(args) => args.invoke(app_home).await,

@@ -25,10 +25,14 @@ use super::window_close_decision::WindowCloseDecision;
 use super::window_lease::WindowLease;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::window::control_studio_window;
+use crate::live_microphone::recovery::RecoveryAction;
+use crate::live_microphone::recovery::RecoveryJob;
+use crate::live_microphone::recovery::RecoveryQueue;
 #[cfg(feature = "tinyasr-cpu")]
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
+use crate::ui_egui::studio_settings::StudioSettings;
 use eyre::Result;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -61,6 +65,7 @@ pub struct DaemonHost {
     idle_tracker: Mutex<IdleShutdownTracker>,
     studio_windows: AtomicUsize,
     window_streams: Arc<AtomicUsize>,
+    recovery: Arc<RecoveryQueue>,
     window_hub: Arc<StudioWindowHub>,
     focus_window_requested: AtomicBool,
     focus_callback: Mutex<Option<StudioFocusCallback>>,
@@ -81,6 +86,9 @@ impl std::fmt::Debug for DaemonHost {
 }
 
 impl DaemonHost {
+    pub(crate) fn recovery(&self) -> &Arc<RecoveryQueue> {
+        &self.recovery
+    }
     /// Start a resident daemon for `app_home` using the production OS microphone driver.
     ///
     /// Must be called from within a Tokio runtime context.
@@ -160,6 +168,7 @@ impl DaemonHost {
             idle_tracker: Mutex::new(IdleShutdownTracker::new(idle_timeout_minutes)),
             studio_windows: AtomicUsize::new(0),
             window_streams: Arc::default(),
+            recovery: Arc::default(),
             window_hub: Arc::new(StudioWindowHub::default()),
             focus_window_requested: AtomicBool::new(false),
             focus_callback: Mutex::new(None),
@@ -296,10 +305,16 @@ impl DaemonHost {
         self.window_streams.load(Ordering::Acquire)
     }
 
-    /// Whether any live sessions or transcription backlog jobs are currently active.
+    /// An unsaved result keeps its owner alive. It does not require a
+    /// resident model, so normal idle unloading remains available.
     #[must_use]
     pub fn has_active_work(&self) -> bool {
-        self.multiplexer.active_session_count() > 0
+        self.has_model_work() || self.recovery.unsaved()
+    }
+
+    pub(crate) fn has_model_work(&self) -> bool {
+        self.recovery.busy()
+            || self.multiplexer.active_session_count() > 0
             || self.window_stream_count() > 0
             || self.scheduler.pending_count() > 0
     }
@@ -446,6 +461,7 @@ impl DaemonHost {
             let window_work = matches!(
                 request,
                 DaemonRequest::OpenWindowStream { .. }
+                    | DaemonRequest::RecognizeWindow { .. }
                     | DaemonRequest::WindowWords { .. }
                     | DaemonRequest::WindowPhonemes { .. }
             );
@@ -501,11 +517,39 @@ impl DaemonHost {
                 let report = self.status_snapshot();
                 write_json_line(writer, &DaemonResponse::Status { report }).await?;
             }
+            DaemonRequest::Recovery { action } => {
+                eyre::ensure!(
+                    !action.inference()
+                        || (self.multiplexer.active_session_count() == 0
+                            && self.window_stream_count() == 0),
+                    "Stop and drain live sessions before retrying recognition. Flush can run during capture."
+                );
+                let job = RecoveryJob {
+                    queue: Arc::clone(&self.recovery),
+                    home: self.app_home.clone(),
+                    cache: self.cache_home.clone(),
+                    private: false,
+                    scheduler: Some(Arc::clone(&self.scheduler)),
+                    local_cache: None,
+                };
+                let report = if matches!(action, RecoveryAction::Status) {
+                    self.recovery.snapshot()
+                } else {
+                    tokio::task::spawn_blocking(move || job.run(action))
+                        .await??
+                        .report
+                };
+                write_json_line(writer, &DaemonResponse::Recovery { report }).await?;
+            }
             DaemonRequest::Backlog => {
                 let entries = self.backlog_snapshot();
                 write_json_line(writer, &DaemonResponse::Backlog { entries }).await?;
             }
             DaemonRequest::Stop => {
+                eyre::ensure!(
+                    !self.has_active_work(),
+                    "Stop capture and check recording recovery before shutting down. Pending audio exists only in this process."
+                );
                 write_json_line(
                     writer,
                     &DaemonResponse::Ack {
@@ -547,12 +591,23 @@ impl DaemonHost {
                     matches!(
                         &command,
                         StudioWindowCommand::Compose { .. }
+                            | StudioWindowCommand::Recovery { .. }
                             | StudioWindowCommand::SelectHistory { .. }
                     ),
                     "Invalid transcript command"
                 );
-                self.handle_window_control_command(hwnd, command, Duration::from_secs(10), writer)
-                    .await?;
+                let seconds = if matches!(command, StudioWindowCommand::Recovery { .. }) {
+                    300
+                } else {
+                    10
+                };
+                self.handle_window_control_command(
+                    hwnd,
+                    command,
+                    Duration::from_secs(seconds),
+                    writer,
+                )
+                .await?;
             }
             DaemonRequest::CaptureStudioWindow { hwnd, region } => {
                 self.handle_window_control_command(
@@ -681,6 +736,30 @@ impl DaemonHost {
                 )
                 .await?;
             }
+            DaemonRequest::RecognizeWindow {
+                recording_id,
+                phonemes,
+                audio,
+            } => {
+                let lease = windows
+                    .as_ref()
+                    .ok_or_else(|| eyre::eyre!("reserve a window stream first"))?;
+                // Inference failures belong to this stream only. A failed IPA
+                // pass must not tear down the word lease or lose the next job.
+                let response = lease
+                    .recognize_pcm(
+                        &self.scheduler,
+                        window_cancel.clone(),
+                        recording_id,
+                        phonemes,
+                        audio,
+                    )
+                    .await
+                    .unwrap_or_else(|error| DaemonResponse::Error {
+                        message: format!("{error:#}"),
+                    });
+                write_json_line(writer, &response).await?;
+            }
             DaemonRequest::WindowWords { recording_id }
             | DaemonRequest::WindowPhonemes { recording_id } => {
                 let phonemes = matches!(request, DaemonRequest::WindowPhonemes { .. });
@@ -757,7 +836,6 @@ impl DaemonHost {
                     keep_recording,
                     transcript_file,
                     save,
-                    label: label.clone(),
                 };
                 self.handle_start_listen(device_id, kind, label, session, writer)
                     .await?;
@@ -827,7 +905,19 @@ impl DaemonHost {
     where
         W: AsyncWrite + Unpin,
     {
+        let settings = StudioSettings::load(&self.app_home)?;
+        eyre::ensure!(
+            !settings.private,
+            "Private microphone sessions stay in the local process. Use --no-daemon."
+        );
         let (words, phone_dir) = session.validate(&self.app_home, &self.cache_home)?;
+        let plan = session.capture_plan(
+            &self.app_home,
+            &settings,
+            &self.recovery,
+            words.is_some(),
+            phone_dir.is_some(),
+        )?;
         let word_lease = if let Some(words) = words {
             let scheduler = Arc::clone(&self.scheduler);
             let token = self.cancellation.child_token();
@@ -853,7 +943,7 @@ impl DaemonHost {
             .run(
                 lease,
                 writer,
-                &self.app_home,
+                plan,
                 word_lease,
                 phone_dir,
                 &self.scheduler,
@@ -1078,7 +1168,7 @@ fn spawn_idle_monitor(host: Arc<DaemonHost>) {
                 _ = interval.tick() => {
                     let windows = host.studio_windows.load(Ordering::Acquire);
                     let sessions = host.multiplexer.active_session_count() + host.window_stream_count();
-                    let backlog = host.scheduler.pending_count();
+                    let backlog = host.scheduler.pending_count() + usize::from(host.recovery.busy() || host.recovery.unsaved());
                     let state = host.idle_tracker.lock().map_or(
                         IdleShutdownState::IdleDisabled,
                         |mut tracker| tracker.observe(Instant::now(), windows, sessions, backlog),
@@ -1128,20 +1218,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_ipc_round_trips_status_backlog_focus_attune_and_stop() -> Result<()> {
+    async fn recovery_ipc_preserves_pending_audio_until_explicit_flush_and_allows_stop_after()
+    -> Result<()> {
+        use crate::capture::LiveAudioSource;
+        use crate::live_microphone::recovery::CapturePlan;
+        use crate::live_microphone::recovery::Results;
+        use crate::phone_runtime::PhoneChunk;
+        use crate::storage::RecordingStore;
         let root = tempfile::tempdir()?;
-        let app_home = AppHome(root.path().join("app"));
-        let cache_home = CacheHome(root.path().join("cache"));
-        let cancel = CancellationToken::new();
-
+        let app = AppHome(root.path().join("app"));
         let host = DaemonHost::start_with_driver(
-            app_home.clone(),
-            cache_home,
+            app.clone(),
+            CacheHome(root.path().join("cache")),
+            15,
+            CancellationToken::new(),
+            Arc::new(SilentTestDriver),
+        )
+        .await?;
+        let plan = CapturePlan {
+            queue: Arc::clone(host.recovery()),
+            store: RecordingStore::new(app.as_ref()),
+            session: uuid::Uuid::new_v4(),
+            target: Some((app.join("transcripts"), ["Mic".into(), "Playback".into()])),
+            sequence: Arc::default(),
+            keep: true,
+            words: false,
+            phones: true,
+        };
+        let row = plan.admit(
+            LiveAudioSource::Microphone,
+            Utc::now(),
+            16_000,
+            vec![0.15; 8_000],
+        )?;
+        let file = plan.open(row.at, None)?;
+        row.bind(file.as_ref(), None)?;
+        let mut result = Results::default();
+        result.set_phones(Ok(vec![PhoneChunk {
+            start_ms: 0,
+            duration_ms: 480,
+            phones: vec![],
+            ipa: "fixture-only".to_owned(),
+        }]));
+        plan.queue.fault.hold(&["source-create", "plain"]);
+        row.complete(result);
+        drop(plan);
+        assert!(host.has_active_work());
+        assert!(!host.has_model_work());
+        let mut client = DaemonClient::connect_if_running(&app).await?.unwrap();
+        assert!(client.status().await?.running);
+        let status = client.recover(RecoveryAction::Status).await?;
+        assert_eq!(status.pending.len(), 1);
+        assert!(status.pending[0].can_flush && !status.pending[0].can_retry);
+        assert_eq!(status.pcm_bytes, 32_000);
+        assert!(!facet_json::to_string(&status)?.contains("fixture-only"));
+        let blocked = client
+            .recover(RecoveryAction::Flush { recording_id: None })
+            .await?;
+        assert!(blocked.unsaved());
+        assert!(
+            client
+                .stop()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("recovery")
+        );
+        assert!(host.status_snapshot().running);
+        host.recovery().fault.hold(&[]);
+        let mut client = DaemonClient::connect_if_running(&app).await?.unwrap();
+        let report = client
+            .recover(RecoveryAction::Flush {
+                recording_id: Some(row.id),
+            })
+            .await?;
+        assert!(!report.unsaved());
+        assert_eq!(report.pcm_bytes, 0);
+        assert!(!host.has_active_work());
+        assert!(
+            row.store
+                .recording_dir(row.id)
+                .join("phones.json")
+                .is_file()
+        );
+        let paths = file.unwrap().lock().unwrap().paths().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(paths.plain)?
+                .matches("fixture-only")
+                .count(),
+            1
+        );
+        client.stop().await?;
+        host.wait_for_shutdown().await;
+        Ok(())
+    }
+
+    async fn test_daemon(
+        home: &AppHome,
+        root: &std::path::Path,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<DaemonHost>> {
+        DaemonHost::start_with_driver(
+            home.clone(),
+            CacheHome(root.join("cache")),
             15,
             cancel.clone(),
             Arc::new(SilentTestDriver),
         )
-        .await?;
+        .await
+    }
+
+    #[tokio::test]
+    async fn daemon_ipc_round_trips_status_backlog_focus_attune_and_stop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().join("app"));
+        let cancel = CancellationToken::new();
+        let host = test_daemon(&app_home, root.path(), &cancel).await?;
 
         // A second daemon on the same AppHome must be rejected by the exclusive lock.
         let duplicate = DaemonHost::start_with_driver(
@@ -1255,16 +1447,8 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let app_home = AppHome(root.path().join("app"));
-        let cache_home = CacheHome(root.path().join("cache"));
         let cancel = CancellationToken::new();
-        let host = DaemonHost::start_with_driver(
-            app_home.clone(),
-            cache_home,
-            15,
-            cancel.clone(),
-            Arc::new(SilentTestDriver),
-        )
-        .await?;
+        let host = test_daemon(&app_home, root.path(), &cancel).await?;
 
         let stop_control = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_control);
@@ -1287,6 +1471,7 @@ mod tests {
                                 }
                             }
                             StudioWindowCommand::Compose { .. }
+                            | StudioWindowCommand::Recovery { .. }
                             | StudioWindowCommand::SelectHistory { .. } => {
                                 StudioWindowReply::Error {
                                     message: "Unsupported by capture fixture".into(),

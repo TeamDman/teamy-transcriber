@@ -711,7 +711,7 @@ fn parse_decimal_seconds_us(value: &str) -> Result<u64, MediaError> {
         .ok_or_else(|| MediaError::InvalidProbe(format!("duration overflowed: {value:?}")))
 }
 
-fn write_normalized_wav(path: &Path, samples: &[f32]) -> Result<(), MediaError> {
+pub(crate) fn write_normalized_wav(path: &Path, samples: &[f32]) -> Result<(), MediaError> {
     let output_spec = hound::WavSpec {
         channels: 1,
         sample_rate: WHISPER_SAMPLE_RATE_HZ,
@@ -789,7 +789,7 @@ fn decode_mono(
     clippy::cast_possible_truncation,
     reason = "the output format intentionally stores interpolated audio as f32 samples"
 )]
-fn resample_linear(
+pub(crate) fn resample_linear(
     samples: &[f32],
     source_rate_hz: u32,
     target_rate_hz: u32,

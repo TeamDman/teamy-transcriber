@@ -1,5 +1,6 @@
 //! Bridge local capture on a synchronous worker to one connection-owned
-//! daemon reservation. No device commands, audio samples or transcript paths.
+//! daemon reservation. Only bounded PCM from regular captures goes to a
+//! verified local endpoint. No device commands or transcript paths.
 #[cfg(all(test, windows))]
 mod synthetic_windows;
 
@@ -99,6 +100,7 @@ impl WindowClient {
                             return Ok(None);
                         };
                         client.require_speech_selection()?;
+                        eyre::ensure!(client.window_pcm, "a current local PCM-capable daemon is required. Finish active work before updating the owner");
                         match client.request_once(&open).await? {
                             DaemonResponse::Ack { .. } => Ok(Some(client)),
                             DaemonResponse::Error { message } => Err(eyre!("{message}")),
@@ -152,7 +154,7 @@ impl WindowClient {
                 () = &mut drain => Err(eyre!("window drain cancelled; unfinished recordings retained")),
                 result = client.request_once(&request) => result,
             };
-            let failed = matches!(outcome, Err(_) | Ok(DaemonResponse::Error { .. }));
+            let failed = outcome.is_err();
             if response.send(outcome).is_err() || failed {
                 return Ok(());
             }
@@ -185,6 +187,42 @@ impl WindowClient {
         }
     }
 
+    pub(crate) fn words_pcm(
+        &self,
+        id: RecordingId,
+        pcm: &[f32],
+    ) -> Result<crate::workflow::WindowWords> {
+        match self.ask(DaemonRequest::RecognizeWindow {
+            recording_id: id,
+            phonemes: false,
+            audio: super::PcmFrame::encode(pcm)?,
+        })? {
+            DaemonResponse::DecodedWords {
+                recording_id,
+                result,
+            } if recording_id == id => {
+                result.validate(pcm.len())?;
+                Ok(result)
+            }
+            _ => Err(eyre!("missing word result for this window")),
+        }
+    }
+
+    pub(crate) fn phones_pcm(&self, id: RecordingId, pcm: &[f32]) -> Result<Vec<PhoneChunk>> {
+        match self.ask(DaemonRequest::RecognizeWindow {
+            recording_id: id,
+            phonemes: true,
+            audio: super::PcmFrame::encode(pcm)?,
+        })? {
+            DaemonResponse::WindowPhonemes {
+                recording_id,
+                chunks,
+            } if recording_id == id => Ok(chunks),
+            _ => Err(eyre!("missing phoneme result for this window")),
+        }
+    }
+
+    #[cfg(all(test, feature = "tinyasr-cpu"))]
     pub(crate) fn words(&self, id: RecordingId) -> Result<Vec<(u64, String)>> {
         match self.ask(DaemonRequest::WindowWords { recording_id: id })? {
             DaemonResponse::RecordingResult { report }
@@ -197,16 +235,6 @@ impl WindowClient {
                     .collect())
             }
             _ => Err(eyre!("missing or cancelled word result for this window")),
-        }
-    }
-
-    pub(crate) fn phones(&self, id: RecordingId) -> Result<Vec<PhoneChunk>> {
-        match self.ask(DaemonRequest::WindowPhonemes { recording_id: id })? {
-            DaemonResponse::WindowPhonemes {
-                recording_id,
-                chunks,
-            } if recording_id == id => Ok(chunks),
-            _ => Err(eyre!("missing phoneme result for this window")),
         }
     }
 }

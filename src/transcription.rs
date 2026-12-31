@@ -12,6 +12,7 @@ use crate::native_whisper::model::TOKENIZER_FILE_NAME;
 use crate::native_whisper::model::WhisperModelArtifacts;
 use crate::native_whisper::model::inspect_model_dir;
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
+use crate::native_whisper::speech::detect_pcm;
 use crate::native_whisper::speech::detect_with_model as detect_speech_with_model;
 use crate::native_whisper::speech::load as load_speech_model;
 use facet::Facet;
@@ -370,66 +371,56 @@ impl NativeWhisperBackend {
     }
 }
 
-impl TranscriptionBackend for NativeWhisperBackend {
-    fn recognition_info(
-        &self,
-        words: &[crate::speech::TimedWord],
-    ) -> Option<crate::speech::RecognitionInfo> {
-        Some(crate::speech::RecognitionInfo::new(
-            crate::speech::SpeechEngine::Whisper,
-            self.revision.clone(),
-            words,
-        ))
+impl NativeWhisperBackend {
+    fn speech_weights(&self, vad_dir: &Path) -> Result<&CachedSpeechModel, TranscriptionError> {
+        self.speech_model
+            .get_or_init(|| {
+                load_speech_model(vad_dir)
+                    .map(|(model, hash)| CachedSpeechModel { model, hash })
+                    .map_err(|error| format!("speech detection: {error:#}"))
+            })
+            .as_ref()
+            .map_err(|error| TranscriptionError::Configuration(error.clone()))
     }
-    fn detect_speech(
+
+    pub(crate) fn plan_pcm(
         &self,
-        audio: &Path,
-        should_stop: &mut dyn FnMut() -> bool,
-    ) -> Result<SpeechPlan, TranscriptionError> {
-        let vad_dir = self.config.model_dir.join(SPEECH_MODEL_DIRECTORY);
-        if vad_dir.exists() {
-            self.validate_configuration(audio)?;
-            let cached = self
-                .speech_model
-                .get_or_init(|| {
-                    load_speech_model(&vad_dir)
-                        .map(|(model, hash)| CachedSpeechModel { model, hash })
-                        .map_err(|error| format!("speech detection: {error:#}"))
-                })
-                .as_ref()
-                .map_err(|error| TranscriptionError::Configuration(error.clone()))?;
-            return detect_speech_with_model(&cached.model, &cached.hash, audio, should_stop)
-                .map_err(|e| {
-                    TranscriptionError::Configuration(format!("speech detection: {e:#}"))
-                });
+        samples: &[f32],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> eyre::Result<SpeechPlan> {
+        let dir = self.config.model_dir.join(SPEECH_MODEL_DIRECTORY);
+        if !dir.try_exists()? {
+            return Ok(SpeechPlan::Unavailable);
         }
-        Ok(SpeechPlan::Unavailable)
+        let cached = self.speech_weights(&dir)?;
+        let mut stream = cached.model.new_stream();
+        stream.reset();
+        detect_pcm(&cached.hash, samples, stop, &mut |window| {
+            stream.step(window).map_err(|e| eyre::eyre!(e.to_string()))
+        })
     }
 
-    fn batch_capacity(&self) -> usize {
-        MAX_BATCH_SIZE
-    }
-
-    fn transcribe_batch(
+    pub(crate) fn decode_pcm(
         &self,
-        requests: &[TranscriptionRequest],
+        samples: &[f32],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> eyre::Result<TranscriptionResult> {
+        let mut output = None;
+        let cancelled = self.decode_windows(vec![samples.to_vec()], stop, &mut |_, result| {
+            output = Some(result);
+            Ok(())
+        })?;
+        eyre::ensure!(!cancelled, "word recognition cancelled");
+        output.ok_or_else(|| TranscriptionError::EmptyResult.into())
+    }
+
+    fn decode_windows(
+        &self,
+        windows: Vec<Vec<f32>>,
         should_stop: &mut dyn FnMut() -> bool,
         on_complete: &mut dyn FnMut(usize, TranscriptionResult) -> Result<(), TranscriptionError>,
     ) -> Result<bool, TranscriptionError> {
-        if should_stop() {
-            return Ok(true);
-        }
-        if requests.is_empty() {
-            return Ok(false);
-        }
-        for request in requests {
-            self.validate_configuration(&request.audio_path)?;
-        }
         let artifacts = self.model_artifacts()?;
-        let windows = requests
-            .iter()
-            .map(|request| read_normalized_wav(&request.audio_path))
-            .collect::<Result<Vec<_>, _>>()?;
         let runtime = self
             .cuda_runtime
             .get_or_init(|| {
@@ -471,6 +462,61 @@ impl TranscriptionBackend for NativeWhisperBackend {
             return Err(error);
         }
         outcome.map_err(TranscriptionError::Inference)
+    }
+}
+
+impl TranscriptionBackend for NativeWhisperBackend {
+    fn recognition_info(
+        &self,
+        words: &[crate::speech::TimedWord],
+    ) -> Option<crate::speech::RecognitionInfo> {
+        Some(crate::speech::RecognitionInfo::new(
+            crate::speech::SpeechEngine::Whisper,
+            self.revision.clone(),
+            words,
+        ))
+    }
+    fn detect_speech(
+        &self,
+        audio: &Path,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<SpeechPlan, TranscriptionError> {
+        let vad_dir = self.config.model_dir.join(SPEECH_MODEL_DIRECTORY);
+        if vad_dir.exists() {
+            self.validate_configuration(audio)?;
+            let cached = self.speech_weights(&vad_dir)?;
+            return detect_speech_with_model(&cached.model, &cached.hash, audio, should_stop)
+                .map_err(|e| {
+                    TranscriptionError::Configuration(format!("speech detection: {e:#}"))
+                });
+        }
+        Ok(SpeechPlan::Unavailable)
+    }
+
+    fn batch_capacity(&self) -> usize {
+        MAX_BATCH_SIZE
+    }
+
+    fn transcribe_batch(
+        &self,
+        requests: &[TranscriptionRequest],
+        should_stop: &mut dyn FnMut() -> bool,
+        on_complete: &mut dyn FnMut(usize, TranscriptionResult) -> Result<(), TranscriptionError>,
+    ) -> Result<bool, TranscriptionError> {
+        if should_stop() {
+            return Ok(true);
+        }
+        if requests.is_empty() {
+            return Ok(false);
+        }
+        for request in requests {
+            self.validate_configuration(&request.audio_path)?;
+        }
+        let windows = requests
+            .iter()
+            .map(|request| read_normalized_wav(&request.audio_path))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.decode_windows(windows, should_stop, on_complete)
     }
 
     fn capabilities(&self) -> BackendCapabilities {

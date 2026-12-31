@@ -81,6 +81,7 @@ fn paced_studio_cpu_soak() -> Result<()> {
         })),
         flush_signal: None,
         rotate_signal: None,
+        recovery: None,
         utterance_sequence: None,
     };
     let scheduler = Arc::new(PriorityInferenceScheduler::start_with_state(

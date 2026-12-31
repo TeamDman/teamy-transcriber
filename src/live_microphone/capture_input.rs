@@ -167,7 +167,11 @@ impl CaptureInput<'static> {
                         Err(TryRecvError::Empty) => {
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                        Err(TryRecvError::Lagged(_)) => {}
+                        Err(TryRecvError::Lagged(count)) => {
+                            return Err(eyre::eyre!(
+                                "Microphone broadcast overrun ({count} packets). Capture stopped. Earlier accepted audio will drain."
+                            ));
+                        }
                         Err(TryRecvError::Closed) => break,
                     }
                 }

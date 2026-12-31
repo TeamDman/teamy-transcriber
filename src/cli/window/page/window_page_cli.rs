@@ -89,9 +89,11 @@ async fn select_page(
     match reply {
         StudioWindowReply::PageSelected { page, hwnd } => Ok(WindowPageReport { page, hwnd }),
         StudioWindowReply::Error { message } => Err(eyre::eyre!("{message}")),
-        other @ (StudioWindowReply::Captured { .. } | StudioWindowReply::Composer { .. }) => Err(
-            eyre::eyre!("unexpected Studio window page reply: {other:?}"),
-        ),
+        other @ (StudioWindowReply::Captured { .. }
+        | StudioWindowReply::Composer { .. }
+        | StudioWindowReply::Recovery { .. }) => Err(eyre::eyre!(
+            "unexpected Studio window page reply: {other:?}"
+        )),
     }
 }
 

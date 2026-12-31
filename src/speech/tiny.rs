@@ -4,6 +4,7 @@ use super::TimedWord;
 use super::artifact::ASR;
 use super::artifact::VAD;
 use crate::domain::TranscriptProvenance;
+use crate::native_whisper::speech::detect_pcm;
 use crate::native_whisper::speech::detect_windows;
 use crate::transcription::BackendCapabilities;
 use crate::transcription::SpeechPlan;
@@ -112,12 +113,39 @@ impl TinyModel {
         Ok(Some(words))
     }
 
+    pub(crate) fn plan_pcm(
+        &self,
+        pcm: &[f32],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<SpeechPlan> {
+        let mut state = VadState::new();
+        detect_pcm(VAD.expanded_sha256, pcm, stop, &mut |window| {
+            Ok(self.models.silero().chunk(&mut state, window))
+        })
+    }
+
+    pub(crate) fn decode_pcm(
+        &self,
+        pcm: &[f32],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<TranscriptionResult> {
+        self.recognize_samples(pcm.to_vec(), stop)?
+            .ok_or_else(|| eyre::eyre!("word recognition cancelled"))
+    }
+
     fn recognize(
         &self,
         request: &TranscriptionRequest,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<TranscriptionResult>, TranscriptionError> {
-        let mut samples = read_normalized_wav(&request.audio_path)?;
+        self.recognize_samples(read_normalized_wav(&request.audio_path)?, stop)
+    }
+
+    fn recognize_samples(
+        &self,
+        mut samples: Vec<f32>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<TranscriptionResult>, TranscriptionError> {
         for sample in &mut samples {
             *sample = sample.clamp(-1.0, 1.0);
         }

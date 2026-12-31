@@ -6,6 +6,7 @@ use super::studio_window_reply::StudioWindowReply;
 use super::window_close_decision::WindowCloseDecision;
 use crate::cli::recording::transcribe::RecordingTranscribeReport;
 use crate::cli::transcribe::TranscribeOutput;
+use crate::live_microphone::recovery::RecoveryReport;
 use facet::Facet;
 
 /// Local IPC response frame emitted by [`super::DaemonHost`].
@@ -15,6 +16,9 @@ use facet::Facet;
 pub enum DaemonResponse {
     Status {
         report: DaemonStatusReport,
+    },
+    Recovery {
+        report: RecoveryReport,
     },
     Backlog {
         entries: Vec<BacklogEntry>,
@@ -42,6 +46,10 @@ pub enum DaemonResponse {
     #[cfg(feature = "tinyasr-cpu")]
     SpeechComparison {
         report: Box<crate::speech::Comparison>,
+    },
+    DecodedWords {
+        recording_id: crate::domain::RecordingId,
+        result: crate::workflow::WindowWords,
     },
     WindowPhonemes {
         recording_id: crate::domain::RecordingId,

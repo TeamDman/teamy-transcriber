@@ -1,4 +1,5 @@
 use super::studio_capture_region::StudioCaptureRegion;
+use crate::live_microphone::recovery::RecoveryAction;
 use crate::ui_egui::nav::PageKind;
 use facet::Facet;
 
@@ -17,6 +18,11 @@ pub enum StudioWindowCommand {
     /// Read or edit typed additions without touching speech, sharing, or focus.
     Compose {
         command: crate::composition::ComposerCommand,
+    },
+    /// Check or repair local saves. Replies never include transcript or audio.
+    Recovery {
+        action: RecoveryAction,
+        private: bool,
     },
     /// Capture the Studio window's current rendered frame as PNG bytes.
     Capture { region: Option<StudioCaptureRegion> },

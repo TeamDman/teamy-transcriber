@@ -28,6 +28,10 @@ use teamy_cancellation::CancellationScope;
 use teamy_whisper_native::CudaDeviceIndex;
 
 enum DaemonPhoneRequest {
+    Samples {
+        pcm: Arc<[f32]>,
+        reply: Sender<Result<Vec<PhoneChunk>>>,
+    },
     Recognize {
         path: PathBuf,
         reply: Sender<Result<Vec<PhoneChunk>>>,
@@ -103,6 +107,16 @@ impl DaemonPhoneWorker {
         }
     }
 
+    fn recognize_pcm(&self, pcm: Arc<[f32]>) -> Result<Vec<PhoneChunk>> {
+        let (reply, response) = channel();
+        self.requests
+            .send(DaemonPhoneRequest::Samples { pcm, reply })
+            .map_err(|_error| eyre::eyre!("daemon phone worker stopped"))?;
+        response
+            .recv()
+            .map_err(|_error| eyre::eyre!("daemon phone worker stopped"))?
+    }
+
     fn recognize(&self, path: &Path) -> Result<Vec<PhoneChunk>> {
         let (reply, response) = channel();
         self.requests
@@ -132,6 +146,9 @@ fn serve_phone_requests(
 ) {
     for request in requests {
         match request {
+            DaemonPhoneRequest::Samples { pcm, reply } => {
+                let _ = reply.send(crate::phone_runtime::recognize_pcm(model, &pcm));
+            }
             DaemonPhoneRequest::Recognize { path, reply } => {
                 let _ = reply.send(crate::phone_runtime::recognize_wav(model, &path, None));
             }
@@ -289,6 +306,32 @@ impl SharedModelHost {
         );
         self.update_words();
         result
+    }
+
+    pub(crate) fn window_words(
+        &mut self,
+        options: &TranscriptionOptions,
+        pcm: &[f32],
+        scope: &CancellationScope,
+    ) -> Result<crate::workflow::WindowWords> {
+        self.compatible(options)?;
+        let result = self.words.recognize_pcm(pcm, options, Some(scope));
+        self.update_words();
+        result
+    }
+
+    pub(crate) fn window_phones(
+        &mut self,
+        dir: &PhoneModelDir,
+        pcm: Arc<[f32]>,
+        scope: &CancellationScope,
+    ) -> Result<Vec<PhoneChunk>> {
+        scope.bail_if_cancelled()?;
+        self.warm_up_phones(dir, None)?;
+        self.phone
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("daemon phone worker unavailable"))?
+            .recognize_pcm(pcm)
     }
 
     /// Recognize IPA phonemes using the shared resident `PhoneticXeus` model.

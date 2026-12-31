@@ -105,6 +105,7 @@ impl Viewport {
             detailed_path: PathBuf::from(DETAILED_PATH),
         });
         data.apply(LiveTelemetryEvent::WindowTranscribed {
+            local_only: false,
             recording_id: RecordingId::from(Uuid::from_u128(1)),
             utterance_seq: Some(1),
             source: LiveAudioSource::Microphone,

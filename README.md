@@ -50,6 +50,12 @@ To make the checked package the default for future jobs, repeat the `model speec
 
 See [speech models](docs/speech-models.md) for the exact package files, revisions, source licensing, Whisper small, the shared model owner, performance measurements and synthetic comparison commands. TinyASR decodes English on CPU. The combined Windows application still builds against CUDA. Select **Words** to avoid loading the CUDA phoneme model.
 
+## If saving fails
+
+Keep Studio open. Open **Live → Review recovery** or **Recordings** and choose the affected library. Words and IPA can finish while the disk is full. After freeing space, click **Flush all** to save pending audio, metadata and transcripts without running recognition again. For a failed model, stop capture and choose **Retry missing**. A saved recording also has its own **Retry…** button. These are local operations.
+
+Memory-only work survives stopping a session in Studio or a resident daemon. It is lost when the owning process exits. The [recovery guide](docs/recording-recovery.md) explains what an older “retained” message means, the CLI commands, retry eligibility and the limits on pending audio.
+
 ## Review short recordings
 
 Open **Recordings → Prune** to preview a single library. A duration threshold alone never selects speech by default. The preview distinguishes silent and non-silent captures, shows their sizes and excludes anything unfinished or uncertain. Confirmation quarantines the selected recordings. The [pruning guide](docs/recording-prune.md) covers CLI dry runs, exact eligibility, Private scope, restore and capture safeguards.
@@ -93,6 +99,8 @@ teamy-transcriber.exe recording create
 teamy-transcriber.exe recording export
 teamy-transcriber.exe recording list
 teamy-transcriber.exe recording prepare
+teamy-transcriber.exe recording recovery
+teamy-transcriber.exe recording retry
 teamy-transcriber.exe recording show
 teamy-transcriber.exe recording transcribe
 teamy-transcriber.exe transcribe
@@ -336,8 +344,9 @@ the OS again. While Studio is open, change the theme in Settings.
 
 **Minimize to tray** is on by default on Windows, including when upgrading.
 Click the tray icon or its Show command to restore Studio. Turn the option
-off to keep minimized Studio on the taskbar. Close and Exit still quit.
-Minimizing or restoring leaves recording and sharing alone.
+off to keep minimized Studio on the taskbar. Minimizing or restoring leaves
+recording and sharing alone. Closing can keep Studio resident for connected
+sessions. Exit waits for work to drain and warns about unsaved recordings.
 
 Right-click the Windows tray icon and choose **Open transcripts directory**
 to open the current transcript folder in Explorer without restoring Studio.

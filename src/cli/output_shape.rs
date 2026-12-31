@@ -49,6 +49,8 @@ use crate::cli::recording::list::RecordingListEntry;
 use crate::cli::recording::prepare::RecordingPrepareArgs;
 use crate::cli::recording::prepare::RecordingPrepareReport;
 use crate::cli::recording::prune::RecordingPruneArgs;
+use crate::cli::recording::recovery::RecordingRecoveryArgs;
+use crate::cli::recording::retry::RecordingRetryArgs;
 use crate::cli::recording::transcribe::RecordingTranscribeArgs;
 use crate::cli::recording::transcribe::RecordingTranscribeReport;
 use crate::cli::studio_preferences::SavedPreferences;
@@ -65,6 +67,7 @@ use crate::domain::Recording;
 use crate::history::Entry as HistoryEntry;
 use crate::history::Preview as HistoryPreview;
 use crate::live_microphone::StudioTranscriptEvent;
+use crate::live_microphone::recovery::RecoveryReport;
 use crate::native_whisper::speech::SpeechModelManifest;
 use crate::recording_prune::PruneReport;
 use crate::speech::Inventory;
@@ -127,6 +130,8 @@ const EXPLICIT_COMMAND_OUTPUT_SHAPES: &[(&Shape, &Shape)] = &[
     (PlaybackTranscribeArgs::SHAPE, String::SHAPE),
     (RecordingCleanArgs::SHAPE, RecordingCleanReport::SHAPE),
     (RecordingPruneArgs::SHAPE, PruneReport::SHAPE),
+    (RecordingRecoveryArgs::SHAPE, RecoveryReport::SHAPE),
+    (RecordingRetryArgs::SHAPE, RecoveryReport::SHAPE),
     (ClipAddArgs::SHAPE, ClipAddReport::SHAPE),
     (RecordingCreateArgs::SHAPE, RecordingCreateReport::SHAPE),
     (RecordingExportArgs::SHAPE, RecordingExportReport::SHAPE),

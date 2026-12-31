@@ -21,6 +21,7 @@ use crate::live_microphone::ModelLoadStage;
 use crate::live_microphone::Recognition;
 use crate::live_microphone::SpeechFlushSignal;
 use crate::live_microphone::TranscriptRotateSignal;
+use crate::live_microphone::recovery::RecoveryQueue;
 use crate::live_microphone::run_live_session_with_cache;
 use crate::live_microphone::run_live_session_with_shared_scheduler;
 use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
@@ -519,6 +520,7 @@ pub struct StudioData {
     /// Replaceable on-screen drafts only. Never inserted into a document,
     /// utterance, appendix, local log, IPC broadcast, or delivery queue.
     pub(crate) word_previews: [String; 2],
+    pub(crate) saving_text: Option<(crate::domain::RecordingId, String)>,
     pub phone: ModelStatus,
     pub vad: ModelStatus,
     pub levels: VecDeque<LevelSample>,
@@ -559,6 +561,7 @@ impl Default for StudioData {
             word_engine: SpeechEngine::Whisper,
             remote_finals: false,
             word_previews: Default::default(),
+            saving_text: None,
             phone: ModelStatus::Unknown,
             vad: ModelStatus::Unknown,
             levels: VecDeque::new(),
@@ -1230,6 +1233,19 @@ impl StudioData {
     pub(super) fn apply(&mut self, event: LiveTelemetryEvent) {
         match event {
             LiveTelemetryEvent::RemoteFinals => self.remote_finals = true,
+            LiveTelemetryEvent::WindowRecognized { recording_id, text } => {
+                self.saving_text = Some((recording_id, text));
+            }
+            LiveTelemetryEvent::JournalUnavailable => {
+                self.active_transcript = None;
+                self.active_detailed_transcript = None;
+            }
+            LiveTelemetryEvent::RecoveryPressure => {
+                self.last_error = Some(
+                    "Capture paused to protect pending audio. Flush in Recovery before restarting."
+                        .into(),
+                );
+            }
             LiveTelemetryEvent::WordPreview { source, text } => {
                 if matches!(self.session, SessionStatus::Starting | SessionStatus::Live) {
                     let index = usize::from(matches!(source, LiveAudioSource::Playback));
@@ -1309,9 +1325,9 @@ impl StudioData {
                 started_at,
                 duration_ms,
                 peak_dbfs,
-                wav_path,
                 queued_windows,
                 unprocessed_secs,
+                ..
             } => {
                 self.queue.queued_windows = queued_windows;
                 self.queue.unprocessed_audio_secs = unprocessed_secs;
@@ -1320,7 +1336,8 @@ impl StudioData {
                     kind: TimelineKind::AudioWindow(AudioWindowEntry {
                         window: recording_id,
                         source: StudioSource::from_live(source),
-                        wav_path: Some(wav_path),
+                        // A queued ID is not proof that its file was published.
+                        wav_path: None,
                         duration_secs: millis_to_secs(duration_ms),
                         peak_dbfs,
                         rms_dbfs: None,
@@ -1342,6 +1359,7 @@ impl StudioData {
                 });
             }
             LiveTelemetryEvent::WindowTranscribed {
+                local_only,
                 recording_id,
                 utterance_seq,
                 source,
@@ -1360,6 +1378,7 @@ impl StudioData {
                 if self.queue.draining {
                     self.queue.remaining_windows = queued_windows;
                 }
+                self.saving_text = None;
                 let snippet = words
                     .iter()
                     .map(|(_, text)| text.as_str().trim())
@@ -1391,7 +1410,8 @@ impl StudioData {
                 let has_text = !snippet.is_empty() || !phoneme_snippet.is_empty();
                 let assigned_seq = has_text.then(|| self.allocate_utterance_seq(utterance_seq));
                 #[cfg(feature = "dot")]
-                let dot_state = if !self.private
+                let dot_state = if !local_only
+                    && !self.private
                     && source == StudioSource::Microphone
                     && self
                         .dot_batches
@@ -1435,7 +1455,9 @@ impl StudioData {
                 #[cfg(not(feature = "dot"))]
                 let dot_state = UtteranceDotState::NotTargeted;
                 if let Some(seq) = assigned_seq {
-                    let detailed_transcript_path = self.active_detailed_transcript.clone();
+                    let detailed_transcript_path = (!local_only)
+                        .then(|| self.active_detailed_transcript.clone())
+                        .flatten();
                     self.append_utterance(TranscriptUtterance {
                         utterance_seq: seq,
                         speaker: self.labels.as_ref().map(|labels| {
@@ -1516,6 +1538,7 @@ impl StudioData {
                 self.playback_notice = Some(message);
             }
             LiveTelemetryEvent::SessionStopped => {
+                self.saving_text = None;
                 self.remote_finals = false;
                 self.word_previews = Default::default();
                 self.active_transcript = None;
@@ -1824,10 +1847,14 @@ impl Default for SessionSettings {
     }
 }
 
+mod recovery_task;
+
 /// Owns the live worker thread and cancellation token.
 #[derive(Debug)]
 pub struct SessionController {
     capture_disabled: bool,
+    recovery_task: recovery_task::RecoveryTask,
+    recovery: [Arc<RecoveryQueue>; 2],
     studio: Arc<Mutex<StudioData>>,
     playback: Arc<crate::live_microphone::PlaybackControl>,
     flush_signal: Arc<SpeechFlushSignal>,
@@ -1844,6 +1871,13 @@ pub struct SessionController {
 }
 
 impl SessionController {
+    pub(crate) fn recovery(&self, private: bool) -> Arc<RecoveryQueue> {
+        Arc::clone(&self.recovery[usize::from(private)])
+    }
+
+    pub(crate) fn unsaved(&self) -> bool {
+        self.recovery.iter().any(|owner| owner.unsaved())
+    }
     pub(crate) fn speech_homes(&self) -> (AppHome, CacheHome) {
         (self.app_home.clone(), self.cache_home.clone())
     }
@@ -1896,6 +1930,13 @@ impl SessionController {
     ) -> Self {
         Self {
             capture_disabled: false,
+            recovery_task: recovery_task::RecoveryTask::default(),
+            recovery: [
+                daemon
+                    .as_ref()
+                    .map_or_else(Arc::default, |host| Arc::clone(host.recovery())),
+                Arc::default(),
+            ],
             studio: Arc::new(Mutex::new(StudioData::default())),
             playback: Arc::default(),
             flush_signal: Arc::new(SpeechFlushSignal::default()),
@@ -1976,7 +2017,7 @@ impl SessionController {
             || self
                 .daemon
                 .as_ref()
-                .is_some_and(|daemon| daemon.has_active_work())
+                .is_some_and(|daemon| daemon.has_model_work())
         {
             return None;
         }
@@ -1995,7 +2036,7 @@ impl SessionController {
             || self
                 .daemon
                 .as_ref()
-                .is_some_and(|daemon| daemon.has_active_work())
+                .is_some_and(|daemon| daemon.has_model_work())
         {
             return false;
         }
@@ -2094,6 +2135,22 @@ impl SessionController {
         }
     }
 
+    fn check_start(&self, private: bool) -> Result<(), String> {
+        if self.recovery_busy() {
+            return Err("Wait for recovery to finish before starting capture.".into());
+        }
+        if self.capture_disabled {
+            return Err("Capture disabled for this launch.".into());
+        }
+        if self.is_running() {
+            return Err("a live session is already running".to_owned());
+        }
+        if self.recovery(private).high() {
+            return Err("Recovery queue full. Flush the pending files before resuming.".into());
+        }
+        Ok(())
+    }
+
     /// Start a live microphone (and optional computer-audio) session.
     ///
     /// # Errors
@@ -2101,12 +2158,7 @@ impl SessionController {
     /// Returns a diagnostic when a model cannot be resolved, the selected mode
     /// has no usable model, or the worker thread cannot be spawned.
     pub fn start(&mut self, settings: &SessionSettings) -> Result<(), String> {
-        if self.capture_disabled {
-            return Err("Capture disabled for this launch.".into());
-        }
-        if self.is_running() {
-            return Err("a live session is already running".to_owned());
-        }
+        self.check_start(settings.private)?;
         let (engine, model, cuda) = if settings.mode.includes_words() {
             Profile::live_words(&self.app_home, &self.cache_home, None, None)
                 .map_err(|error| format!("{error:#}"))?
@@ -2132,15 +2184,21 @@ impl SessionController {
         let (captures, daemon_event_mirror) = self.build_capture_inputs(settings, &token)?;
         let (home, directory) = settings.destination(&self.app_home);
         let labels = settings.labels();
-        let studio_transcript_dir = ((settings.keep_transcripts || settings.keep_recording)
-            && !recognition.is_monitor_only())
-        .then(|| {
-            directory
-                .ensure_available(&home)
-                .map(|dir| (dir, labels.clone()))
-        })
-        .transpose()
-        .map_err(|error| format!("{error:#}"))?;
+        let studio_transcript_dir = if (settings.keep_transcripts || settings.keep_recording)
+            && !recognition.is_monitor_only()
+        {
+            let path = match &directory {
+                TranscriptDirectory::Default => home.file_path("transcripts"),
+                TranscriptDirectory::Custom(path) if path.is_absolute() => path.clone(),
+                TranscriptDirectory::Custom(_) => {
+                    return Err("Choose an absolute transcript folder before starting.".into());
+                }
+            };
+            Some((path, labels.clone()))
+        } else {
+            None
+        };
+        let recovery = self.recovery(settings.private);
         self.token = Some(token.clone());
         let studio = Arc::clone(&self.studio);
         let flush_signal = Arc::clone(&self.flush_signal);
@@ -2170,6 +2228,7 @@ impl SessionController {
         data.mark_starting(settings.mode);
         drop(data);
         let thread = spawn_live_session_thread(LiveSessionThreadConfig {
+            recovery,
             engine,
             token,
             studio,
@@ -2216,7 +2275,7 @@ impl SessionController {
             );
             (
                 CaptureInput::from_multiplexed_lease(lease, Some(session_token.clone())),
-                Some(mirror),
+                (!settings.private).then_some(mirror),
             )
         } else {
             (
@@ -2251,10 +2310,11 @@ impl SessionController {
 
     /// Reap a finished worker thread and synchronize activity timestamps with shared daemon work.
     pub fn poll(&mut self) {
+        self.recovery_task.poll();
         let daemon_busy = self
             .daemon
             .as_ref()
-            .is_some_and(|daemon| daemon.has_active_work());
+            .is_some_and(|daemon| daemon.has_model_work());
         if self.is_running()
             || daemon_busy
             || (self.models_loaded() && self.last_activity_at.is_none())
@@ -2319,6 +2379,7 @@ type DaemonEventMirror = (
 );
 
 struct LiveSessionThreadConfig {
+    recovery: Arc<RecoveryQueue>,
     engine: SpeechEngine,
     token: CancellationToken,
     studio: Arc<Mutex<StudioData>>,
@@ -2347,6 +2408,7 @@ fn mirror_studio_telemetry_to_daemon(
 ) {
     match event {
         LiveTelemetryEvent::WindowTranscribed {
+            local_only: false,
             source,
             started_at,
             words,
@@ -2429,6 +2491,7 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                 apply_event(&telemetry_studio, event);
             });
             let options = LiveTranscriptionOptions {
+                recovery: Some(config.recovery),
                 engine: config.engine,
                 cuda: config.cuda,
                 chunk_ms: config.chunk_ms,
@@ -2491,6 +2554,7 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                 data.active_detailed_transcript = None;
                 data.session = SessionStatus::Idle;
                 data.word_previews = Default::default();
+                data.saving_text = None;
                 data.speech_active = false;
                 data.vad_probability = None;
                 data.queue.draining = false;
@@ -2700,6 +2764,49 @@ mod tests {
 
     #[test]
     #[cfg(feature = "dot")]
+    fn pending_results_are_visible_locally_but_never_auto_queued_or_marked_for_replay() {
+        let mut studio = StudioData::default();
+        let wall = Utc::now();
+        let now = Instant::now();
+        assert!(studio.dot_batches.arm(
+            now.checked_sub(Duration::from_secs(7)).unwrap(),
+            (wall - TimeDelta::seconds(7)).timestamp_micros(),
+        ));
+        let recording_id = RecordingId::new();
+        studio.apply(LiveTelemetryEvent::WindowRecognized {
+            recording_id,
+            text: "interim fixture".into(),
+        });
+        assert_eq!(studio.saving_text.as_ref().unwrap().1, "interim fixture");
+        assert_eq!(studio.active_document().utterances.len(), 0);
+        studio.apply(LiveTelemetryEvent::WindowTranscribed {
+            local_only: true,
+            recording_id,
+            utterance_seq: Some(5),
+            source: LiveAudioSource::Microphone,
+            started_at: wall - TimeDelta::seconds(1),
+            duration_ms: 500,
+            phones_ms: None,
+            whisper_ms: Some(10),
+            words: vec![(TimeDelta::zero(), "local fixture".into())],
+            phonemes: vec![(TimeDelta::zero(), "tɛst".into())],
+            wav_path: PathBuf::from("fixture.wav"),
+            retained: false,
+            queued_windows: 0,
+            unprocessed_secs: 0.0,
+        });
+        assert!(studio.saving_text.is_none());
+        let last = studio.active_document().utterances.last().unwrap();
+        assert_eq!(last.words, "local fixture");
+        assert_eq!(last.dot_state, UtteranceDotState::NotTargeted);
+        assert!(last.detailed_transcript_path.is_none());
+        studio.dot_batches.flush();
+        assert!(studio.dot_batches.next_batch().is_none());
+        assert_eq!(studio.collect_unsent_dot_utterances().len(), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "dot")]
     fn dot_sharing_projects_only_new_microphone_words() {
         let mut studio = StudioData::default();
         let wall = Utc::now();
@@ -2710,6 +2817,7 @@ mod tests {
             arm_wall.timestamp_micros(),
         ));
         let event = |source, started_at, words: &str| LiveTelemetryEvent::WindowTranscribed {
+            local_only: false,
             recording_id: RecordingId::new(),
             utterance_seq: None,
             source,
@@ -2779,6 +2887,7 @@ mod tests {
             (LiveAudioSource::Playback, 1, "system", "excluded"),
         ] {
             studio.apply(LiveTelemetryEvent::WindowTranscribed {
+                local_only: false,
                 recording_id: RecordingId::new(),
                 utterance_seq: None,
                 source,
@@ -2822,7 +2931,12 @@ mod tests {
             unprocessed_secs: 3.0,
         });
         assert_eq!(studio.queue.queued_windows, 2);
+        assert!(studio.timeline.iter().any(|entry| matches!(
+            &entry.kind,
+            TimelineKind::AudioWindow(window) if window.window == id && window.wav_path.is_none()
+        )));
         studio.apply(LiveTelemetryEvent::WindowTranscribed {
+            local_only: false,
             recording_id: id,
             utterance_seq: None,
             source: LiveAudioSource::Microphone,
@@ -2848,6 +2962,7 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].status, AudioWindowStatus::Done);
         assert_eq!(windows[0].snippet, "hello");
+        assert_eq!(windows[0].wav_path, Some(PathBuf::from("window.wav")));
         assert!(
             studio
                 .timeline

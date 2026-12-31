@@ -8,6 +8,7 @@
 //!   records with exact millisecond timestamps, durations, silence gaps, hourly
 //!   anchors, speaker labels, words, and phonemes.
 
+use super::append_cursor::AppendCursor;
 use super::studio_transcript_event::StudioTranscriptEvent;
 use super::studio_transcript_paths::StudioTranscriptPaths;
 use crate::transcript::TranscriptSpeaker;
@@ -21,6 +22,10 @@ use std::fmt::Write as _;
 use std::fs::File;
 #[cfg(any(test, feature = "dot"))]
 use std::fs::OpenOptions;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+#[cfg(any(test, feature = "dot"))]
 use std::io::Write as _;
 use std::path::Path;
 
@@ -36,17 +41,47 @@ pub(crate) struct StudioTranscriptFile {
     last_anchor: DateTime<Utc>,
     last_window_end: DateTime<Utc>,
     next_utterance_seq: u64,
+    fault: super::recovery::Fault,
+    detailed: AppendCursor,
+    // Gap and anchor events may precede the utterance in this row. Remember
+    // their checkpoints until both the NDJSON and plain projections finish.
+    detailed_prefix_lines: usize,
+    plain: AppendCursor,
 }
 
 impl StudioTranscriptFile {
+    #[cfg(test)]
     pub(crate) fn create_in_dir(
         dir: &Path,
         started_at: DateTime<Utc>,
         labels: [String; 2],
     ) -> Result<Self> {
+        Self::open(dir, started_at, labels, super::recovery::Fault::default())
+    }
+
+    pub(super) fn open(
+        dir: &Path,
+        started_at: DateTime<Utc>,
+        labels: [String; 2],
+        fault: super::recovery::Fault,
+    ) -> Result<Self> {
+        fault.check("pair")?;
         let (paths, plain_file, detailed_file) =
             StudioTranscriptPaths::create_pair_in_dir(dir, started_at)?;
-        Self::from_files(paths, plain_file, detailed_file, started_at, labels)
+        let result = Self::from_files(
+            paths.clone(),
+            plain_file,
+            detailed_file,
+            started_at,
+            labels,
+            fault,
+        );
+        if result.is_err() {
+            // Only the brand new pair which has not yet been announced.
+            let _ = std::fs::remove_file(paths.plain);
+            let _ = std::fs::remove_file(paths.detailed);
+        }
+        result
     }
 
     fn from_files(
@@ -55,6 +90,7 @@ impl StudioTranscriptFile {
         detailed_file: File,
         started_at: DateTime<Utc>,
         labels: [String; 2],
+        fault: super::recovery::Fault,
     ) -> Result<Self> {
         let mut journal = Self {
             labels,
@@ -64,6 +100,10 @@ impl StudioTranscriptFile {
             last_anchor: started_at,
             last_window_end: started_at,
             next_utterance_seq: 1,
+            fault,
+            detailed: AppendCursor::default(),
+            detailed_prefix_lines: 0,
+            plain: AppendCursor::default(),
         };
         let mut line = String::new();
         append_event(
@@ -74,7 +114,9 @@ impl StudioTranscriptFile {
                 playback_label: journal.labels[1].clone(),
             },
         )?;
+        journal.fault.check("header")?;
         journal.write_detailed(&line)?;
+        journal.detailed.commit();
         Ok(journal)
     }
 
@@ -82,22 +124,18 @@ impl StudioTranscriptFile {
         &self.paths
     }
 
-    /// Failure to write optional lifecycle metadata must not stop a later capture.
-    pub(crate) fn finish_or_warn(self) {
-        if self.finish().is_err() {
-            tracing::warn!(
-                "Could not mark this transcript as closed. Check the journal in History."
-            );
-        }
+    #[cfg(test)]
+    pub(crate) fn finish(mut self) -> Result<()> {
+        self.finish_at(Utc::now())
     }
 
-    /// Consume the writer only on normal completion, never from Drop or unwind.
-    pub(crate) fn finish(mut self) -> Result<()> {
+    pub(super) fn finish_at(&mut self, ended: DateTime<Utc>) -> Result<()> {
+        self.fault.check("session-end")?;
         let mut line = String::new();
         append_event(
             &mut line,
             &StudioTranscriptEvent::SessionEnd {
-                timestamp: format_rfc3339_millis(Utc::now()),
+                timestamp: format_rfc3339_millis(ended),
             },
         )?;
         self.write_detailed(&line)
@@ -119,13 +157,8 @@ impl StudioTranscriptFile {
         let normalized_phonemes = collect_normalized_lines(phonemes);
         let assigned_seq = if normalized_words.is_empty() && normalized_phonemes.is_empty() {
             None
-        } else if let Some(seq) = utterance_seq {
-            self.next_utterance_seq = self.next_utterance_seq.max(seq.saturating_add(1));
-            Some(seq)
         } else {
-            let seq = self.next_utterance_seq;
-            self.next_utterance_seq = self.next_utterance_seq.saturating_add(1);
-            Some(seq)
+            Some(utterance_seq.unwrap_or(self.next_utterance_seq))
         };
 
         let mut detailed = String::new();
@@ -177,6 +210,12 @@ impl StudioTranscriptFile {
             self.write_plain(&plain)?;
         }
 
+        self.detailed.commit();
+        self.detailed_prefix_lines = 0;
+        self.plain.commit();
+        if let Some(seq) = assigned_seq {
+            self.next_utterance_seq = self.next_utterance_seq.max(seq.saturating_add(1));
+        }
         if anchor_due {
             self.last_anchor = captured_at;
         }
@@ -191,27 +230,41 @@ impl StudioTranscriptFile {
     }
 
     fn write_plain(&mut self, text: &str) -> Result<()> {
-        self.plain_file
-            .write_all(text.as_bytes())
-            .and_then(|()| self.plain_file.flush())
-            .wrap_err_with(|| {
-                format!(
-                    "could not write plain transcript {}",
-                    self.paths.plain.display()
-                )
-            })
+        self.plain
+            .write(
+                (&mut self.plain_file, &self.paths.plain),
+                text,
+                &self.fault,
+                "plain",
+                "plain-sync",
+            )
+            .wrap_err("could not save plain transcript")
     }
 
     fn write_detailed(&mut self, text: &str) -> Result<()> {
-        self.detailed_file
-            .write_all(text.as_bytes())
-            .and_then(|()| self.detailed_file.flush())
-            .wrap_err_with(|| {
-                format!(
-                    "could not write detailed transcript {}",
-                    self.paths.detailed.display()
+        // A receipt for earlier speech can land at any complete NDJSON
+        // boundary. Checkpoint each line so it never becomes part of the
+        // expected prefix of the next event after an interrupted write.
+        let mut events = text
+            .split_inclusive('\n')
+            .skip(self.detailed_prefix_lines)
+            .peekable();
+        while let Some(event) = events.next() {
+            self.detailed
+                .write(
+                    (&mut self.detailed_file, &self.paths.detailed),
+                    event,
+                    &self.fault,
+                    "detailed",
+                    "detailed-sync",
                 )
-            })
+                .wrap_err("could not save detailed transcript")?;
+            if events.peek().is_some() {
+                self.detailed.commit();
+                self.detailed_prefix_lines += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -229,7 +282,11 @@ pub(crate) fn append_studio_transcript_event(
 ) -> Result<()> {
     let mut line = String::new();
     append_event(&mut line, event)?;
+    let _guard = super::append_cursor::APPEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new()
+        .read(true)
         .append(true)
         .open(detailed_path)
         .wrap_err_with(|| {
@@ -238,6 +295,13 @@ pub(crate) fn append_studio_transcript_event(
                 detailed_path.display()
             )
         })?;
+    // Do not splice an acknowledgement into a torn utterance.
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut tail = [0];
+        file.read_exact(&mut tail)?;
+        eyre::ensure!(tail == *b"\n", "a transcript write is pending");
+    }
     file.write_all(line.as_bytes())
         .and_then(|()| file.flush())
         .wrap_err_with(|| {
@@ -562,6 +626,123 @@ mod tests {
         assert_eq!(gaps, vec![("2026-12-21T22:40:06.020Z".into(), 50)]);
 
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn flush_resumes_after_a_receipt_lands_between_gap_and_utterance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let start: DateTime<Utc> = "2026-12-23T12:00:00.000Z".parse()?;
+        let mut journal = StudioTranscriptFile::create_in_dir(
+            dir.path(),
+            start,
+            ["Mic".into(), "System".into()],
+        )?;
+        let paths = journal.paths().clone();
+        assert_eq!(
+            journal.write_chunk(start, 500, None, ["a"], ["First"], Some(10))?,
+            Some(10)
+        );
+        let second = |file: &mut StudioTranscriptFile| {
+            file.write_chunk(
+                start + TimeDelta::seconds(3700),
+                500,
+                None,
+                ["b"],
+                ["Second"],
+                None,
+            )
+        };
+        // The gap has reached the file but sync failed. A previous delivery
+        // can be acknowledged at this valid line boundary before Flush.
+        journal.fault.once("detailed-sync");
+        assert_eq!(
+            second(&mut journal)
+                .unwrap_err()
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(112)
+        );
+        assert!(matches!(
+            read_events(&paths.detailed)?.last(),
+            Some(StudioTranscriptEvent::Gap { .. })
+        ));
+        append_studio_transcript_event(
+            &paths.detailed,
+            &StudioTranscriptEvent::DotDelivery {
+                acknowledged_at: "2026-12-23T13:01:41.000Z".into(),
+                session_id: "synthetic".into(),
+                batch_id: "synthetic".into(),
+                batch_sequence: 1,
+                utterance_seqs: vec![10],
+                through_utterance_seq: 10,
+                state: "delivered".into(),
+            },
+        )?;
+        // The second projection can fail as well. Neither retry should
+        // advance the sequence, duplicate metadata or overwrite the receipt.
+        journal.fault.once("plain");
+        assert_eq!(
+            second(&mut journal)
+                .unwrap_err()
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(112)
+        );
+        assert_eq!(second(&mut journal)?, Some(11));
+        journal.finish()?;
+        assert!(matches!(
+            read_events(&paths.detailed)?.as_slice(),
+            [
+                StudioTranscriptEvent::SessionStart { .. },
+                StudioTranscriptEvent::Utterance {
+                    utterance_seq: Some(10),
+                    ..
+                },
+                StudioTranscriptEvent::Gap { .. },
+                StudioTranscriptEvent::DotDelivery {
+                    through_utterance_seq: 10,
+                    ..
+                },
+                StudioTranscriptEvent::Anchor { .. },
+                StudioTranscriptEvent::Utterance {
+                    utterance_seq: Some(11),
+                    ..
+                },
+                StudioTranscriptEvent::SessionEnd { .. }
+            ]
+        ));
+        assert_eq!(
+            fs::read_to_string(paths.plain)?.matches("Second").count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_independent_receipt_cannot_swallow_a_new_utterance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let start = Utc::now();
+        let mut journal = StudioTranscriptFile::create_in_dir(
+            dir.path(),
+            start,
+            ["Mic".into(), "System".into()],
+        )?;
+        let paths = journal.paths().clone();
+        let mut other = OpenOptions::new().append(true).open(&paths.detailed)?;
+        other.write_all(b"{\"type\":")?;
+        let before = fs::read(&paths.detailed)?;
+        let torn = journal
+            .write_chunk(start, 500, None, ["a"], ["First"], Some(1))
+            .unwrap_err();
+        assert_eq!(
+            torn.root_cause().to_string(),
+            "another transcript write is incomplete"
+        );
+        assert_eq!(fs::read(&paths.detailed)?, before);
+        assert_eq!(fs::metadata(&paths.plain)?.len(), 0);
         Ok(())
     }
 

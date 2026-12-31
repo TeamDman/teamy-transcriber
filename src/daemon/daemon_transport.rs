@@ -4,6 +4,7 @@ use eyre::ensure;
 use facet::Facet;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 #[cfg(windows)]
@@ -44,6 +45,7 @@ where
 {
     let mut line = String::new();
     let bytes = reader
+        .take((MAX_FRAME_BYTES + 1) as u64)
         .read_line(&mut line)
         .await
         .wrap_err("reading daemon IPC frame")?;
@@ -58,7 +60,8 @@ where
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let decoded = facet_json::from_str::<T>(trimmed).wrap_err("decoding daemon IPC frame")?;
+    let decoded = facet_json::from_str::<T>(trimmed)
+        .map_err(|_error| eyre::eyre!("invalid daemon IPC frame"))?;
     Ok(Some(decoded))
 }
 
@@ -67,6 +70,33 @@ pub(crate) type LocalStream = NamedPipeClient;
 
 #[cfg(not(windows))]
 pub(crate) type LocalStream = tokio::net::TcpStream;
+
+/// A file that advertises support for PCM is insufficient. Check the actual
+/// connected peer before allowing audio across the local transport.
+#[cfg(windows)]
+pub(super) fn local_window_peer(stream: &LocalStream, endpoint: &super::DaemonEndpoint) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let Some(suffix) = endpoint
+        .address
+        .strip_prefix(r"\\.\pipe\teamy-transcriber-daemon-")
+    else {
+        return false;
+    };
+    if uuid::Uuid::parse_str(suffix).is_err() {
+        return false;
+    }
+    let mut pid = 0;
+    // SAFETY: borrowed handle stays open for this call, pid is writable.
+    let ok = unsafe { GetNamedPipeServerProcessId(HANDLE(stream.as_raw_handle()), &raw mut pid) };
+    ok.is_ok() && pid != 0 && pid == endpoint.pid
+}
+
+#[cfg(not(windows))]
+pub(super) fn local_window_peer(stream: &LocalStream, _: &super::DaemonEndpoint) -> bool {
+    stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+}
 
 /// Connect to the daemon's local IPC endpoint, retrying briefly on transient Windows pipe-busy errors.
 ///

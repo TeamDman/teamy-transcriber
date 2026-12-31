@@ -36,6 +36,8 @@ use crate::paths::AppHome;
 use crate::speech::WordSlot;
 use crate::storage::RecordingStore;
 mod resident_words;
+mod window_words;
+mod word_clip;
 use crate::speech::SpeechEngine;
 use crate::speech::TimedWord;
 use crate::transcription::SpeechPlan;
@@ -58,6 +60,8 @@ use std::time::Duration;
 use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use thiserror::Error;
+pub use window_words::WindowWords;
+pub use word_clip::WordClip;
 
 #[cfg(test)]
 #[path = "workflow_batch_tests.rs"]
@@ -189,6 +193,10 @@ impl TranscriptionSession {
         )
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the existing owned job contract shared by queued and standalone transcription"
+    )]
     pub(crate) fn transcribe_job(
         &mut self,
         store: &RecordingStore,

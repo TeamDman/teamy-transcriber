@@ -176,6 +176,22 @@ pub(crate) fn detect_windows(
             )?
         }
     };
+    finish_plan(hash, samples)
+}
+
+pub(crate) fn detect_pcm(
+    hash: &str,
+    samples: &[f32],
+    should_stop: &mut dyn FnMut() -> bool,
+    step: &mut dyn FnMut(&[f32; WINDOW]) -> Result<f32>,
+) -> Result<SpeechPlan> {
+    finish_plan(
+        hash,
+        analyze(step, samples.iter().copied().map(Ok), should_stop)?,
+    )
+}
+
+fn finish_plan(hash: &str, samples: Option<(Vec<f32>, usize)>) -> Result<SpeechPlan> {
     let Some((probabilities, count)) = samples else {
         return Ok(SpeechPlan::Cancelled);
     };

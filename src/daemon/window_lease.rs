@@ -103,6 +103,52 @@ impl WindowLease {
         })
     }
 
+    pub(super) async fn recognize_pcm(
+        &self,
+        scheduler: &PriorityInferenceScheduler<SharedModelHost>,
+        token: CancellationToken,
+        id: RecordingId,
+        phonemes: bool,
+        audio: super::PcmFrame,
+    ) -> Result<DaemonResponse> {
+        let options = self.words.as_ref().map(|lease| Arc::clone(&lease.options));
+        let phones = self.phones.clone();
+        ensure!(
+            if phonemes {
+                phones.is_some()
+            } else {
+                options.is_some()
+            },
+            "unreserved recognition stream"
+        );
+        let (_, rx) = scheduler.submit(
+            InferencePriority::Live,
+            BacklogJobKind::LiveUtterance,
+            "Local PCM window",
+            token,
+            move |host, scope| {
+                scope.bail_if_cancelled()?;
+                let pcm = audio.decode()?;
+                if phonemes {
+                    let dir = phones.ok_or_else(|| eyre::eyre!("phonemes not requested"))?;
+                    let chunks = host.window_phones(&dir, pcm, scope)?;
+                    Ok(DaemonResponse::WindowPhonemes {
+                        recording_id: id,
+                        chunks,
+                    })
+                } else {
+                    let opt = options.ok_or_else(|| eyre::eyre!("words not requested"))?;
+                    let result = host.window_words(&opt, &pcm, scope)?;
+                    Ok(DaemonResponse::DecodedWords {
+                        recording_id: id,
+                        result,
+                    })
+                }
+            },
+        )?;
+        tokio::task::spawn_blocking(move || rx.recv()).await??
+    }
+
     pub(super) async fn recognize(
         &self,
         home: &AppHome,

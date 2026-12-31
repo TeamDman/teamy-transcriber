@@ -187,7 +187,16 @@ pub enum LiveTelemetryEvent {
         queued_windows: usize,
         unprocessed_secs: f32,
     },
+    /// Already recognized locally. Excluded from drafts, outgoing messages,
+    /// daemon mirroring and the journal. Replaced by one final below.
+    WindowRecognized {
+        recording_id: RecordingId,
+        text: String,
+    },
+    JournalUnavailable,
+    RecoveryPressure,
     WindowTranscribed {
+        local_only: bool,
         recording_id: RecordingId,
         utterance_seq: Option<u64>,
         source: LiveAudioSource,

@@ -671,7 +671,8 @@ mod tests {
                         std::fs::write(&self.out_path, png_bytes).map_err(Into::into)
                     }
                     other @ (StudioWindowReply::PageSelected { .. }
-                    | StudioWindowReply::Composer { .. }) => {
+                    | StudioWindowReply::Composer { .. }
+                    | StudioWindowReply::Recovery { .. }) => {
                         Err(eyre::eyre!("unexpected showcase reply: {other:?}"))
                     }
                     StudioWindowReply::Error { message } => Err(eyre::eyre!("{message}")),

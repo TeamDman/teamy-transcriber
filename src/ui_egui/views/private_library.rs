@@ -4,6 +4,7 @@ use super::recordings;
 use super::recordings::RecordingsViewState;
 use crate::paths::AppHome;
 use crate::ui_egui::audio_player::AudioPlayer;
+use crate::ui_egui::session::SessionController;
 use crate::ui_egui::theme::StudioTheme;
 use eframe::egui::Button;
 use eframe::egui::Label;
@@ -27,7 +28,7 @@ type JournalLoader = JoinHandle<Result<Option<(String, String)>, String>>;
 
 #[derive(Debug, Default)]
 pub(crate) struct PrivateLibrary {
-    selected: bool,
+    pub(crate) selected: bool,
     audio: RecordingsViewState,
     journal: Option<(String, String)>,
     journal_loader: Option<JournalLoader>,
@@ -131,8 +132,11 @@ impl PrivateLibrary {
         ui: &mut Ui,
         home: &AppHome,
         player: &mut AudioPlayer,
-        running: bool,
+        session: &mut SessionController,
     ) -> bool {
+        let running = session.is_running()
+            || session.recovery_busy()
+            || session.recovery(true).snapshot().unsaved();
         let colors = StudioTheme::for_ui(ui);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.selected, false, "Regular");
@@ -140,6 +144,7 @@ impl PrivateLibrary {
         });
         if !self.selected {
             self.journal = None;
+            session.clear_recovery_result(true);
             return false;
         }
         let private = AppHome(home.join("private"));
@@ -177,7 +182,7 @@ impl PrivateLibrary {
                 self.planning = Some(thread::spawn(move || plan_cleanup(&home)));
             }
             if running {
-                ui.label("Stop capture to plan cleanup.");
+                ui.label("Stop capture and finish recovery before cleanup.");
             }
         });
         if let Some(path) = &self.plan {
@@ -212,7 +217,7 @@ impl PrivateLibrary {
                 self.journal = None;
             }
         }
-        recordings::show_without_clear(ui, &mut self.audio, home, player);
+        recordings::show_without_clear(ui, &mut self.audio, home, player, session);
         true
     }
 }

@@ -1,23 +1,17 @@
 use super::LiveWordLease;
-use super::backlog_job_kind::BacklogJobKind;
 use super::daemon_response::DaemonResponse;
 use super::daemon_transport::write_json_line;
-use super::inference_priority::InferencePriority;
 use super::live_window_buffer::LiveWindowBuffer;
 use super::mic_session_lease::MicSessionLease;
 use super::priority_inference_scheduler::PriorityInferenceScheduler;
 use super::session_event::SessionEvent;
 use super::shared_model_host::SharedModelHost;
+use crate::capture::LiveAudioSource;
 use crate::cli::live_transcribe_args::resolve_save_transcript_dir;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
-use crate::domain::AppState;
-use crate::domain::AssetKind;
-use crate::domain::Command;
-use crate::domain::RecordingId;
-use crate::domain::SourceAsset;
-use crate::live_microphone::StudioTranscriptFile;
-use crate::live_microphone::TranscriptFile;
-use crate::live_microphone::TranscriptStream;
+use crate::live_microphone::recovery::CapturePlan;
+use crate::live_microphone::recovery::Journal;
+use crate::live_microphone::recovery::RecoveryQueue;
 use crate::media::AudioProfile;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -26,17 +20,19 @@ use crate::paths::PhoneModelDirSelection;
 use crate::speech::Profile;
 use crate::speech::SpeechEngine;
 use crate::storage::RecordingStore;
+use crate::ui_egui::studio_settings::StudioSettings;
 use crate::workflow::TranscriptionOptions;
-use crate::workflow::prepare_recording;
 use chrono::DateTime;
 use chrono::SecondsFormat;
 use chrono::Utc;
 use eyre::Result;
 use eyre::bail;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
-use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use tokio::io::AsyncWrite;
 use tokio::sync::broadcast::error::RecvError;
@@ -53,7 +49,6 @@ pub(crate) struct DaemonListenSession {
     pub(crate) keep_recording: bool,
     pub(crate) transcript_file: Option<String>,
     pub(crate) save: bool,
-    pub(crate) label: String,
 }
 
 impl DaemonListenSession {
@@ -107,20 +102,50 @@ impl DaemonListenSession {
         Ok((words, phone_dir))
     }
 
+    pub(super) fn capture_plan(
+        &self,
+        app_home: &AppHome,
+        settings: &StudioSettings,
+        recovery: &Arc<RecoveryQueue>,
+        words: bool,
+        phones: bool,
+    ) -> Result<CapturePlan> {
+        eyre::ensure!(
+            !recovery.high(),
+            "recovery memory high. Flush before starting another session"
+        );
+        Ok(CapturePlan {
+            queue: Arc::clone(recovery),
+            store: RecordingStore::new(app_home.as_ref()),
+            keep: self.keep_recording,
+            words,
+            phones,
+            session: uuid::Uuid::new_v4(),
+            target: resolve_save_transcript_dir(
+                self.save,
+                self.transcript_file.as_deref(),
+                app_home,
+                settings,
+            )?,
+            sequence: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
     /// Drive a leased live session until duration elapses, cancellation fires, or IPC closes.
     ///
     /// # Errors
     ///
-    /// Returns an error on fatal I/O, transcript persistence, or inference failures.
+    /// Returns an error on admission failure, broadcast overrun, or an
+    /// incomplete save. Accepted windows remain with the daemon.
     #[expect(
         clippy::too_many_arguments,
-        reason = "live session coordinates lease, writer, homes, models, scheduler, and cancellation explicitly"
+        reason = "live session coordinates lease, writer, capture plan, models, scheduler and cancellation"
     )]
     pub(crate) async fn run<W>(
         self,
         mut lease: MicSessionLease,
         writer: &mut W,
-        app_home: &AppHome,
+        plan: CapturePlan,
         word_lease: Option<LiveWordLease>,
         phone_dir: Option<PhoneModelDir>,
         scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
@@ -129,341 +154,223 @@ impl DaemonListenSession {
     where
         W: AsyncWrite + Unpin,
     {
-        let (mut transcript_file, mut studio_transcript_file) =
-            self.open_transcript_files(app_home)?;
-        publish_opened_transcript_paths(
-            &lease,
-            transcript_file.as_ref(),
-            studio_transcript_file.as_ref(),
-        );
+        let plan = Arc::new(plan);
+        let recovery = &plan.queue;
+        let journal = plan.open(
+            Utc::now(),
+            self.transcript_file.as_deref().map(std::path::Path::new),
+        )?;
+        publish_opened_transcript_paths(&lease, journal.as_ref());
         let deadline = self
             .duration_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
-        let store = RecordingStore::new(app_home.as_ref());
         let session_id = lease.session_id().to_string();
-        let source_label = format!("{} ({})", self.label, lease.device_key());
-        let session_token = lease.cancellation_token().clone();
         let mut window_buffer = LiveWindowBuffer::new(self.chunk_duration_ms);
         #[cfg(feature = "tinyasr-cpu")]
         window_buffer.configure_detector(word_lease.as_ref());
         let words = word_lease.as_ref().map(|guard| &guard.options);
         let mut level_state = (0.0_f32, 0.0_f64, 0_usize, Instant::now());
 
+        let mut failure = None;
+        let mut draining = false;
         loop {
-            if session_token.is_cancelled() || daemon_cancel.is_cancelled() {
-                break;
-            }
-            let wait_limit = deadline.map_or(Duration::from_millis(50), |limit| {
-                limit
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50))
-            });
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                break;
-            }
-            match tokio::time::timeout(wait_limit, lease.audio_receiver_mut().recv()).await {
-                Ok(Ok(chunk)) => {
-                    maybe_emit_audio_level(&lease, &session_id, &chunk.samples, &mut level_state);
-                    window_buffer.push(&chunk)?;
+            if !draining {
+                match receive_packet(
+                    &mut lease,
+                    &session_id,
+                    &mut window_buffer,
+                    &mut level_state,
+                    deadline,
+                    daemon_cancel,
+                )
+                .await
+                {
+                    Ok(more) => draining = !more,
+                    Err(error) => {
+                        failure = Some(error);
+                        draining = true;
+                    }
                 }
-                Ok(Err(RecvError::Lagged(skipped))) => {
-                    tracing::warn!(session_id = %session_id, skipped, "Live session lagged behind mic broadcast");
-                }
-                Ok(Err(RecvError::Closed)) => break,
-                Err(_timeout) => {}
             }
-            if let Some((started_at, sample_rate, captured)) =
-                window_buffer.take_ready(self.keep_recording)
-                && !self
-                    .emit_captured_window(
-                        &store,
-                        words,
-                        phone_dir.as_ref(),
-                        &session_id,
-                        &source_label,
-                        started_at,
-                        sample_rate,
-                        captured,
-                        scheduler,
-                        &session_token,
-                        &lease,
-                        writer,
-                        transcript_file.as_mut(),
-                        studio_transcript_file.as_mut(),
-                    )
-                    .await?
-            {
-                break;
-            }
-        }
-
-        // Drain any remaining buffered speech when ending naturally (for example duration elapsed),
-        // skipping drain on explicit stop/shutdown so the lease releases immediately.
-        if !session_token.is_cancelled()
-            && !daemon_cancel.is_cancelled()
-            && let Some((started_at, sample_rate, remaining)) =
+            // Cancellation stops new input. Never drop the already accepted
+            // tail, even when the original IPC reader has gone away.
+            let window = if draining {
                 window_buffer.take_all(self.keep_recording)
-        {
-            let drain_token = CancellationToken::new();
-            let _ = self
-                .emit_captured_window(
-                    &store,
+            } else {
+                window_buffer.take_ready(self.keep_recording)
+            };
+            if let Some(window) = window {
+                match emit_window(
+                    &plan,
                     words,
                     phone_dir.as_ref(),
                     &session_id,
-                    &source_label,
-                    started_at,
-                    sample_rate,
-                    remaining,
+                    window,
                     scheduler,
-                    &drain_token,
                     &lease,
                     writer,
-                    transcript_file.as_mut(),
-                    studio_transcript_file.as_mut(),
+                    journal.as_ref(),
                 )
-                .await?;
+                .await
+                {
+                    Ok(connected) => {
+                        draining |= !connected || recovery.high();
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        draining = true;
+                    }
+                }
+            } else if draining {
+                break;
+            }
         }
-
-        if let Some(journal) = studio_transcript_file {
-            journal.finish_or_warn();
-        }
-        let _ = write_json_line(writer, &DaemonResponse::StreamCompleted).await;
+        plan.close(journal.as_ref());
         lease.release("session completed");
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        eyre::ensure!(
+            !recovery.high(),
+            "Capture stopped at the recovery high-water mark. Run recording recovery before starting again."
+        );
+        eyre::ensure!(
+            !recovery.pending_session(plan.session)
+                && journal
+                    .as_ref()
+                    .is_none_or(|j| j.lock().is_ok_and(|j| !j.pending())),
+            "Session has pending recognition or files in daemon memory. Run recording recovery before exiting."
+        );
+        let _ = write_json_line(writer, &DaemonResponse::StreamCompleted).await;
         Ok(())
     }
+}
 
-    fn open_transcript_files(
-        &self,
-        app_home: &AppHome,
-    ) -> Result<(Option<TranscriptFile>, Option<StudioTranscriptFile>)> {
-        let transcript_file = self
-            .transcript_file
-            .as_deref()
-            .map(|path| TranscriptFile::create(std::path::Path::new(path)))
-            .transpose()?;
-        let studio_transcript_file =
-            resolve_save_transcript_dir(self.save, self.transcript_file.as_deref(), app_home)?
-                .map(|(dir, labels)| StudioTranscriptFile::create_in_dir(&dir, Utc::now(), labels))
-                .transpose()?;
-        Ok((transcript_file, studio_transcript_file))
+async fn receive_packet(
+    lease: &mut MicSessionLease,
+    session_id: &str,
+    window_buffer: &mut LiveWindowBuffer,
+    level_state: &mut (f32, f64, usize, Instant),
+    deadline: Option<Instant>,
+    daemon_cancel: &CancellationToken,
+) -> Result<bool> {
+    if lease.cancellation_token().is_cancelled() || daemon_cancel.is_cancelled() {
+        return Ok(false);
     }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "window emission coordinates recording store, models, scheduler, lease, IPC writer, and transcript files explicitly"
-    )]
-    async fn emit_captured_window<W>(
-        &self,
-        store: &RecordingStore,
-        words: Option<&Arc<TranscriptionOptions>>,
-        phone_dir: Option<&PhoneModelDir>,
-        session_id: &str,
-        source_label: &str,
-        started_at: DateTime<Utc>,
-        sample_rate: u32,
-        samples: Vec<f32>,
-        scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
-        token: &CancellationToken,
-        lease: &MicSessionLease,
-        writer: &mut W,
-        transcript_file: Option<&mut TranscriptFile>,
-        studio_transcript_file: Option<&mut StudioTranscriptFile>,
-    ) -> Result<bool>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let Some(event) = transcribe_live_window(
-            store,
-            words,
-            phone_dir,
-            self.mode,
-            self.keep_recording,
-            session_id,
-            source_label,
-            started_at,
-            sample_rate,
-            samples,
-            scheduler,
-            token,
-        )
-        .await?
-        else {
-            return Ok(true);
-        };
-        record_persisted_utterance(
-            &event,
-            started_at,
-            self.mode,
-            transcript_file,
-            studio_transcript_file,
-        )?;
-        lease.emit_event(event.clone());
-        Ok(
-            write_json_line(writer, &DaemonResponse::SessionEvent { event })
-                .await
-                .is_ok(),
-        )
+    let wait_limit = deadline.map_or(Duration::from_millis(50), |limit| {
+        limit
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50))
+    });
+    if wait_limit.is_zero() {
+        return Ok(false);
     }
+    match tokio::time::timeout(wait_limit, lease.audio_receiver_mut().recv()).await {
+        Ok(Ok(chunk)) => {
+            maybe_emit_audio_level(lease, session_id, &chunk.samples, level_state);
+            window_buffer.push(&chunk)?;
+        }
+        Ok(Err(RecvError::Lagged(skipped))) => {
+            bail!(
+                "Microphone broadcast overrun ({skipped} packets). Capture stopped. Earlier accepted audio was drained."
+            );
+        }
+        Ok(Err(RecvError::Closed)) => return Ok(false),
+        Err(_timeout) => {}
+    }
+    Ok(true)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "live utterance scheduling passes recording store, model paths, window PCM, and scheduler explicitly"
+    reason = "one lease, PCM window, model owner, IPC writer and journal"
 )]
-async fn transcribe_live_window(
-    store: &RecordingStore,
+async fn emit_window<W: AsyncWrite + Unpin>(
+    plan: &Arc<CapturePlan>,
     words: Option<&Arc<TranscriptionOptions>>,
     phone_dir: Option<&PhoneModelDir>,
-    mode: LiveTranscribeMode,
-    keep_recording: bool,
     session_id: &str,
-    source_label: &str,
-    started_at: DateTime<Utc>,
-    sample_rate: u32,
-    samples: Vec<f32>,
+    (at, rate, samples): (DateTime<Utc>, u32, Vec<f32>),
     scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
-    cancel_token: &CancellationToken,
-) -> Result<Option<SessionEvent>> {
-    let store_owned = RecordingStore::new(store.root());
-    let words_owned = words.map(Arc::clone);
-    let phone_dir_owned = phone_dir.cloned();
-    let session_id_owned = session_id.to_owned();
-    let (_job_id, result_rx) = scheduler.submit(
-        InferencePriority::Live,
-        BacklogJobKind::LiveUtterance,
-        source_label.to_owned(),
-        cancel_token.clone(),
-        move |model_host, scope| {
-            run_live_window_inference(
-                model_host,
-                &store_owned,
-                words_owned.as_ref(),
-                phone_dir_owned.as_ref(),
-                mode,
-                keep_recording,
-                &session_id_owned,
-                started_at,
-                sample_rate,
-                &samples,
-                scope,
-            )
-        },
-    )?;
-
-    tokio::task::spawn_blocking(move || {
-        result_rx
-            .recv()
-            .map_err(|_error| eyre::eyre!("daemon inference worker stopped"))?
-    })
-    .await
-    .map_err(|error| eyre::eyre!("daemon live inference task failed: {error}"))?
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "window inference writes PCM, runs Whisper/PhoneticXeus on SharedModelHost, and cleans up explicitly"
-)]
-fn run_live_window_inference(
-    model_host: &mut SharedModelHost,
-    store: &RecordingStore,
-    words: Option<&Arc<TranscriptionOptions>>,
-    phone_dir: Option<&PhoneModelDir>,
-    mode: LiveTranscribeMode,
-    keep_recording: bool,
-    session_id: &str,
-    started_at: DateTime<Utc>,
-    sample_rate: u32,
-    samples: &[f32],
-    cancellation: &CancellationScope,
-) -> Result<Option<SessionEvent>> {
-    cancellation.bail_if_cancelled()?;
-    let id = RecordingId::new();
-    let wav_path = store.recording_dir(id).join("source/microphone.wav");
-    if let Some(parent) = wav_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    write_mono_wav(&wav_path, sample_rate, samples)?;
-    let source = SourceAsset::new(AssetKind::MicrophoneRecording, &wav_path)?;
-    let mut state = AppState::new();
-    store.apply_command(
-        &mut state,
-        Command::CreateRecording {
-            recording_id: id,
-            source,
-        },
-    )?;
-    store.apply_command(&mut state, Command::StartRecording { recording_id: id })?;
-    crate::recording_cleanup::mark_pending(store, id)?;
-    store.apply_command(&mut state, Command::CompleteRecording { recording_id: id })?;
-    let prepared = prepare_recording(store, id)?;
-
-    let phonemes = if let Some(phone_dir) = phone_dir {
-        let chunks =
-            model_host.recognize_phones(phone_dir, &prepared.normalized_path, cancellation)?;
-        let ipa = chunks
-            .into_iter()
-            .map(|chunk| chunk.ipa)
-            .filter(|ipa| !ipa.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        (!ipa.is_empty()).then_some(ipa)
-    } else {
-        None
-    };
-
-    let words = if matches!(
-        mode,
-        LiveTranscribeMode::Words | LiveTranscribeMode::WordsAndPhonemes
-    ) {
-        let options = words.ok_or_else(|| eyre::eyre!("live word engine was not reserved"))?;
-        let report =
-            model_host.transcribe_words(store, id, (**options).clone(), false, cancellation)?;
-        report
-            .chunks
-            .into_iter()
-            .map(|chunk| chunk.text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        String::new()
-    };
-
-    if keep_recording {
-        crate::recording_cleanup::acknowledge(store, id)?;
-    } else {
-        let _ = crate::recording_cleanup::remove_completed_capture(store, id);
-    }
-
-    if words.is_empty() && phonemes.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(SessionEvent::Utterance {
-        session_id: session_id.to_owned(),
-        timestamp: started_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        text: words,
-        phonemes,
-        is_playback: false,
-    }))
-}
-
-fn publish_opened_transcript_paths(
     lease: &MicSessionLease,
-    transcript_file: Option<&TranscriptFile>,
-    studio_transcript_file: Option<&StudioTranscriptFile>,
-) {
-    let (plain_path, detailed_path) = if let Some(studio_file) = studio_transcript_file {
-        (
-            Some(studio_file.paths().plain.display().to_string()),
-            Some(studio_file.paths().detailed.display().to_string()),
-        )
-    } else if let Some(explicit) = transcript_file {
-        (None, Some(explicit.path().display().to_string()))
-    } else {
-        (None, None)
-    };
-    lease.set_transcript_paths(plain_path, detailed_path);
+    writer: &mut W,
+    journal: Option<&Arc<Mutex<Journal>>>,
+) -> Result<bool> {
+    let mut connected = true;
+    // A callback can straddle the 30-second decode limit. Keep every sample.
+    for (index, part) in samples.chunks(usize::try_from(rate)? * 30).enumerate() {
+        let started = at + chrono::TimeDelta::seconds(i64::try_from(index)? * 30);
+        let row = plan.admit(LiveAudioSource::Microphone, started, rate, part.to_vec())?;
+        row.bind(journal, None)?;
+        let scheduler = Arc::clone(scheduler);
+        let work = Arc::clone(&row);
+        let options = words.map(|options| (**options).clone());
+        let phones = phone_dir.cloned();
+        // Dropping an async task does not stop a running blocking closure.
+        // Keep the interruption guard alive until both streams have published.
+        let session_guard = Arc::clone(plan);
+        let result = tokio::task::spawn_blocking(move || {
+            let _session = session_guard;
+            crate::live_microphone::recognize_shared(scheduler, &work, options, phones.as_ref())
+        })
+        .await?;
+        let (text, ipa) = result.text();
+        // Subscriber display and stdout never wait on the filesystem.
+        if !text.is_empty() || !ipa.is_empty() {
+            let event = SessionEvent::Utterance {
+                session_id: session_id.to_owned(),
+                timestamp: started.to_rfc3339_opts(SecondsFormat::Millis, true),
+                text,
+                phonemes: (!ipa.is_empty()).then_some(ipa),
+                is_playback: false,
+            };
+            lease.emit_event(event.clone());
+            connected &= write_json_line(writer, &DaemonResponse::SessionEvent { event })
+                .await
+                .is_ok();
+        }
+        if !connected {
+            row.preserve.store(true, Ordering::Release);
+        }
+        let work = Arc::clone(&row);
+        let session_guard = Arc::clone(plan);
+        tokio::task::spawn_blocking(move || {
+            let _session = session_guard;
+            work.complete(result);
+        })
+        .await?;
+        if !row.saved() {
+            let event = SessionEvent::Status {
+                session_id: session_id.to_owned(),
+                message: format!(
+                    "Pending capture {}. Use recording recovery for recognition and save status.",
+                    row.id
+                ),
+            };
+            lease.emit_event(event.clone());
+            connected &= write_json_line(writer, &DaemonResponse::SessionEvent { event })
+                .await
+                .is_ok();
+        }
+        plan.queue.sweep();
+        publish_opened_transcript_paths(lease, journal);
+    }
+    Ok(connected)
+}
+
+fn publish_opened_transcript_paths(lease: &MicSessionLease, journal: Option<&Arc<Mutex<Journal>>>) {
+    let Some(file) = journal else { return };
+    let j = file
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(paths) = j.paths() {
+        lease.set_transcript_paths(
+            Some(paths.plain.display().to_string()),
+            Some(paths.detailed.display().to_string()),
+        );
+    } else if let Some(path) = j.explicit_path() {
+        lease.set_transcript_paths(None, Some(path.display().to_string()));
+    }
 }
 
 fn maybe_emit_audio_level(
@@ -526,61 +433,4 @@ fn amplitude_to_permille(value: f32) -> u16 {
     )]
     let permille = (clamped * 1000.0).round() as u16;
     permille.min(1000)
-}
-
-fn write_mono_wav(path: &std::path::Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: sample_rate.max(8_000),
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    let mut writer = hound::WavWriter::create(path, spec)?;
-    for &sample in samples {
-        writer.write_sample(sample)?;
-    }
-    writer.finalize()?;
-    Ok(())
-}
-
-fn record_persisted_utterance(
-    event: &SessionEvent,
-    started_at: DateTime<Utc>,
-    mode: LiveTranscribeMode,
-    transcript_file: Option<&mut TranscriptFile>,
-    studio_transcript_file: Option<&mut StudioTranscriptFile>,
-) -> Result<()> {
-    let SessionEvent::Utterance { text, phonemes, .. } = event else {
-        return Ok(());
-    };
-    if let Some(file) = transcript_file {
-        let (phoneme_stream, word_stream) = if mode == LiveTranscribeMode::WordsAndPhonemes {
-            (TranscriptStream::Phonemes, TranscriptStream::Words)
-        } else {
-            (TranscriptStream::Unnumbered, TranscriptStream::Unnumbered)
-        };
-        if let Some(ipa) = phonemes {
-            file.write_entry(started_at, None, phoneme_stream, ipa)?;
-        }
-        if !text.is_empty() {
-            file.write_entry(started_at, None, word_stream, text)?;
-        }
-    }
-    if let Some(file) = studio_transcript_file {
-        let word_slice: &[&str] = if text.is_empty() {
-            &[]
-        } else {
-            &[text.as_str()]
-        };
-        let phoneme_arr;
-        let phoneme_slice: &[&str] = match phonemes.as_deref() {
-            Some(ipa) => {
-                phoneme_arr = [ipa];
-                &phoneme_arr
-            }
-            None => &[],
-        };
-        file.write_chunk(started_at, 0, None, phoneme_slice, word_slice, None)?;
-    }
-    Ok(())
 }

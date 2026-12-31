@@ -321,6 +321,7 @@ fn completion_updates_recovery_links_without_changing_typed_time_or_adding_a_sen
     let edited = studio.active_document().appendix.edited_at;
     let seq = writer.write_chunk(at, 700, None, ["bluː", "bɜːd"], ["blue bird"], Some(84))?;
     studio.apply(LiveTelemetryEvent::WindowTranscribed {
+        local_only: false,
         recording_id: RecordingId::new(),
         utterance_seq: seq,
         source: LiveAudioSource::Microphone,

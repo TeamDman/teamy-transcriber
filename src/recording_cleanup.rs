@@ -64,6 +64,22 @@ pub(crate) fn is_completed_capture(store: &RecordingStore, recording: &Recording
             .is_file()
 }
 
+/// An older saved sibling is not permission to remove a pending capture
+/// or a user's new recovery artifacts. Unknown metadata is protected too.
+pub(crate) fn protected_from_clean(store: &RecordingStore, id: RecordingId) -> bool {
+    let dir = store.recording_dir(id);
+    if dir.join(".capture-pending").try_exists().unwrap_or(true) {
+        return true;
+    }
+    std::fs::read_dir(dir).map_or(true, |mut entries| {
+        entries.any(|entry| {
+            entry.map_or(true, |entry| {
+                entry.file_name().to_string_lossy().starts_with("recovery-")
+            })
+        })
+    })
+}
+
 pub(crate) fn remove_completed_capture(store: &RecordingStore, id: RecordingId) -> Result<()> {
     let recording = store
         .load_recording(id)

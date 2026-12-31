@@ -1,5 +1,6 @@
 //! Paired human-readable (`.plain.txt`) and machine-readable (`.detailed.ndjson`) paths.
 
+use super::append_cursor;
 use chrono::DateTime;
 use chrono::Utc;
 use eyre::Context;
@@ -7,7 +8,6 @@ use eyre::Result;
 use eyre::bail;
 use std::fs;
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -43,7 +43,7 @@ impl StudioTranscriptPaths {
                 plain: dir.join(format!("{stem}.plain.txt")),
                 detailed: dir.join(format!("{stem}.detailed.ndjson")),
             };
-            let plain_file = match File::create_new(&paths.plain) {
+            let plain_file = match append_cursor::create(&paths.plain, false) {
                 Ok(file) => file,
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 Err(error) => {
@@ -58,11 +58,7 @@ impl StudioTranscriptPaths {
             // Open `.detailed.ndjson` with append semantics (`FILE_APPEND_DATA` on Windows /
             // `O_APPEND` on Unix) so out-of-band delivery cursor appends cannot overwrite
             // utterances written concurrently by `StudioTranscriptFile`.
-            match OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .open(&paths.detailed)
-            {
+            match append_cursor::create(&paths.detailed, true) {
                 Ok(detailed_file) => return Ok((paths, plain_file, detailed_file)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     drop(plain_file);

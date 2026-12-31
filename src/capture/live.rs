@@ -61,22 +61,47 @@ struct AudioPacket {
 #[cfg(windows)]
 #[derive(Clone)]
 struct PacketSender {
-    sender: mpsc::Sender<AudioPacket>,
+    sender: mpsc::SyncSender<AudioPacket>,
+    // 0 = ready, 1 = request an orderly stop, 2 = a callback could not enter.
+    pressure: Arc<AtomicUsize>,
     queued_samples: Arc<AtomicUsize>,
+    queued_packets: Arc<AtomicUsize>,
 }
 
 #[cfg(windows)]
 impl PacketSender {
+    const MAX_PACKETS: usize = 4096;
+    const MAX_SAMPLES: usize = 2 * 1024 * 1024;
+
     fn send(&self, samples: Vec<f32>, sample_rate: u32, captured_at: DateTime<Utc>) {
         let len = samples.len();
-        self.queued_samples.fetch_add(len, Ordering::AcqRel);
+        if len == 0 || self.pressure.load(Ordering::Acquire) == 2 {
+            return;
+        }
+        let Ok(before) = self
+            .queued_samples
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(len)
+                    .filter(|count| *count <= Self::MAX_SAMPLES)
+            })
+        else {
+            self.pressure.store(2, Ordering::Release);
+            return;
+        };
+        // Leave a quarter of the allocation for packets in flight while stopping.
+        let count = self.queued_packets.fetch_add(1, Ordering::AcqRel) + 1;
+        if before + len >= Self::MAX_SAMPLES * 3 / 4 || count >= Self::MAX_PACKETS * 3 / 4 {
+            self.pressure.fetch_max(1, Ordering::AcqRel);
+        }
         let packet = AudioPacket {
             samples,
             sample_rate,
             captured_at,
         };
-        if self.sender.send(packet).is_err() {
+        if self.sender.try_send(packet).is_err() {
+            self.pressure.store(2, Ordering::Release);
             self.queued_samples.fetch_sub(len, Ordering::AcqRel);
+            self.queued_packets.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -149,7 +174,8 @@ impl CaptureProducer<'_> {
                     );
                 }
             }
-            self.stop_requested.try_recv() == Err(mpsc::TryRecvError::Empty)
+            self.packet_sender.pressure.load(Ordering::Acquire) == 0
+                && self.stop_requested.try_recv() == Err(mpsc::TryRecvError::Empty)
                 && !self.cancellation.is_cancelled()
                 && deadline.is_none_or(|deadline| now < deadline)
         })
@@ -283,8 +309,10 @@ pub(crate) fn capture(
     telemetry: Option<&LiveTelemetrySink>,
     vad_level: Option<&SharedVadLevel>,
 ) -> Result<()> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(PacketSender::MAX_PACKETS);
+    let pressure = Arc::new(AtomicUsize::new(0));
     let queued_samples = Arc::new(AtomicUsize::new(0));
+    let queued_packets = Arc::new(AtomicUsize::new(0));
     let device_name = Arc::new(OnceLock::new());
     std::thread::scope(|scope| {
         let (stop, stop_requested) = mpsc::channel();
@@ -292,6 +320,8 @@ pub(crate) fn capture(
             packet_sender: PacketSender {
                 sender,
                 queued_samples: Arc::clone(&queued_samples),
+                queued_packets: Arc::clone(&queued_packets),
+                pressure: Arc::clone(&pressure),
             },
             stop_requested,
             cancellation,
@@ -305,6 +335,7 @@ pub(crate) fn capture(
         });
         let mut heartbeat = None;
         let result = receiver.into_iter().try_for_each(|packet| {
+            queued_packets.fetch_sub(1, Ordering::AcqRel);
             let queued = queued_samples
                 .fetch_sub(packet.samples.len(), Ordering::AcqRel)
                 .saturating_sub(packet.samples.len());
@@ -325,7 +356,22 @@ pub(crate) fn capture(
             .join()
             .map_err(|_panic| eyre::eyre!("{} capture thread panicked", source.name()))
             .flatten();
-        result.and(captured)
+        result.map_err(|error| eyre::eyre!(
+            "{} capture consumer stopped. {} additional packets ({} samples) could not be processed: {error:#}",
+            source.name(), queued_packets.load(Ordering::Acquire), queued_samples.load(Ordering::Acquire)
+        ))?;
+        captured?;
+        match pressure.load(Ordering::Acquire) {
+            0 => Ok(()),
+            1 => Err(eyre::eyre!(
+                "{} capture paused at the packet memory limit. Accepted audio was drained.",
+                source.name()
+            )),
+            _ => Err(eyre::eyre!(
+                "{} capture queue full. Accepted audio was drained but incoming audio could not be admitted.",
+                source.name()
+            )),
+        }
     })
 }
 
@@ -355,12 +401,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overloaded_callback_never_blocks_or_replaces_accepted_audio() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let queue = PacketSender {
+            sender,
+            pressure: Arc::default(),
+            queued_samples: Arc::default(),
+            queued_packets: Arc::default(),
+        };
+        queue.send(vec![1.], 16_000, Utc::now());
+        queue.send(vec![2.], 16_000, Utc::now());
+        assert_eq!(queue.pressure.load(Ordering::Acquire), 2);
+        assert_eq!(queue.queued_samples.load(Ordering::Acquire), 1);
+        assert_eq!(queue.queued_packets.load(Ordering::Acquire), 1);
+        assert_eq!(receiver.try_recv().unwrap().samples, vec![1.]);
+        queue.send(vec![3.], 16_000, Utc::now());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn either_small_packets_or_large_samples_requests_stop_before_the_hard_limit() {
+        for (count, len) in [
+            (PacketSender::MAX_PACKETS * 3 / 4, 1),
+            (3, PacketSender::MAX_SAMPLES / 4),
+        ] {
+            let (sender, receiver) = mpsc::sync_channel(PacketSender::MAX_PACKETS);
+            let queue = PacketSender {
+                sender,
+                pressure: Arc::default(),
+                queued_samples: Arc::default(),
+                queued_packets: Arc::default(),
+            };
+            for _ in 0..count {
+                assert_eq!(queue.pressure.load(Ordering::Acquire), 0);
+                queue.send(vec![0.125; len], 16_000, Utc::now());
+            }
+            assert_eq!(queue.pressure.load(Ordering::Acquire), 1);
+            queue.send(vec![0.25], 16_000, Utc::now());
+            assert_eq!(queue.queued_packets.load(Ordering::Acquire), count + 1);
+            assert_eq!(
+                receiver.try_iter().map(|p| p.samples.len()).sum::<usize>(),
+                count * len + 1
+            );
+        }
+    }
+
+    #[test]
     fn keeps_and_drains_packets_beyond_thirty_seconds() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(PacketSender::MAX_PACKETS);
         let queued_samples = Arc::new(AtomicUsize::new(0));
         let queue = PacketSender {
             sender,
+            pressure: Arc::default(),
             queued_samples: Arc::clone(&queued_samples),
+            queued_packets: Arc::default(),
         };
         let captured_at = Utc::now();
         // 1000 samples per second and 10 samples per callback.

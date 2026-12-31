@@ -71,6 +71,7 @@ impl SpeechFlushSignal {
 }
 
 pub struct LiveTranscriptionOptions {
+    pub(crate) recovery: Option<Arc<super::recovery::RecoveryQueue>>,
     pub(crate) engine: crate::speech::SpeechEngine,
     pub(crate) cuda: CudaWhisperOptions,
     pub(crate) chunk_ms: MicrophoneChunkMilliseconds,
@@ -92,6 +93,7 @@ pub struct LiveTranscriptionOptions {
 impl std::fmt::Debug for LiveTranscriptionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveTranscriptionOptions")
+            .field("recovery", &self.recovery.is_some())
             .field("engine", &self.engine)
             .field("cuda", &self.cuda)
             .field("chunk_ms", &self.chunk_ms)

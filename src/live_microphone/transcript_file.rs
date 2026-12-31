@@ -1,4 +1,5 @@
 use super::TranscriptStream;
+use super::append_cursor::AppendCursor;
 use crate::transcript::TranscriptEntry;
 use crate::transcript::TranscriptSpeaker;
 use chrono::DateTime;
@@ -6,6 +7,7 @@ use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use std::fs::File;
+#[cfg(test)]
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -13,15 +15,17 @@ use std::path::PathBuf;
 pub(crate) struct TranscriptFile {
     path: PathBuf,
     file: File,
+    cursor: AppendCursor,
 }
 
 impl TranscriptFile {
     pub(crate) fn create(path: &Path) -> Result<Self> {
-        let file = File::create_new(path)
+        let file = super::append_cursor::create(path, false)
             .wrap_err_with(|| format!("could not create new transcript {}", path.display()))?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            cursor: AppendCursor::default(),
         })
     }
 
@@ -29,6 +33,7 @@ impl TranscriptFile {
         &self.path
     }
 
+    #[cfg(test)]
     pub(crate) fn write_entry(
         &mut self,
         started_at: DateTime<Utc>,
@@ -36,8 +41,21 @@ impl TranscriptFile {
         stream: TranscriptStream,
         text: &str,
     ) -> Result<()> {
+        let line = Self::line(started_at, speaker, stream, text)?;
+        self.file
+            .write_all(line.as_bytes())
+            .and_then(|()| self.file.flush())
+            .wrap_err_with(|| format!("could not write transcript {}", self.path.display()))
+    }
+
+    pub(super) fn line(
+        started_at: DateTime<Utc>,
+        speaker: Option<TranscriptSpeaker>,
+        stream: TranscriptStream,
+        text: &str,
+    ) -> Result<String> {
         if text.trim().is_empty() {
-            return Ok(());
+            return Ok(String::new());
         }
         let prefix = stream.prefix();
         let labeled_prefix = speaker.map(|speaker| format!("{}: {prefix}", speaker.label()));
@@ -52,10 +70,19 @@ impl TranscriptFile {
         };
         let mut line = facet_json::to_string(&TranscriptEntry { started_at, text })?;
         line.push('\n');
-        self.file
-            .write_all(line.as_bytes())
-            .and_then(|()| self.file.flush())
-            .wrap_err_with(|| format!("could not write transcript {}", self.path.display()))
+        Ok(line)
+    }
+
+    pub(super) fn append_row(&mut self, row: &str, fault: &super::recovery::Fault) -> Result<()> {
+        self.cursor.write(
+            (&mut self.file, &self.path),
+            row,
+            fault,
+            "explicit",
+            "explicit-sync",
+        )?;
+        self.cursor.commit();
+        Ok(())
     }
 }
 

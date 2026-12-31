@@ -89,6 +89,7 @@ fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> e
             "session",
             "editor",
             "prune",
+            "recovery",
         ] {
             let name = format!("{label}-{scale}.png");
             assert!(report.contains(&name));

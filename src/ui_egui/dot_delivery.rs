@@ -2143,6 +2143,7 @@ pub(super) mod tests {
         use std::path::PathBuf;
 
         studio.apply(LiveTelemetryEvent::WindowTranscribed {
+            local_only: false,
             recording_id: RecordingId::new(),
             utterance_seq: Some(seq),
             source: LiveAudioSource::Microphone,

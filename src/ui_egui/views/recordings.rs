@@ -3,12 +3,14 @@
 use super::format_count;
 use super::playback_controls;
 use super::prune_panel::PrunePanel;
+use super::recovery_panel::RecoveryPanel;
 use super::slot_rtl;
 use crate::domain::RecordingId;
 use crate::paths::AppHome;
 use crate::recording_prune::Library;
 use crate::storage::RecordingStore;
 use crate::ui_egui::audio_player::AudioPlayer;
+use crate::ui_egui::session::SessionController;
 use crate::ui_egui::theme::StudioTheme;
 use chrono::DateTime;
 use chrono::Local;
@@ -109,6 +111,7 @@ pub struct RecordingsViewState {
     pending_scan: Option<Receiver<ScanEvent>>,
     pending_delete: Option<Receiver<DeleteEvent>>,
     prune: Option<PrunePanel>,
+    recovery: RecoveryPanel,
 }
 
 impl Drop for RecordingsViewState {
@@ -354,8 +357,9 @@ pub fn show(
     state: &mut RecordingsViewState,
     app_home: &AppHome,
     player: &mut AudioPlayer,
+    session: &mut SessionController,
 ) {
-    render(ui, state, app_home, player, Library::Regular);
+    render(ui, state, app_home, player, Library::Regular, session);
 }
 
 pub(super) fn show_without_clear(
@@ -363,8 +367,9 @@ pub(super) fn show_without_clear(
     state: &mut RecordingsViewState,
     app_home: &AppHome,
     player: &mut AudioPlayer,
+    session: &mut SessionController,
 ) {
-    render(ui, state, app_home, player, Library::Private);
+    render(ui, state, app_home, player, Library::Private, session);
 }
 fn render(
     ui: &mut Ui,
@@ -372,6 +377,7 @@ fn render(
     root: &AppHome,
     player: &mut AudioPlayer,
     scope: Library,
+    session: &mut SessionController,
 ) {
     let home;
     let app_home = if scope == Library::Private {
@@ -396,7 +402,16 @@ fn render(
     if state.is_scanning() || state.is_deleting() {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
-    show_toolbar(ui, state, app_home, scope == Library::Regular);
+    let private = scope == Library::Private;
+    let blocked = state.is_deleting();
+    let protect = session.is_running()
+        || session.recovery_busy()
+        || session.recovery(private).snapshot().unsaved();
+    if protect && matches!(state.activity, RecordingsActivity::ConfirmingClear) {
+        state.activity = RecordingsActivity::Idle;
+    }
+    show_toolbar(ui, state, app_home, !private, protect);
+    state.recovery.show(ui, session, private, blocked);
     show_clear_confirmation(ui, state, app_home, player);
     if let Some(error) = &state.error {
         ui.add_space(4.0);
@@ -416,7 +431,10 @@ fn render(
         ui.label(RichText::new(message).color(colors.muted));
         return;
     }
-    show_recordings_table(ui, &state.entries, player);
+    if let Some(id) = show_recordings_table(ui, &state.entries, player, !blocked) {
+        state.recovery.select_retained(id, session, private);
+        ui.ctx().request_repaint();
+    }
 }
 
 fn show_toolbar(
@@ -424,6 +442,7 @@ fn show_toolbar(
     state: &mut RecordingsViewState,
     app_home: &AppHome,
     allow_clear: bool,
+    protect: bool,
 ) {
     let colors = StudioTheme::for_ui(ui);
     let scanning = state.is_scanning();
@@ -495,11 +514,11 @@ fn show_toolbar(
             }
         }
         ui.with_layout(slot_rtl(), |ui| {
-            offer_prune(ui, state, allow_clear);
+            ui.add_enabled_ui(!protect, |ui| offer_prune(ui, state, allow_clear));
             if !allow_clear {
                 return;
             }
-            let can_clear = !deleting && has_clearable;
+            let can_clear = !protect && !deleting && has_clearable;
             if ui
                 .add_enabled(
                     can_clear,
@@ -582,20 +601,35 @@ fn show_clear_confirmation(
     });
 }
 
-fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut AudioPlayer) {
+fn show_recordings_table(
+    ui: &mut Ui,
+    entries: &[RecordingEntry],
+    player: &mut AudioPlayer,
+    available: bool,
+) -> Option<RecordingId> {
+    let mut retry = None;
     let colors = StudioTheme::for_ui(ui);
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::initial(92.0).at_least(68.0).clip(true))
+        .column(Column::exact(62.0))
         .column(Column::initial(156.0).at_least(110.0).clip(true))
         .column(Column::initial(84.0).at_least(56.0).clip(true))
         .column(Column::initial(84.0).at_least(56.0).clip(true))
         .column(Column::remainder().at_least(140.0).clip(true))
         .column(Column::initial(156.0).at_least(96.0).clip(true))
         .header(20.0, |mut header| {
-            for label in ["Recording", "Saved", "Size", "Duration", "Path", "Audio"] {
+            for label in [
+                "Recording",
+                "Speech",
+                "Saved",
+                "Size",
+                "Duration",
+                "Path",
+                "Audio",
+            ] {
                 header.col(|ui| {
                     ui.strong(RichText::new(label).small());
                 });
@@ -612,6 +646,17 @@ fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut A
                             .small()
                             .color(colors.muted),
                     );
+                });
+                row.col(|ui| {
+                    if ui
+                        .add_enabled(available, Button::new("Retry…").small())
+                        .on_hover_text(
+                            "Choose words, IPA, or both. Opens a local preview of the options.",
+                        )
+                        .clicked()
+                    {
+                        retry = Some(entry.id);
+                    }
                 });
                 row.col(|ui| {
                     ui.monospace(
@@ -638,6 +683,7 @@ fn show_recordings_table(ui: &mut Ui, entries: &[RecordingEntry], player: &mut A
                 });
             });
         });
+    retry
 }
 
 fn sort_entries_newest_first(entries: &mut [RecordingEntry]) {

@@ -3,6 +3,7 @@ use super::LiveWordLease;
 use super::captured_audio_chunk::CapturedAudioChunk;
 #[cfg(feature = "tinyasr-cpu")]
 use crate::live_microphone::endpoint::Detector;
+use crate::live_microphone::recovery::MAX_RATE;
 use chrono::DateTime;
 use chrono::Utc;
 use std::time::Duration;
@@ -52,7 +53,14 @@ impl LiveWindowBuffer {
     }
 
     pub(crate) fn push(&mut self, chunk: &CapturedAudioChunk) -> eyre::Result<()> {
-        eyre::ensure!(chunk.sample_rate > 0, "invalid capture rate");
+        eyre::ensure!(
+            (1..=MAX_RATE).contains(&chunk.sample_rate),
+            "unsupported capture rate"
+        );
+        eyre::ensure!(
+            chunk.samples.len() <= usize::try_from(chunk.sample_rate)? * 30,
+            "capture packet exceeds 30 seconds"
+        );
         if self.started_at.is_none() {
             self.started_at = Some(chunk.captured_at);
             self.started_mono = Some(Instant::now());
@@ -96,7 +104,7 @@ impl LiveWindowBuffer {
                     .quiet_since
                     .is_some_and(|since| since.elapsed() >= QUIET_PAUSE);
         let hit_max_chunk = (self.samples.len() as u128) * 1000
-            >= u128::from(self.sample_rate) * self.max_chunk.as_millis()
+            >= u128::from(self.sample_rate) * self.max_chunk.as_millis().min(30_000)
             || self
                 .started_mono
                 .is_some_and(|started| started.elapsed() >= self.max_chunk);

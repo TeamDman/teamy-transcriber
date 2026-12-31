@@ -30,6 +30,7 @@ use crate::ui_egui::views::history::HistoryView;
 use crate::ui_egui::views::hotkeys;
 use crate::ui_egui::views::live;
 use crate::ui_egui::views::recordings;
+use crate::ui_egui::views::recovery_panel::RecoveryPanel;
 use crate::ui_egui::window_capture::encode_png;
 use eframe::egui::Color32;
 use eframe::egui::ColorImage;
@@ -304,6 +305,19 @@ fn prepare_scene(v: &mut Viewport, browser: &mut HistoryView, label: &str) -> Re
     Ok(())
 }
 
+fn preview_settings(ui: &mut Ui, v: &mut Viewport) {
+    control_bar::settings_frame(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        // A running session disables Chunk, but never the theme picker.
+        control_bar::show_session_settings_row(ui, &mut v.settings, true);
+        #[cfg(feature = "dot")]
+        {
+            ui.separator();
+            let _ = v.dot.arm_checkbox(ui);
+        }
+    });
+}
+
 pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capture>> {
     let mut files = Vec::new();
     // The layered overlay also needs a half-pixel margin and rounded bitmap height at 125%.
@@ -333,6 +347,7 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
             ("appendix", PageKind::Live),
             ("history", PageKind::History),
             ("prune", PageKind::Recordings),
+            ("recovery", PageKind::Recordings),
             ("session", PageKind::History),
         ] {
             if label == "draft" && !cfg!(feature = "tinyasr-cpu") {
@@ -347,16 +362,7 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
                     });
                 }
                 if label == "settings" {
-                    control_bar::settings_frame(ui).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        // A running session disables Chunk, but never the theme picker.
-                        control_bar::show_session_settings_row(ui, &mut v.settings, true);
-                        #[cfg(feature = "dot")]
-                        {
-                            ui.separator();
-                            let _ = v.dot.arm_checkbox(ui);
-                        }
-                    });
+                    preview_settings(ui, &mut v);
                 }
                 let strip = nav_rail::reserve_rail_strip(ui, page);
                 egui::CentralPanel::default()
@@ -371,7 +377,11 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
                         } else if page == PageKind::EventLog {
                             event_log::show(ui, &mut events, &buffer);
                         } else if page == PageKind::Recordings {
-                            recordings::prune_fixture(ui);
+                            if label == "recovery" {
+                                RecoveryPanel::fixture(ui);
+                            } else {
+                                recordings::prune_fixture(ui);
+                            }
                         } else if page == PageKind::History {
                             browser.show(ui, &mut controls, None);
                         } else {

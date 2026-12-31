@@ -127,6 +127,7 @@ enum DocumentAction {
 struct LiveSnapshot {
     remote_finals: bool,
     word_previews: [String; 2],
+    saving_text: Option<String>,
     engine: crate::speech::SpeechEngine,
     session: SessionStatus,
     whisper: ModelStatus,
@@ -168,6 +169,37 @@ impl LiveSnapshot {
     }
 }
 
+fn show_model_issues(
+    ui: &mut Ui,
+    snapshot: &LiveSnapshot,
+    diagnostics: &DiagnosticsInfo,
+    mode: StudioMode,
+) {
+    let colors = StudioTheme::for_ui(ui);
+    let issues = collect_model_issues(snapshot, diagnostics, mode);
+    if !issues.is_empty() {
+        for (summary, detail) in issues {
+            ui.colored_label(colors.danger, summary)
+                .on_hover_text(detail);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+    }
+}
+
+fn show_saving_text(ui: &mut Ui, snapshot: &LiveSnapshot) {
+    if snapshot.is_viewing_active()
+        && let Some(text) = &snapshot.saving_text
+        && !text.is_empty()
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Recognized · saving");
+            ui.label(text);
+        });
+    }
+}
+
 /// Render the calm Live landing view and return any requested external or Dot replay action.
 #[expect(
     clippy::too_many_arguments,
@@ -194,6 +226,7 @@ pub fn show(
             session: data.session,
             remote_finals: data.remote_finals,
             word_previews: data.word_previews.clone(),
+            saving_text: data.saving_text.as_ref().map(|(_, text)| text.clone()),
             engine: data.word_engine,
             whisper: data.whisper.clone(),
             phone: data.phone.clone(),
@@ -221,17 +254,9 @@ pub fn show(
     }
 
     ui.set_min_size(ui.available_size());
-    let issues = collect_model_issues(&snapshot, diagnostics, mode);
-    if !issues.is_empty() {
-        for (summary, detail) in issues {
-            ui.colored_label(colors.danger, summary)
-                .on_hover_text(detail);
-        }
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-    }
+    show_model_issues(ui, &snapshot, diagnostics, mode);
     show_waveform_section(ui, &snapshot, state.show_vad);
+    show_saving_text(ui, &snapshot);
     if snapshot.is_viewing_active()
         && snapshot.session == SessionStatus::Live
         && !matches!(state.transcript.text_mode, TranscriptTextMode::IpaOnly)
@@ -1268,6 +1293,7 @@ mod tests {
             session: SessionStatus::Live,
             remote_finals: false,
             word_previews: Default::default(),
+            saving_text: None,
             engine: crate::speech::SpeechEngine::Whisper,
             whisper: ModelStatus::Ready { elapsed_ms: 1_000 },
             phone: ModelStatus::Ready { elapsed_ms: 1_200 },

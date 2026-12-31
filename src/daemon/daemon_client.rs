@@ -17,6 +17,8 @@ use crate::cli::recording::transcribe::RecordingTranscribeArgs;
 use crate::cli::recording::transcribe::RecordingTranscribeReport;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::transcribe::TranscribeOutput;
+use crate::live_microphone::recovery::RecoveryAction;
+use crate::live_microphone::recovery::RecoveryReport;
 use crate::paths::APP_HOME_ENV_VAR;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
@@ -45,6 +47,7 @@ pub const AUTOSTART_DAEMON_ENV_VAR: &str = "TEAMY_TRANSCRIBER_AUTOSTART_DAEMON";
 /// Local IPC client for communicating with a resident [`super::DaemonHost`].
 pub struct DaemonClient {
     speech_selection: bool,
+    pub(super) window_pcm: bool,
     #[cfg(feature = "tinyasr-cpu")]
     tinyasr_cpu: bool,
     reader: BufReader<ReadHalf<LocalStream>>,
@@ -109,9 +112,13 @@ impl DaemonClient {
             return Ok(None);
         };
         if let Ok(stream) = connect_local(&endpoint.address).await {
+            let window_pcm = endpoint.window_pcm
+                && endpoint.app_home == app_home.display().to_string()
+                && super::daemon_transport::local_window_peer(&stream, &endpoint);
             let (read_half, write_half) = tokio::io::split(stream);
             Ok(Some(Self {
                 speech_selection: endpoint.speech_selection,
+                window_pcm,
                 #[cfg(feature = "tinyasr-cpu")]
                 tinyasr_cpu: endpoint.tinyasr_cpu,
                 reader: BufReader::new(read_half),
@@ -174,6 +181,35 @@ impl DaemonClient {
             DaemonResponse::Status { report } => Ok(report),
             DaemonResponse::Error { message } => Err(eyre!("{message}")),
             other => Err(eyre!("unexpected daemon status response: {other:?}")),
+        }
+    }
+
+    pub(crate) fn require_recovery(&self) -> Result<()> {
+        eyre::ensure!(
+            self.window_pcm,
+            "a current local daemon for this application home is required for recovery"
+        );
+        Ok(())
+    }
+
+    /// Query or retry the regular library in the owning process.
+    /// The reply contains status only. No device is opened and no text is shared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible owners, invalid requests or lost IPC.
+    /// Check status before retrying an interrupted operation.
+    pub async fn recover(&mut self, action: RecoveryAction) -> Result<RecoveryReport> {
+        self.require_recovery()?;
+        match self
+            .request_once(&DaemonRequest::Recovery { action })
+            .await?
+        {
+            DaemonResponse::Recovery { report } => Ok(report),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            _ => Err(eyre!(
+                "unexpected recovery reply. Check status before retrying"
+            )),
         }
     }
 

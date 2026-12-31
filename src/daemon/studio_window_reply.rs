@@ -1,3 +1,4 @@
+use crate::live_microphone::recovery::RecoveryReport;
 use crate::ui_egui::nav::PageKind;
 use facet::Facet;
 
@@ -19,6 +20,8 @@ pub enum StudioWindowReply {
     Composer {
         status: crate::composition::ComposerStatus,
     },
+    /// Only counts, opaque recording IDs and explicit stream states.
+    Recovery { report: RecoveryReport },
     /// Error message describing why the command could not be fulfilled.
     Error { message: String },
 }

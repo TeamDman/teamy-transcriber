@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub(super) struct SavedWindow {
+    pub(super) pending: Option<std::sync::Arc<super::recovery::PendingCapture>>,
     pub(super) id: RecordingId,
     pub(super) started_at: DateTime<Utc>,
     pub(super) source: LiveAudioSource,

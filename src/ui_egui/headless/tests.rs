@@ -1,3 +1,6 @@
+#[cfg(feature = "tinyasr-cpu")]
+mod recovery;
+
 use super::*;
 use eframe::egui::OutputCommand;
 use eframe::egui::Ui;
@@ -283,5 +286,106 @@ fn theme_picker_operates_while_capture_controls_are_disabled() -> Result<()> {
     assert_eq!(v.settings.theme, StudioThemePreference::System);
     let data = v.studio.lock().unwrap();
     assert_eq!(data.sharing_status(), (false, 0));
+    Ok(())
+}
+#[test]
+fn recovery_panel_flushes_the_real_queue_and_leaves_private_work_separate() -> Result<()> {
+    use crate::live_microphone::recovery::CapturePlan;
+    use crate::live_microphone::recovery::Results;
+    use crate::native_whisper::cuda::CudaWhisperOptions;
+    use crate::paths::AppHome;
+    use crate::paths::CacheHome;
+    use crate::storage::RecordingStore;
+    use crate::ui_egui::session::SessionController;
+    use crate::ui_egui::views::recovery_panel::RecoveryPanel;
+    use std::sync::atomic::AtomicU64;
+    let root = tempfile::tempdir()?;
+    let mut session = SessionController::new(
+        AppHome(root.path().into()),
+        CacheHome(root.path().join("cache")),
+        CudaWhisperOptions::default(),
+    );
+    for private in [false, true] {
+        let queue = session.recovery(private);
+        let plan = CapturePlan {
+            queue: Arc::clone(&queue),
+            store: RecordingStore::new(if private {
+                root.path().join("private")
+            } else {
+                root.path().to_path_buf()
+            }),
+            keep: true,
+            words: false,
+            phones: false,
+            target: None,
+            sequence: Arc::new(AtomicU64::new(1)),
+            session: Uuid::new_v4(),
+        };
+        queue.fault.once("source-create");
+        let row = plan.admit(
+            LiveAudioSource::Microphone,
+            Utc::now(),
+            16_000,
+            vec![0.3; 3200],
+        )?;
+        row.complete(Results::default());
+        assert!(!row.source_saved());
+    }
+    let ctx = Context::default();
+    StudioTheme::apply_visuals(&ctx);
+    let mut panel = RecoveryPanel::default();
+    let mut draw = |ui: &mut Ui| panel.show(ui, &mut session, false, false);
+    let first = paint(&ctx, vec![], &mut draw).0;
+    assert!(first.contains("WAV in memory") && first.contains("Recording recovery"));
+    assert_eq!(click(&ctx, &mut draw, "Flush all")?.len(), 0);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while session.recovery_busy() {
+        session.poll();
+        ensure!(
+            std::time::Instant::now() < limit,
+            "flush worker did not finish"
+        );
+        std::thread::yield_now();
+    }
+    assert!(!session.recovery(false).snapshot().unsaved());
+    assert!(session.recovery(true).snapshot().unsaved());
+    assert!(session.unsaved());
+    assert_eq!(session.lock().sharing_status(), (false, 0));
+    let second = paint(&ctx, vec![], &mut |ui| {
+        panel.show(ui, &mut session, false, false);
+    })
+    .0;
+    assert!(second.contains("Pending files saved"));
+    Ok(())
+}
+
+#[test]
+fn retry_controls_require_selection_and_return_the_displayed_recording_only() -> Result<()> {
+    use crate::live_microphone::recovery::RecoveryAction;
+    use crate::ui_egui::views::recovery_panel::RecoveryPanel;
+    let ctx = Context::default();
+    StudioTheme::apply_visuals(&ctx);
+    let mut panel = RecoveryPanel::default();
+    let id = RecordingId::new();
+    let actions = std::cell::RefCell::new(Vec::new());
+    let mut draw = |ui: &mut Ui| {
+        if let Some(action) = panel.retained_controls(ui, id, false) {
+            actions.borrow_mut().push(action);
+        }
+    };
+    let _ = paint(&ctx, vec![], &mut draw);
+    for label in ["Run retry", "Words", "Phonemes (IPA)"] {
+        assert_eq!(click(&ctx, &mut draw, label)?.len(), 0);
+        assert!(actions.borrow().is_empty());
+    }
+    assert_eq!(click(&ctx, &mut draw, "Run retry")?.len(), 0);
+    assert_eq!(
+        *actions.borrow(),
+        [RecoveryAction::RetryRecording {
+            recording_id: id,
+            words: true,
+            phonemes: true
+        }]
+    );
     Ok(())
 }

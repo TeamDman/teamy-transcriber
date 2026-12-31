@@ -117,7 +117,9 @@ async fn capture_window(
             hwnd,
         } => (png_bytes, width, height, hwnd),
         StudioWindowReply::Error { message } => return Err(eyre::eyre!("{message}")),
-        other @ (StudioWindowReply::PageSelected { .. } | StudioWindowReply::Composer { .. }) => {
+        other @ (StudioWindowReply::PageSelected { .. }
+        | StudioWindowReply::Composer { .. }
+        | StudioWindowReply::Recovery { .. }) => {
             return Err(eyre::eyre!(
                 "unexpected Studio window capture reply: {other:?}"
             ));

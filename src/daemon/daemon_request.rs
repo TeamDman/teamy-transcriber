@@ -4,6 +4,7 @@ use super::studio_window_reply::StudioWindowReply;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
 use crate::cli::recording::transcribe::RecordingTranscribeArgs;
 use crate::cli::transcribe::TranscribeArgs;
+use crate::live_microphone::recovery::RecoveryAction;
 use crate::ui_egui::nav::PageKind;
 use facet::Facet;
 
@@ -14,6 +15,10 @@ use facet::Facet;
 pub enum DaemonRequest {
     Status,
     Backlog,
+    /// Metadata only. This listener never serves the private queue.
+    Recovery {
+        action: RecoveryAction,
+    },
     Stop,
     OpenOrFocusStudio,
     RegisterStudioWindow,
@@ -56,6 +61,11 @@ pub enum DaemonRequest {
     },
     /// Release the connection's lease before acknowledging session exit.
     CloseWindowStream,
+    RecognizeWindow {
+        recording_id: crate::domain::RecordingId,
+        phonemes: bool,
+        audio: super::PcmFrame,
+    },
     WindowWords {
         recording_id: crate::domain::RecordingId,
     },

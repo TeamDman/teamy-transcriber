@@ -36,6 +36,22 @@ pub(crate) fn recognize_wav(
                 )
             }
         };
+    recognize_samples(model, &mut samples, cancellation)
+}
+
+pub(crate) fn recognize_pcm(model: &PhoneModel, samples: &[f32]) -> Result<Vec<PhoneChunk>> {
+    ensure!(
+        !samples.is_empty() && samples.len() <= 480_000 && samples.iter().all(|s| s.is_finite()),
+        "invalid phone window"
+    );
+    recognize_samples(model, &mut samples.iter().copied().map(Ok), None)
+}
+
+fn recognize_samples(
+    model: &PhoneModel,
+    samples: &mut impl Iterator<Item = Result<f32, hound::Error>>,
+    cancellation: Option<&CancellationScope>,
+) -> Result<Vec<PhoneChunk>> {
     let mut chunks = Vec::new();
     let mut start = 0u64;
     loop {

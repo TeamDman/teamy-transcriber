@@ -257,13 +257,15 @@ mod tests {
 
     #[test]
     fn fills_idle_playback_in_order_and_limits_long_gaps() {
-        let (sender, packets) = mpsc::channel();
+        let (sender, packets) = mpsc::sync_channel(PacketSender::MAX_PACKETS);
         let (_stop, stop_requested) = mpsc::channel();
         let cancellation = CancellationScope::unbound();
         let producer = CaptureProducer {
             packet_sender: PacketSender {
                 sender,
+                pressure: Arc::default(),
                 queued_samples: Arc::new(AtomicUsize::new(0)),
+                queued_packets: Arc::default(),
             },
             stop_requested,
             cancellation: &cancellation,

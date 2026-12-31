@@ -136,6 +136,10 @@ impl LiveTranscribeArgs {
         session_kind: MicSessionKind,
         session_label: &str,
     ) -> Result<CliOutput> {
+        // Keep routing, recording storage and the transcript target on the
+        // same privacy snapshot even if settings change during warm-up.
+        let settings = StudioSettings::load(app_home)?;
+        let private = settings.private;
         let recognition = self.resolve_recognition(app_home)?;
         if self.engine.is_some() && !recognition.includes_words() {
             bail!("--engine requires words or words-and-phonemes");
@@ -153,6 +157,7 @@ impl LiveTranscribeArgs {
             duration.map(|duration| duration.saturating_add(Duration::from_mins(1)));
         let chunk_ms = self.chunk_duration_ms.unwrap_or_default();
         if !self.no_daemon
+            && !private
             && devices.len() == 1
             && devices[0].0 == LiveAudioSource::Microphone
             && self.try_via_daemon(
@@ -171,33 +176,23 @@ impl LiveTranscribeArgs {
             return Ok(CliOutput::none(elapsed_duration_warn_threshold));
         }
         let (engine, model, cuda) = self.resolve_models(app_home, cache_home, &recognition)?;
-        let store = RecordingStore::new(app_home.as_ref());
-        let source_names = match devices.as_slice() {
-            [(source, _)] => source.name(),
-            _ => "microphone and playback",
-        };
-        tracing::info!(
-            "Transcribing at speech pauses (320 ms quiet), with a {} ms maximum window.",
-            chunk_ms.get()
-        );
-        if self.keep_recording {
-            tracing::info!(
-                "Keeping completed {} recordings; use recording list to find them.",
-                source_names
-            );
+        let store = RecordingStore::new(if private {
+            app_home.join("private")
         } else {
-            tracing::info!(
-                "Completed {} recordings are removed after output; failed or unfinished recordings are retained for recovery.",
-                source_names
-            );
-        }
-        let studio_transcript_dir =
-            resolve_save_transcript_dir(self.save, self.transcript_file.as_deref(), app_home)?;
+            app_home.as_ref().to_path_buf()
+        });
+        self.report_capture_mode(&devices, chunk_ms.get());
+        let studio_transcript_dir = resolve_save_transcript_dir(
+            self.save,
+            self.transcript_file.as_deref(),
+            app_home,
+            &settings,
+        )?;
         let captures = devices
             .into_iter()
             .map(|(source, id)| CaptureInput::device(source, id, duration))
             .collect();
-        let remote = if self.no_daemon {
+        let remote = if self.no_daemon || private {
             None
         } else {
             crate::daemon::WindowClient::connect(
@@ -225,6 +220,7 @@ impl LiveTranscribeArgs {
                 telemetry: None,
                 flush_signal: None,
                 rotate_signal: None,
+                recovery: None,
                 utterance_sequence: None,
             },
             cancellation,
@@ -234,6 +230,28 @@ impl LiveTranscribeArgs {
         )?;
         tracing::info!("Capture stopped; all queued transcription drained.");
         Ok(CliOutput::none(elapsed_duration_warn_threshold))
+    }
+
+    fn report_capture_mode(&self, devices: &[(LiveAudioSource, Option<String>)], ms: u64) {
+        let source_names = match devices {
+            [(source, _)] => source.name(),
+            _ => "microphone and playback",
+        };
+        tracing::info!(
+            "Transcribing at speech pauses (320 ms quiet), with a {} ms maximum window.",
+            ms
+        );
+        if self.keep_recording {
+            tracing::info!(
+                "Keeping completed {} recordings; use recording list to find them.",
+                source_names
+            );
+        } else {
+            tracing::info!(
+                "Completed {} recordings are removed after output; failed or unfinished recordings are retained for recovery.",
+                source_names
+            );
+        }
     }
 
     fn resolve_recognition(&self, app_home: &AppHome) -> Result<Recognition> {
@@ -350,6 +368,9 @@ fn write_daemon_session_event(
             writeln!(output, "...")?;
             output.flush()?;
         }
+        SessionEvent::Status { message, .. } if message.starts_with("Pending capture ") => {
+            tracing::warn!("Pending live audio or text. Check recording recovery before exiting.");
+        }
         SessionEvent::AudioLevel { .. }
         | SessionEvent::Status { .. }
         | SessionEvent::Ended { .. } => {}
@@ -370,11 +391,11 @@ pub(crate) fn resolve_save_transcript_dir(
     save: bool,
     transcript_file: Option<&str>,
     app_home: &AppHome,
+    settings: &StudioSettings,
 ) -> Result<Option<(PathBuf, [String; 2])>> {
     if !save || transcript_file.is_some() {
         return Ok(None);
     }
-    let settings = StudioSettings::load(app_home)?;
     let (home, directory) = if settings.private {
         (
             AppHome(app_home.join("private")),
@@ -383,7 +404,18 @@ pub(crate) fn resolve_save_transcript_dir(
     } else {
         (app_home.clone(), settings.transcript_directory.clone())
     };
-    let dir = directory.ensure_available(&home)?;
+    // Resolve the user's destination now, even if its disk cannot yet
+    // create a file. Do not redirect an unavailable custom or private path.
+    let dir = match directory.ensure_available(&home) {
+        Ok(dir) => dir,
+        Err(_) if matches!(directory, TranscriptDirectory::Default) => {
+            home.file_path("transcripts")
+        }
+        Err(error) => match directory {
+            TranscriptDirectory::Custom(path) if path.is_absolute() => path,
+            _ => return Err(error),
+        },
+    };
     let labels = [
         clean_speaker_label(&settings.mic_label, "Mic"),
         clean_speaker_label(&settings.system_label, "System"),
@@ -401,23 +433,43 @@ mod tests {
         let root = tempfile::tempdir()?;
         let app_home = AppHome(root.path().to_path_buf());
 
+        let settings = StudioSettings::default();
         // Default (`save = false`) must never resolve or create a transcript directory.
-        assert_eq!(resolve_save_transcript_dir(false, None, &app_home)?, None);
+        assert_eq!(
+            resolve_save_transcript_dir(false, None, &app_home, &settings)?,
+            None
+        );
         assert!(!root.path().join("transcripts").exists());
 
         // Explicit `--transcript-file` suppresses Studio transcript auto-saving even if `--save` is set.
         assert_eq!(
-            resolve_save_transcript_dir(true, Some("explicit.jsonl"), &app_home)?,
+            resolve_save_transcript_dir(true, Some("explicit.jsonl"), &app_home, &settings)?,
             None
         );
         assert!(!root.path().join("transcripts").exists());
 
         // `--save` without `--transcript-file` resolves and creates the Studio transcript directory.
-        let resolved = resolve_save_transcript_dir(true, None, &app_home)?
+        let resolved = resolve_save_transcript_dir(true, None, &app_home, &settings)?
             .expect("expected resolved Studio transcript directory");
         assert_eq!(resolved.0, root.path().join("transcripts"));
         assert!(resolved.0.is_dir());
         assert_eq!(resolved.1, ["Mic".to_owned(), "System".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn private_capture_keeps_its_destination_when_preferences_change() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app_home = AppHome(root.path().join("app"));
+        let original = StudioSettings {
+            private: true,
+            transcript_directory: TranscriptDirectory::Custom(root.path().join("regular")),
+            ..StudioSettings::default()
+        };
+        StudioSettings::default().save(&app_home)?;
+        let (dir, _) = resolve_save_transcript_dir(true, None, &app_home, &original)?.unwrap();
+        assert_eq!(dir, app_home.join("private").join("transcripts"));
+        assert!(!app_home.join("transcripts").exists());
         Ok(())
     }
 
@@ -434,8 +486,9 @@ mod tests {
             ..StudioSettings::default()
         };
         settings.save(&app_home)?;
+        let settings = StudioSettings::load(&app_home)?;
 
-        let resolved = resolve_save_transcript_dir(true, None, &app_home)?
+        let resolved = resolve_save_transcript_dir(true, None, &app_home, &settings)?
             .expect("expected custom Studio transcript directory");
         assert_eq!(resolved.0, custom_dir);
         assert_eq!(resolved.1, ["Host".to_owned(), "Guest".to_owned()]);
