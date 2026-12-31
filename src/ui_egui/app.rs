@@ -282,6 +282,7 @@ impl StudioApp {
         } else {
             session.disable_capture();
         }
+        session.offer_overlay(&settings);
         let hotkeys = HotkeyManager::new(
             app_home.clone(),
             Arc::clone(session.studio()),
@@ -522,14 +523,12 @@ impl StudioApp {
                 self.control_bar.toggle_settings();
             }
             StudioCommand::ToggleKeepRecordings => {
-                if !self.session.is_running() {
-                    self.settings.keep_recording = !self.settings.keep_recording;
-                }
+                self.session
+                    .toggle_retention(&mut self.settings.keep_recording);
             }
             StudioCommand::ToggleKeepTranscripts => {
-                if !self.session.is_running() {
-                    self.settings.keep_transcripts = !self.settings.keep_transcripts;
-                }
+                self.session
+                    .toggle_retention(&mut self.settings.keep_transcripts);
             }
             StudioCommand::ToggleLogConsole => {
                 self.tray.toggle_log_console();
@@ -894,6 +893,59 @@ impl StudioApp {
             .tick_studio(&mut data, self.settings.private);
     }
 
+    fn sync_overlay_capture(&mut self) {
+        let overlay = self.hotkeys.overlay_state();
+        let overlay_active = matches!(
+            overlay.phase,
+            OverlayPhase::Listening | OverlayPhase::Finishing
+        );
+        let overlay_was_active = matches!(
+            self.last_overlay_phase,
+            OverlayPhase::Listening | OverlayPhase::Finishing
+        );
+        // The hotkey normally owns the launch. Only a transition (e.g. a
+        // previous session still draining) can require a later UI handoff.
+        if overlay.phase == OverlayPhase::Listening && !overlay.request_start_session {
+            self.overlay_started_generation = Some(overlay.open_generation);
+        }
+        if overlay.phase == OverlayPhase::Listening
+            && overlay.request_start_session
+            && !self.session.is_running()
+            && self.overlay_started_generation != Some(overlay.open_generation)
+            && self.exit_gate == ExitGate::Open
+            && self.hotkeys.take_overlay_start_request(
+                overlay.open_generation,
+                self.settings.listen_only_in_overlay,
+            )
+        {
+            self.overlay_started_generation = Some(overlay.open_generation);
+            if let Err(error) = self
+                .session
+                .start_overlay(&self.settings, overlay.activation.clone())
+            {
+                self.session.lock().last_error = Some(error);
+            }
+        }
+        let listen_only = self.settings.listen_only_in_overlay;
+        if listen_only
+            && !self.last_listen_only_in_overlay
+            && overlay.phase == OverlayPhase::Hidden
+            && self.session.is_running()
+        {
+            self.session.stop();
+        }
+        // The native hotkey has already closed an input it owns. Allow its
+        // worker to finish without cancelling a slow model or a later press.
+        if listen_only && overlay_was_active && !overlay_active && !overlay.owns_input() {
+            self.session.stop();
+        }
+        if self.exit_gate == ExitGate::Open && !overlay_active {
+            self.session.offer_overlay(&self.settings);
+        }
+        self.last_overlay_phase = overlay.phase;
+        self.last_listen_only_in_overlay = listen_only;
+    }
+
     fn tick_background(&mut self, ctx: &Context) {
         self.handle_tray_and_minimize(ctx);
         let now = Instant::now();
@@ -929,38 +981,7 @@ impl StudioApp {
                 false,
             );
         }
-        let overlay = self.hotkeys.overlay_state();
-        let overlay_active = matches!(
-            overlay.phase,
-            OverlayPhase::Listening | OverlayPhase::Finishing
-        );
-        let overlay_was_active = matches!(
-            self.last_overlay_phase,
-            OverlayPhase::Listening | OverlayPhase::Finishing
-        );
-        let _ = self.hotkeys.take_overlay_start_request();
-        if overlay.phase == OverlayPhase::Listening
-            && !self.session.is_running()
-            && self.overlay_started_generation != Some(overlay.open_generation)
-        {
-            self.overlay_started_generation = Some(overlay.open_generation);
-            if let Err(error) = self.session.start(&self.settings) {
-                self.session.lock().last_error = Some(error);
-            }
-        }
-        let listen_only = self.settings.listen_only_in_overlay;
-        if listen_only
-            && !self.last_listen_only_in_overlay
-            && overlay.phase == OverlayPhase::Hidden
-            && self.session.is_running()
-        {
-            self.session.stop();
-        }
-        if listen_only && overlay_was_active && !overlay_active {
-            self.session.stop();
-        }
-        self.last_overlay_phase = overlay.phase;
-        self.last_listen_only_in_overlay = listen_only;
+        self.sync_overlay_capture();
         self.hotkeys.sync_copy_options(
             &mut self.views.live.transcript.text_mode,
             self.views.live.transcript.show_timestamps,
@@ -1149,6 +1170,9 @@ impl eframe::App for StudioApp {
         }
 
         self.show_exit_guard(&ctx);
+        if self.exit_gate == ExitGate::Open && self.last_overlay_phase == OverlayPhase::Hidden {
+            self.session.offer_overlay(&self.settings);
+        }
         self.schedule_repaint(&ctx);
     }
 

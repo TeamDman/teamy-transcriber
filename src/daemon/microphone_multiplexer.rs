@@ -285,6 +285,16 @@ impl MicrophoneMultiplexer {
         })
     }
 
+    pub(super) fn device_stopped(&self, key: &MicDeviceKey) -> bool {
+        self.state.lock().map_or(true, |state| {
+            state
+                .mics
+                .get(key)
+                .and_then(|m| m.capture_thread.as_ref())
+                .is_none_or(JoinHandle::is_finished)
+        })
+    }
+
     pub(super) fn release_session(&self, session_id: SessionId, device_key: &MicDeviceKey) {
         let handle_to_join = {
             let Ok(mut guard) = self.state.lock() else {

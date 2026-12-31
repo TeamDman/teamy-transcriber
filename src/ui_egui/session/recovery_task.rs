@@ -74,6 +74,8 @@ impl SessionController {
             }
             return;
         }
+        // Serialize with the hotkey before checking for a live session.
+        self.revoke_overlay();
         let denied = if self.recovery_busy() {
             Some("A recovery operation is already running. Check status before retrying.")
         } else if action.inference() && self.is_running() {

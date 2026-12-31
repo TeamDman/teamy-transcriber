@@ -16,6 +16,7 @@ use fontdue::Font;
 use fontdue::FontSettings;
 use fontdue::Metrics;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// Logical dimensions of the floating card itself (excluding outer drop-shadow margin).
@@ -33,6 +34,11 @@ const WAVEFORM_OUTLINE_ALPHA: u8 = 230;
 const CARD_CORNER_RADIUS_DP: f32 = 11.0;
 const CARD_ALPHA: u8 = 232;
 const WELL_ALPHA: u8 = 224;
+const MIC_STARTING: &str = "Starting microphone…";
+const MIC_STOPPED: &str = "Microphone stopped";
+const BUFFER_FULL: &str = "Audio buffer full";
+const LISTENING: &str = "Listening";
+const APPENDIX_WIDTH_DP: f32 = 94.0;
 /// Upper bound on rasterized `(char, size)` glyph bitmaps kept resident in the overlay cache.
 const MAX_CACHED_GLYPHS: usize = 4_096;
 
@@ -67,6 +73,33 @@ pub(crate) struct OverlayFrameInput {
     pub now: Instant,
     pub close_hovered: bool,
     pub controls: OverlayState,
+}
+
+#[cfg(any(windows, test))]
+impl OverlayFrameInput {
+    /// Called only after a successful layered-window update. The meter's
+    /// display clock trails live input. A pre-existing bin from a continuous
+    /// session must not count as the first new waveform in this overlay.
+    pub(super) fn presented(&self) {
+        let Some(clock) = &self.controls.activation else {
+            return;
+        };
+        clock.mark(&clock.visible);
+        if !self.is_live
+            || clock.waveform.get().is_none()
+            || clock.presented_waveform.get().is_some()
+        {
+            return;
+        }
+        if let Some(end) =
+            WaveformViewport::display_now_for(&self.waveform_bins, None, self.is_live, self.now)
+            && let Some(bin) = self.waveform_bins.iter().rev().find(|bin| bin.at <= end)
+            && bin.at >= clock.start
+            && end.duration_since(bin.at).as_secs_f32() <= WAVEFORM_WINDOW_SECS
+        {
+            clock.mark(&clock.presented_waveform);
+        }
+    }
 }
 
 /// Rendered premultiplied-BGRA32 frame and interactive hit targets.
@@ -223,7 +256,7 @@ impl OverlayRenderer {
         let header_y = card_y + pad_y;
         let header_h = 20.0 * scale;
 
-        let close_rect = self.draw_header(
+        let (close_rect, appendix_rect) = self.draw_header(
             &mut surface,
             input,
             inner_x,
@@ -232,9 +265,6 @@ impl OverlayRenderer {
             header_h,
             scale,
         );
-
-        let appendix_rect =
-            self.draw_appendix(&mut surface, input, inner_x, header_y, header_h, scale);
 
         let wave_y = header_y + header_h + 6.0 * scale;
         let wave_h = 44.0 * scale;
@@ -263,18 +293,27 @@ impl OverlayRenderer {
         }
     }
 
+    // Keep the target still when input starts. Allow for the widest possible
+    // status in the actual font, plus the dot and the gap before the button.
+    fn appendix_left(&mut self, x: f32, scale: f32) -> f32 {
+        let widest = [MIC_STARTING, MIC_STOPPED, BUFFER_FULL, LISTENING]
+            .into_iter()
+            .map(|label| self.measure_text(label, 12.5 * scale))
+            .fold(0.0_f32, f32::max);
+        x + 28.0 * scale + widest
+    }
+
     fn draw_appendix(
         &mut self,
         surface: &mut PremulSurface<'_>,
         input: &OverlayFrameInput,
-        inner_x: f32,
+        x: f32,
         header_y: f32,
         header_h: f32,
         scale: f32,
     ) -> PixelRect {
         if input.phase == OverlayPhase::Listening && input.controls.appendix_available {
-            let x = inner_x + 88.0 * scale;
-            let width = 94.0 * scale;
+            let width = APPENDIX_WIDTH_DP * scale;
             let label = if input.controls.has_appendix {
                 "Edit appendix"
             } else {
@@ -427,22 +466,11 @@ impl OverlayRenderer {
         width: f32,
         height: f32,
         scale: f32,
-    ) -> PixelRect {
+    ) -> (PixelRect, PixelRect) {
         let cy = y + height * 0.5;
-        let accent_label = input.accent_color.lerp_to_gamma(input.colors.text, 0.26);
-        let (dot_color, status_label) = match input.phase {
-            OverlayPhase::Finishing => (input.colors.warning, "Finishing transcription..."),
-            OverlayPhase::Listening | OverlayPhase::Hidden => {
-                if input.speech_active {
-                    (accent_label, "Listening")
-                } else {
-                    (
-                        input.accent_color.lerp_to_gamma(input.colors.text, 0.14),
-                        "Listening",
-                    )
-                }
-            }
-        };
+        let appendix_x = self.appendix_left(x, scale);
+        let appendix_rect = self.draw_appendix(surface, input, appendix_x, y, height, scale);
+        let (dot_color, status_label) = overlay_status(input);
 
         let dot_r = 4.0 * scale;
         let dot_cx = x + dot_r + 1.0 * scale;
@@ -505,34 +533,40 @@ impl OverlayRenderer {
         if input.phase == OverlayPhase::Listening && !input.hotkey_label.is_empty() {
             let mut hint = format!("{} to finish", input.hotkey_label);
             let hint_size = 11.0 * scale;
-            if input.controls.appendix_available
-                && self.measure_text(&hint, hint_size) > width - 218.0 * scale
-            {
+            let occupied = if input.controls.appendix_available {
+                appendix_x + APPENDIX_WIDTH_DP * scale
+            } else {
+                text_x + self.measure_text(status_label, font_size)
+            };
+            let available = close_x - occupied - 16.0 * scale;
+            if self.measure_text(&hint, hint_size) > available {
                 hint = "Hotkey to finish".into();
             }
             let hint_w = self.measure_text(&hint, hint_size);
-            let hint_x = (close_x - 8.0 * scale - hint_w).max(text_x + 74.0 * scale);
-            self.draw_text(
-                surface,
-                &hint,
-                hint_x,
-                cy + hint_size * 0.34,
-                hint_size,
-                input.colors.muted,
-                255,
-            );
+            if hint_w <= available {
+                self.draw_text(
+                    surface,
+                    &hint,
+                    close_x - 8.0 * scale - hint_w,
+                    cy + hint_size * 0.34,
+                    hint_size,
+                    input.colors.muted,
+                    255,
+                );
+            }
         }
 
         #[expect(
             clippy::cast_possible_truncation,
             reason = "overlay coordinates are bounded well within i32"
         )]
-        PixelRect {
+        let close_rect = PixelRect {
             x: close_x.floor() as i32,
             y: close_y.floor() as i32,
             width: close_size.ceil() as i32,
             height: close_size.ceil() as i32,
-        }
+        };
+        (close_rect, appendix_rect)
     }
 
     #[expect(
@@ -552,6 +586,17 @@ impl OverlayRenderer {
         if input.transcript.trim().is_empty() {
             let placeholder = match input.phase {
                 OverlayPhase::Finishing => "Waiting for speech to finish...",
+                OverlayPhase::Listening
+                    if !input.is_live
+                        && input
+                            .controls
+                            .activation
+                            .as_ref()
+                            .is_some_and(|clock| clock.stopped()) =>
+                {
+                    "Check capture in Studio."
+                }
+                OverlayPhase::Listening if !input.is_live => "Waiting for audio…",
                 OverlayPhase::Listening | OverlayPhase::Hidden => "Speak now...",
             };
             let size = 13.0 * scale;
@@ -1423,12 +1468,111 @@ impl PremulSurface<'_> {
     }
 }
 
+fn overlay_status(input: &OverlayFrameInput) -> (Color32, &'static str) {
+    let accent_label = input.accent_color.lerp_to_gamma(input.colors.text, 0.26);
+    match input.phase {
+        OverlayPhase::Finishing => (input.colors.warning, "Finishing transcription..."),
+        OverlayPhase::Listening if !input.is_live => (
+            input.colors.warning,
+            match input.controls.activation.as_deref() {
+                Some(clock) if clock.pressure.load(Ordering::Acquire) => BUFFER_FULL,
+                Some(clock) if clock.stopped() => MIC_STOPPED,
+                _ => MIC_STARTING,
+            },
+        ),
+        OverlayPhase::Listening | OverlayPhase::Hidden => {
+            if input.speech_active {
+                (accent_label, LISTENING)
+            } else {
+                (
+                    input.accent_color.lerp_to_gamma(input.colors.text, 0.14),
+                    LISTENING,
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
     use crate::transcript::TranscriptTextMode;
     use std::time::Duration;
+
+    #[test]
+    fn overlay_activation_shows_distinct_waiting_live_and_stopped_frames() {
+        let mut renderer = OverlayRenderer::synthetic().unwrap();
+        for (colors, scale) in [(&StudioTheme::LIGHT, 1.0), (&StudioTheme::DARK, 1.5)] {
+            let clock = std::sync::Arc::new(crate::live_microphone::Activation::new());
+            let mut input = OverlayFrameInput {
+                colors,
+                accent_color: colors.accent,
+                hotkey_label: "F23".into(),
+                phase: OverlayPhase::Listening,
+                is_live: clock.listening(),
+                speech_active: false,
+                vad_probability: None,
+                waveform_bins: Vec::new(),
+                transcript: String::new(),
+                now: Instant::now(),
+                close_hovered: false,
+                controls: OverlayState {
+                    activation: Some(std::sync::Arc::clone(&clock)),
+                    ..Default::default()
+                },
+            };
+            assert!(!input.is_live);
+            assert_eq!(overlay_status(&input).1, "Starting microphone…");
+            let waiting = renderer.render(&input, scale);
+            assert!(clock.visible.get().is_none());
+            input.presented();
+            assert!(clock.visible.get().is_some());
+            assert!(clock.presented_waveform.get().is_none());
+            clock.mark(&clock.first_packet);
+            input.is_live = clock.listening();
+            assert!(input.is_live);
+            assert_eq!(overlay_status(&input).1, "Listening");
+            let live = renderer.render(&input, scale);
+            clock.mark(&clock.waveform);
+            let at = clock.start + WAVEFORM_BIN_DURATION;
+            input.waveform_bins = vec![
+                WaveformBin {
+                    id: 0,
+                    at: clock.start.checked_sub(WAVEFORM_BIN_DURATION).unwrap(),
+                    peak: 0.25,
+                },
+                WaveformBin {
+                    id: 1,
+                    at,
+                    peak: 0.75,
+                },
+            ];
+            input.now = (at + WaveformViewport::DISPLAY_LAG)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap();
+            input.presented();
+            assert!(clock.presented_waveform.get().is_none());
+            input.now += Duration::from_millis(1);
+            input.presented();
+            assert!(clock.presented_waveform.get().is_some());
+            input.waveform_bins.clear();
+            clock.ended.store(true, Ordering::Release);
+            input.is_live = clock.listening();
+            assert!(!input.is_live);
+            assert_eq!(overlay_status(&input).1, "Microphone stopped");
+            let stopped = renderer.render(&input, scale);
+            clock.pressure.store(true, Ordering::Release);
+            assert_eq!(overlay_status(&input).1, "Audio buffer full");
+            assert_ne!(waiting.bgra, live.bgra);
+            assert_ne!(live.bgra, stopped.bgra);
+            assert_ne!(waiting.bgra, stopped.bgra);
+            assert_eq!(
+                (waiting.width, waiting.height),
+                (stopped.width, stopped.height)
+            );
+        }
+    }
 
     #[test]
     fn connected_popup_controls_have_separate_targets_at_common_scales() {
@@ -1551,6 +1695,15 @@ mod tests {
             assert!(hit.x + hit.width < frame.close_rect.x);
             assert!(hit.y + hit.height < frame.buttons[0].y);
             assert_eq!(frame.buttons[2], PixelRect::default());
+            let edge = f32::from(i16::try_from(hit.x).unwrap());
+            for label in [MIC_STARTING, MIC_STOPPED, BUFFER_FULL, LISTENING] {
+                let end = (SHADOW_MARGIN_LOGICAL + 12.0 + 16.0) * scale
+                    + renderer.measure_text(label, 12.5 * scale);
+                assert!(end + 8.0 * scale <= edge, "overlap for {label} at {scale}");
+            }
+            input.is_live = false;
+            assert_eq!(renderer.render(&input, scale).appendix_rect, hit);
+            input.is_live = true;
         }
         input.phase = OverlayPhase::Finishing;
         assert_eq!(
@@ -1800,64 +1953,49 @@ mod tests {
             })
             .collect();
 
-        // While idle (`is_live: false`), advancing `now` must leave the frame bit-identical.
-        let idle_a = renderer.render(
-            &OverlayFrameInput {
-                phase: OverlayPhase::Listening,
-                hotkey_label: "F23".into(),
-                colors: &StudioTheme::DARK,
-                accent_color: StudioTheme::DARK.accent,
-                is_live: false,
-                speech_active: false,
-                vad_probability: None,
-                waveform_bins: bins.clone(),
-                transcript: String::new(),
-                now: base + Duration::from_secs(2),
-                close_hovered: false,
-                controls: OverlayState::default(),
-            },
-            1.0,
-        );
-        let idle_b = renderer.render(
-            &OverlayFrameInput {
-                phase: OverlayPhase::Listening,
-                hotkey_label: "F23".into(),
-                colors: &StudioTheme::DARK,
-                accent_color: StudioTheme::DARK.accent,
-                is_live: false,
-                speech_active: false,
-                vad_probability: None,
-                waveform_bins: bins.clone(),
-                transcript: String::new(),
-                now: base + Duration::from_secs(5),
-                close_hovered: false,
-                controls: OverlayState::default(),
-            },
-            1.0,
-        );
-        assert_eq!(idle_a.bgra, idle_b.bgra);
-
-        // While live, a frame at `last_bin_at + WAVEFORM_DISPLAY_LAG` matches the frozen
-        // frame at `last_bin_at` because both resolve to the exact same `display_now`.
         let last_bin_at = bins.last().unwrap().at;
-        let live_at_lag = renderer.render(
-            &OverlayFrameInput {
-                phase: OverlayPhase::Listening,
-                hotkey_label: "F23".into(),
-                colors: &StudioTheme::DARK,
-                accent_color: StudioTheme::DARK.accent,
-                is_live: true,
-                speech_active: false,
-                vad_probability: None,
-                waveform_bins: bins,
-                transcript: String::new(),
-                now: last_bin_at + WaveformViewport::DISPLAY_LAG,
-                close_hovered: false,
-                controls: OverlayState::default(),
-            },
-            1.0,
+        let mut input = OverlayFrameInput {
+            phase: OverlayPhase::Listening,
+            hotkey_label: "F23".into(),
+            colors: &StudioTheme::DARK,
+            accent_color: StudioTheme::DARK.accent,
+            is_live: false,
+            speech_active: false,
+            vad_probability: None,
+            waveform_bins: bins,
+            transcript: String::new(),
+            now: base + Duration::from_secs(2),
+            close_hovered: false,
+            controls: OverlayState::default(),
+        };
+        // Advancing the clock while idle must leave the whole frame frozen.
+        let idle = renderer.render(&input, 1.0);
+        input.now = base + Duration::from_secs(5);
+        assert_eq!(idle.bgra, renderer.render(&input, 1.0).bgra);
+
+        // The live waveform at last_bin_at + DISPLAY_LAG matches the frozen
+        // waveform. Only the status, indicator and placeholder may differ.
+        input.is_live = true;
+        input.now = last_bin_at + WaveformViewport::DISPLAY_LAG;
+        let live = renderer.render(&input, 1.0);
+        input.waveform_bins.clear();
+        let live_empty = renderer.render(&input, 1.0);
+        input.is_live = false;
+        let idle_empty = renderer.render(&input, 1.0);
+        assert_ne!(
+            idle_empty.bgra, live_empty.bgra,
+            "missing status transition"
         );
-        assert_eq!(live_at_lag.bgra, idle_a.bgra);
+        assert_ne!(idle.bgra, idle_empty.bgra, "waveform absent");
+        assert_eq!(idle.bgra.len(), live.bgra.len());
+        for (i, (&a, &b)) in idle.bgra.iter().zip(&live.bgra).enumerate() {
+            if idle_empty.bgra[i] == live_empty.bgra[i] {
+                assert_eq!(a, b, "waveform difference at byte {i}");
+            } else {
+                assert_eq!(a, idle_empty.bgra[i], "idle status changed at byte {i}");
+                assert_eq!(b, live_empty.bgra[i], "live status changed at byte {i}");
+            }
+        }
     }
 
     #[test]

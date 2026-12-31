@@ -56,7 +56,9 @@ use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use teamy_whisper_native::CudaDeviceIndex;
 
+mod activation;
 mod append_cursor;
+pub(crate) use activation::Activation;
 mod capture_input;
 mod live_inference;
 pub(crate) mod recovery;
@@ -593,7 +595,8 @@ fn run_live_session_inner(
     let cached = model_cache.and_then(|cache| cache.take_matching(&cache_key));
     // A separate Studio process and playback-only/direct CLI sessions
     // cannot borrow the embedded scheduler. Claim the same app-home slot
-    // before creating a transcript or starting any capture thread.
+    // before creating a transcript or starting inference. An authorized
+    // overlay may already be buffering input while we claim that slot.
     let mut pending = if shared_scheduler.is_none()
         && remote.is_none()
         && cached.is_none()
@@ -1330,15 +1333,17 @@ fn pipeline_with_setup<T>(
                     next_packet_at: None,
                     queued_windows: Arc::clone(&queued_windows),
                     queued_audio_ms: Arc::clone(&queued_audio_ms),
-                    vad_level: Some(SharedVadLevel::default()),
-                    seen_flush_epoch: 0,
+                    vad_level: Some(input.early_vad.clone().unwrap_or_default()),
+                    seen_flush_epoch: options.flush_signal.as_ref().map_or(0,|s|s.completed_epoch()),
                 };
                 let source = input.source.name();
                 let queued_windows = Arc::clone(&queued_windows);
                 let queued_audio_ms = Arc::clone(&queued_audio_ms);
                 let drain_announced = Arc::clone(&drain_announced);
                 scope.spawn(move || {
-                    if cancellation.is_cancelled() {
+                    // An early input can already own audio before model setup
+                    // completes. Always drain it, even after a very short press.
+                    if cancellation.is_cancelled() && input.early_vad.is_none() {
                         return Ok(());
                     }
                     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -2842,7 +2847,7 @@ mod tests {
             "monitor-only",
         )?;
         let session_id = lease.session_id();
-        let capture = CaptureInput::from_multiplexed_lease(lease, Some(token.clone()));
+        let capture = CaptureInput::from_multiplexed_lease(lease, Some(token.clone()), None);
 
         let stop_mux = Arc::clone(&multiplexer);
         let stopper = std::thread::spawn(move || {

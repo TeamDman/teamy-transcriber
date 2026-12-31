@@ -78,7 +78,9 @@ fn real_speech_under_disk_full_is_visible_then_flushes_without_another_model_or_
                 ["Mic".into(), "PC".into()],
             )),
             telemetry: Some(Arc::new(move |event| match event {
-                LiveTelemetryEvent::WindowRecognized { recording_id, text } if !text.is_empty() => {
+                LiveTelemetryEvent::WindowRecognized {
+                    recording_id, text, ..
+                } if !text.is_empty() => {
                     trace.lock().unwrap().push((recording_id, false, text));
                 }
                 LiveTelemetryEvent::WindowTranscribed {

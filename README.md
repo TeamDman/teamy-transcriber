@@ -50,6 +50,12 @@ To make the checked package the default for future jobs, repeat the `model speec
 
 See [speech models](docs/speech-models.md) for the exact package files, revisions, source licensing, Whisper small, the shared model owner, performance measurements and synthetic comparison commands. TinyASR decodes English on CPU. The combined Windows application still builds against CUDA. Select **Words** to avoid loading the CUDA phoneme model.
 
+## Dictation shortcut
+
+In Studio, choose **Settings → Overlay only** to listen just during dictation. Set **Dictation overlay (open / finish)** on the **Hotkeys** page. The first press requests the microphone immediately. **Starting microphone…** changes to **Listening** after audio arrives. The second press ends input and finishes the accepted words. A draft may appear later than the first sound. The hotkey never arms sharing.
+
+To distinguish an input delay from time spent loading the model or displaying the popup, expand **Dictation activation** in **Event Log** after closing. The [activation guide](docs/overlay-activation.md) explains the timings, limits and synthetic tests.
+
 ## If saving fails
 
 Keep Studio open. Open **Live → Review recovery** or **Recordings** and choose the affected library. Words and IPA can finish while the disk is full. After freeing space, click **Flush all** to save pending audio, metadata and transcripts without running recognition again. For a failed model, stop capture and choose **Retry missing**. A saved recording also has its own **Retry…** button. These are local operations.
@@ -133,8 +139,9 @@ native window, GPU context, clipboard, tray, hotkeys or Dot connection are used.
 The default check reports semantic state. For a visual comparison use
 `teamy-transcriber gui --headless --screenshots <new-folder>`. The CPU renderer
 writes synthetic Hotkeys, Event Log, Settings, Live, appendix, paired session, History,
-dictation and editor PNGs at 100% and 150% scale. An extra dictation PNG at
-125% covers fractional Windows scaling. Existing screenshots are never replaced.
+dictation and editor PNGs at 100% and 150% scale. The starting and listening
+overlays also render at 125% for fractional Windows scaling. Existing screenshots
+are never replaced.
 Add `--preview-theme system-light` or `--preview-theme system-dark`
 (the default) to simulate the OS appearance. Use `--preview-theme light` or
 `--preview-theme dark` to test an override against the opposite OS appearance.

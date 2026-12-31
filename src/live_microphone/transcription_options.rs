@@ -47,6 +47,12 @@ impl SpeechFlushSignal {
         target
     }
 
+    /// A completed flush belongs to the previous recorder. A new session must
+    /// not split its first audio packet to acknowledge it a second time.
+    pub(crate) fn completed_epoch(&self) -> u64 {
+        self.completed_epoch.load(Ordering::Acquire)
+    }
+
     /// Returns `Some(target_epoch)` when a flush newer than `seen_epoch` is pending.
     #[must_use]
     pub(crate) fn pending_epoch(&self, seen_epoch: u64) -> Option<u64> {

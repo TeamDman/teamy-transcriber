@@ -501,6 +501,8 @@ impl TranscriptDocument {
     )
 )]
 pub struct StudioData {
+    overlay_offer: Option<Arc<SessionLaunch>>,
+    activation: Option<Arc<crate::live_microphone::Activation>>,
     pub(crate) active_transcript: Option<PathBuf>,
     pub(crate) composer_folder: Option<crate::history::TranscriptFolder>,
     appendix_writer: crate::composition::DraftWriter,
@@ -546,6 +548,8 @@ impl Default for StudioData {
         let first = TranscriptDocument::new(1, Utc::now());
         let first_id = first.id;
         Self {
+            activation: None,
+            overlay_offer: None,
             active_transcript: None,
             composer_folder: None,
             appendix_writer: crate::composition::DraftWriter::default(),
@@ -1231,9 +1235,14 @@ impl StudioData {
         reason = "the telemetry projection keeps every live event variant visible in one match"
     )]
     pub(super) fn apply(&mut self, event: LiveTelemetryEvent) {
+        if let Some(clock) = &self.activation {
+            clock.observe(&event);
+        }
         match event {
             LiveTelemetryEvent::RemoteFinals => self.remote_finals = true,
-            LiveTelemetryEvent::WindowRecognized { recording_id, text } => {
+            LiveTelemetryEvent::WindowRecognized {
+                recording_id, text, ..
+            } => {
                 self.saving_text = Some((recording_id, text));
             }
             LiveTelemetryEvent::JournalUnavailable => {
@@ -1777,7 +1786,7 @@ impl StudioMode {
 }
 
 /// User choices for the next live session.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "session settings map directly to independent Studio toggles"
@@ -1847,7 +1856,12 @@ impl Default for SessionSettings {
     }
 }
 
+#[cfg(test)]
+mod activation_tests;
+mod live_worker;
 mod recovery_task;
+mod session_launch;
+use session_launch::SessionLaunch;
 
 /// Owns the live worker thread and cancellation token.
 #[derive(Debug)]
@@ -1860,8 +1874,7 @@ pub struct SessionController {
     flush_signal: Arc<SpeechFlushSignal>,
     rotate_signal: Arc<TranscriptRotateSignal>,
     utterance_sequence: Arc<AtomicU64>,
-    token: Option<CancellationToken>,
-    thread: Option<JoinHandle<()>>,
+    worker: live_worker::WorkerSlot,
     app_home: AppHome,
     cache_home: CacheHome,
     cuda: CudaWhisperOptions,
@@ -1890,13 +1903,8 @@ impl SessionController {
     }
 
     pub(crate) fn apply_playback(&self, settings: &SessionSettings) {
-        use crate::live_microphone::PlaybackSelection;
-        let selection = if settings.computer_audio {
-            PlaybackSelection::Device(settings.playback.clone())
-        } else {
-            PlaybackSelection::Off
-        };
-        self.playback.select(selection);
+        self.playback
+            .select(session_launch::playback_selection(settings));
         let mut data = self.lock();
         data.playback_notice = None;
         if !settings.computer_audio {
@@ -1942,8 +1950,7 @@ impl SessionController {
             flush_signal: Arc::new(SpeechFlushSignal::default()),
             rotate_signal: Arc::new(TranscriptRotateSignal::default()),
             utterance_sequence: Arc::new(AtomicU64::new(1)),
-            token: None,
-            thread: None,
+            worker: Arc::default(),
             model_cache: Arc::new(LiveModelCache::for_home(&app_home)),
             app_home,
             cache_home,
@@ -1954,6 +1961,7 @@ impl SessionController {
     }
 
     pub(super) fn disable_capture(&mut self) {
+        self.revoke_overlay();
         self.capture_disabled = true;
         self.lock().startup_notice = Some("Capture disabled for this launch.".into());
     }
@@ -1989,7 +1997,7 @@ impl SessionController {
     /// Whether a worker thread is still running.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.thread.is_some()
+        self.worker().is_some()
     }
 
     /// Whether live models are resident in memory (either in the embedded daemon's shared
@@ -2158,148 +2166,20 @@ impl SessionController {
     /// Returns a diagnostic when a model cannot be resolved, the selected mode
     /// has no usable model, or the worker thread cannot be spawned.
     pub fn start(&mut self, settings: &SessionSettings) -> Result<(), String> {
+        self.revoke_overlay();
         self.check_start(settings.private)?;
-        let (engine, model, cuda) = if settings.mode.includes_words() {
-            Profile::live_words(&self.app_home, &self.cache_home, None, None)
-                .map_err(|error| format!("{error:#}"))?
-        } else {
-            let detector = Profile::optional_vad(&self.app_home, &self.cache_home, None)
-                .map_err(|error| format!("{error:#}"))?;
-            (SpeechEngine::Whisper, detector, self.cuda)
-        };
-        let recognition = match settings.mode {
-            StudioMode::Words => Recognition::Words,
-            StudioMode::Phonemes => Recognition::Phonemes(
-                PhoneModelDir::resolve(&self.app_home, None)
-                    .map_err(|error| format!("{error:#}"))?,
-            ),
-            StudioMode::WordsAndPhonemes => Recognition::WordsAndPhonemes(
-                PhoneModelDir::resolve(&self.app_home, None)
-                    .map_err(|error| format!("{error:#}"))?,
-            ),
-            StudioMode::MonitorOnly => Recognition::MonitorOnly,
-        };
-        self.apply_playback(settings);
-        let token = CancellationToken::new();
-        let (captures, daemon_event_mirror) = self.build_capture_inputs(settings, &token)?;
-        let (home, directory) = settings.destination(&self.app_home);
-        let labels = settings.labels();
-        let studio_transcript_dir = if (settings.keep_transcripts || settings.keep_recording)
-            && !recognition.is_monitor_only()
-        {
-            let path = match &directory {
-                TranscriptDirectory::Default => home.file_path("transcripts"),
-                TranscriptDirectory::Custom(path) if path.is_absolute() => path.clone(),
-                TranscriptDirectory::Custom(_) => {
-                    return Err("Choose an absolute transcript folder before starting.".into());
-                }
-            };
-            Some((path, labels.clone()))
-        } else {
-            None
-        };
-        let recovery = self.recovery(settings.private);
-        self.token = Some(token.clone());
-        let studio = Arc::clone(&self.studio);
-        let flush_signal = Arc::clone(&self.flush_signal);
-        let rotate_signal = Arc::clone(&self.rotate_signal);
-        rotate_signal.clear();
-        let utterance_sequence = Arc::clone(&self.utterance_sequence);
-        let model_cache = Arc::clone(&self.model_cache);
-        let daemon = self.daemon.clone();
-        let chunk_ms = settings.chunk_ms;
-        let keep_recording = settings.keep_recording;
-        let store = RecordingStore::new(home.as_ref());
-        let recognition_name = settings.mode.label();
-        let mut data = self.lock();
-        if data.private != settings.private {
-            data.new_document();
-        }
-        data.private = settings.private;
-        if settings.private {
-            data.dot_tracking_after_drop = false;
-        }
-        utterance_sequence.fetch_max(data.next_utterance_seq, Ordering::Relaxed);
-        data.labels = settings.computer_audio.then_some(labels);
-        data.active_transcript = None;
-        data.active_detailed_transcript = None;
-        data.word_engine = engine;
-        data.remote_finals = false;
-        data.mark_starting(settings.mode);
-        drop(data);
-        let thread = spawn_live_session_thread(LiveSessionThreadConfig {
-            recovery,
-            engine,
-            token,
-            studio,
-            flush_signal,
-            rotate_signal,
-            utterance_sequence,
-            model_cache,
-            daemon,
-            cuda,
-            chunk_ms,
-            keep_recording,
-            studio_transcript_dir,
-            store,
-            model,
-            recognition,
-            recognition_name,
-            captures,
-            daemon_event_mirror,
-        })?;
-        self.thread = Some(thread);
+        let launch = SessionLaunch::new(self, settings);
+        let models = launch.resolve().map_err(|error| format!("{error:#}"))?;
+        launch.launch(&self.studio, &mut self.lock(), None, Some(models))?;
         self.last_activity_at = Some(Instant::now());
         Ok(())
     }
 
-    fn build_capture_inputs(
-        &self,
-        settings: &SessionSettings,
-        session_token: &CancellationToken,
-    ) -> Result<(Vec<CaptureInput<'static>>, Option<DaemonEventMirror>), String> {
-        let (mic_capture, daemon_event_mirror) = if let Some(daemon) = &self.daemon {
-            let lease = daemon
-                .multiplexer()
-                .acquire_session(
-                    MicDeviceKey::new(settings.microphone.clone()),
-                    MicSessionKind::Studio,
-                    "Studio",
-                    settings.mode.label(),
-                )
-                .map_err(|error| format!("{error:#}"))?;
-            let mirror = (
-                lease.session_id(),
-                lease.event_sender(),
-                Arc::clone(daemon.multiplexer()),
-            );
-            (
-                CaptureInput::from_multiplexed_lease(lease, Some(session_token.clone())),
-                (!settings.private).then_some(mirror),
-            )
-        } else {
-            (
-                CaptureInput::device(
-                    LiveAudioSource::Microphone,
-                    settings.microphone.clone(),
-                    None,
-                ),
-                None,
-            )
-        };
-        Ok((
-            vec![
-                mic_capture,
-                CaptureInput::switchable_playback(Arc::clone(&self.playback)),
-            ],
-            daemon_event_mirror,
-        ))
-    }
-
     /// Request a graceful stop; queued windows still drain on the worker.
     pub fn stop(&mut self) {
-        if let Some(token) = &self.token {
-            token.request_cancel("Studio stop requested");
+        self.revoke_overlay();
+        if let Some(worker) = self.worker().as_ref() {
+            worker.token.request_cancel("Studio stop requested");
         }
         if let Ok(mut data) = self.studio.lock()
             && data.session.is_active()
@@ -2323,12 +2203,16 @@ impl SessionController {
         } else if !self.models_loaded() {
             self.last_activity_at = None;
         }
-        let finished = self.thread.as_ref().is_some_and(JoinHandle::is_finished);
-        if finished {
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
+        let completed = {
+            let mut worker = self.worker();
+            if worker.as_ref().is_some_and(|run| run.thread.is_finished()) {
+                worker.take()
+            } else {
+                None
             }
-            self.token = None;
+        };
+        if let Some(run) = completed {
+            let _ = run.thread.join();
             self.last_activity_at = Some(Instant::now());
         }
     }
@@ -2353,9 +2237,9 @@ impl SessionController {
         self.stop();
         let deadline = Instant::now() + timeout;
         while self
-            .thread
+            .worker()
             .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
+            .is_some_and(|run| !run.thread.is_finished())
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));
@@ -2366,8 +2250,9 @@ impl SessionController {
 
 impl Drop for SessionController {
     fn drop(&mut self) {
-        if let Some(token) = &self.token {
-            token.request_cancel("Studio window closed");
+        self.revoke_overlay();
+        if let Some(run) = self.worker().as_ref() {
+            run.token.request_cancel("Studio window closed");
         }
     }
 }
@@ -2377,28 +2262,6 @@ type DaemonEventMirror = (
     BroadcastSender<SessionEvent>,
     Arc<crate::daemon::MicrophoneMultiplexer>,
 );
-
-struct LiveSessionThreadConfig {
-    recovery: Arc<RecoveryQueue>,
-    engine: SpeechEngine,
-    token: CancellationToken,
-    studio: Arc<Mutex<StudioData>>,
-    flush_signal: Arc<SpeechFlushSignal>,
-    rotate_signal: Arc<TranscriptRotateSignal>,
-    utterance_sequence: Arc<AtomicU64>,
-    model_cache: Arc<LiveModelCache>,
-    daemon: Option<Arc<DaemonHost>>,
-    cuda: CudaWhisperOptions,
-    chunk_ms: MicrophoneChunkMilliseconds,
-    keep_recording: bool,
-    studio_transcript_dir: Option<(PathBuf, [String; 2])>,
-    store: RecordingStore,
-    model: WhisperModelDir,
-    recognition: Recognition,
-    recognition_name: &'static str,
-    captures: Vec<CaptureInput<'static>>,
-    daemon_event_mirror: Option<DaemonEventMirror>,
-}
 
 fn mirror_studio_telemetry_to_daemon(
     session_id: crate::daemon::SessionId,
@@ -2476,93 +2339,6 @@ fn linear_to_permille(amplitude: f32) -> u16 {
     )]
     let permille = (clamped * 1000.0).round() as u16;
     permille.min(1000)
-}
-
-fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHandle<()>, String> {
-    std::thread::Builder::new()
-        .name("studio-live-session".to_owned())
-        .spawn(move || {
-            let telemetry_studio = Arc::clone(&config.studio);
-            let event_mirror = config.daemon_event_mirror;
-            let telemetry: LiveTelemetrySink = Arc::new(move |event| {
-                if let Some((session_id, sender, mux)) = &event_mirror {
-                    mirror_studio_telemetry_to_daemon(*session_id, sender, mux, &event);
-                }
-                apply_event(&telemetry_studio, event);
-            });
-            let options = LiveTranscriptionOptions {
-                recovery: Some(config.recovery),
-                engine: config.engine,
-                cuda: config.cuda,
-                chunk_ms: config.chunk_ms,
-                keep_recording: config.keep_recording,
-                inactivity: None,
-                transcript_file: None,
-                studio_transcript_dir: config.studio_transcript_dir,
-                telemetry: Some(telemetry),
-                flush_signal: Some(Arc::clone(&config.flush_signal)),
-                rotate_signal: Some(Arc::clone(&config.rotate_signal)),
-                utterance_sequence: Some(Arc::clone(&config.utterance_sequence)),
-            };
-            tracing::info!(
-                mode = config.recognition_name,
-                "Studio live session starting"
-            );
-            let result = config.token.with_scope(|cancellation| {
-                if let Some(daemon) = &config.daemon {
-                    run_live_session_with_shared_scheduler(
-                        &config.store,
-                        &config.model,
-                        &config.recognition,
-                        &options,
-                        &cancellation,
-                        config.captures,
-                        &mut std::io::sink(),
-                        daemon.scheduler(),
-                    )
-                } else {
-                    run_live_session_with_cache(
-                        &config.store,
-                        &config.model,
-                        &config.recognition,
-                        &options,
-                        &cancellation,
-                        config.captures,
-                        &mut std::io::sink(),
-                        Some(config.model_cache.as_ref()),
-                    )
-                }
-            });
-            config.flush_signal.clear_recorders();
-            config.rotate_signal.clear();
-            match result {
-                Ok(()) => tracing::info!("Studio live session stopped"),
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    tracing::error!(error = %message, "Studio live session failed");
-                    if let Ok(mut data) = config.studio.lock() {
-                        data.last_error = Some(message);
-                    }
-                }
-            }
-            let models_cached = config.daemon.as_ref().map_or_else(
-                || config.model_cache.is_loaded(),
-                |daemon| daemon.has_loaded_models(),
-            );
-            if let Ok(mut data) = config.studio.lock() {
-                data.active_transcript = None;
-                data.active_detailed_transcript = None;
-                data.session = SessionStatus::Idle;
-                data.word_previews = Default::default();
-                data.saving_text = None;
-                data.speech_active = false;
-                data.vad_probability = None;
-                data.queue.draining = false;
-                data.queue.remaining_windows = 0;
-                data.settle_model_statuses(models_cached);
-            }
-        })
-        .map_err(|error| format!("could not start the live session thread: {error}"))
 }
 
 fn select_auto_start_mode(
@@ -2775,6 +2551,7 @@ mod tests {
         let recording_id = RecordingId::new();
         studio.apply(LiveTelemetryEvent::WindowRecognized {
             recording_id,
+            source: LiveAudioSource::Microphone,
             text: "interim fixture".into(),
         });
         assert_eq!(studio.saving_text.as_ref().unwrap().1, "interim fixture");

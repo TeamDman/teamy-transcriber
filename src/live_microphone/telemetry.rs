@@ -190,6 +190,7 @@ pub enum LiveTelemetryEvent {
     /// Already recognized locally. Excluded from drafts, outgoing messages,
     /// daemon mirroring and the journal. Replaced by one final below.
     WindowRecognized {
+        source: LiveAudioSource,
         recording_id: RecordingId,
         text: String,
     },

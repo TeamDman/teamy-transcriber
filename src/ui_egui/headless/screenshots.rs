@@ -235,7 +235,7 @@ pub(super) fn hotkey_fixture(ui: &mut Ui, state: &mut hotkeys::HotkeysViewState)
     );
 }
 
-fn overlay(scale: f32, colors: &'static StudioTheme) -> Result<ColorImage> {
+fn overlay(scale: f32, colors: &'static StudioTheme, listening: bool) -> Result<ColorImage> {
     let mut renderer = OverlayRenderer::synthetic()?;
     let frame = renderer.render(
         &OverlayFrameInput {
@@ -243,18 +243,22 @@ fn overlay(scale: f32, colors: &'static StudioTheme) -> Result<ColorImage> {
             hotkey_label: "F23".into(),
             colors,
             accent_color: colors.overlay_accent(None),
-            is_live: false,
+            is_live: listening,
             speech_active: false,
             vad_probability: None,
             waveform_bins: Vec::new(),
-            transcript: crate::composition::overlay_preview(WORDS.into(), NOTE),
+            transcript: if listening {
+                crate::composition::overlay_preview(WORDS.into(), NOTE)
+            } else {
+                String::new()
+            },
             now: Instant::now(),
             close_hovered: false,
             controls: OverlayState {
                 phase: OverlayPhase::Listening,
                 text_mode: TranscriptTextMode::Words,
                 appendix_available: true,
-                has_appendix: true,
+                has_appendix: listening,
                 ..Default::default()
             },
         },
@@ -316,6 +320,25 @@ fn preview_settings(ui: &mut Ui, v: &mut Viewport) {
             let _ = v.dot.arm_checkbox(ui);
         }
     });
+}
+
+fn save_overlays(
+    files: &mut Vec<Capture>,
+    root: &Path,
+    colors: &'static StudioTheme,
+    overlay_scales: &[f32],
+) -> Result<()> {
+    for &dpi_scale in overlay_scales {
+        for (name, listening) in [("dictation", true), ("dictation-starting", false)] {
+            files.push(save(
+                root,
+                name,
+                dpi_scale,
+                &overlay(dpi_scale, colors, listening)?,
+            )?);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capture>> {
@@ -411,14 +434,7 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
         })?;
         files.push(save(root, "editor", scale, &editor)?);
         let colors = StudioTheme::for_overlay(&ctx, None);
-        for &dpi_scale in overlay_scales {
-            files.push(save(
-                root,
-                "dictation",
-                dpi_scale,
-                &overlay(dpi_scale, colors)?,
-            )?);
-        }
+        save_overlays(&mut files, root, colors, overlay_scales)?;
     }
     Ok(files)
 }

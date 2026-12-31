@@ -144,6 +144,7 @@ impl ControlBarState {
         if let Some(handle) = self.folder_picker.take() {
             if handle.is_finished() {
                 if let Ok(Some(path)) = handle.join() {
+                    session.revoke_overlay();
                     settings.transcript_directory = TranscriptDirectory::Custom(path);
                     self.error = None;
                 }

@@ -370,18 +370,18 @@ mod platform {
             })
         }
 
-        fn upload_and_present(&self, hwnd: HWND, x: i32, y: i32, bgra: &[u8]) {
+        fn upload_and_present(&self, hwnd: HWND, x: i32, y: i32, bgra: &[u8]) -> bool {
             let expected = (self.width as usize) * (self.height as usize) * 4;
             if bgra.len() != expected {
-                return;
+                return false;
             }
             // SAFETY: `self.bits` points to `width * height * 4` writable DIB bytes.
             unsafe { copy_nonoverlapping(bgra.as_ptr(), self.bits, expected) };
             let Ok(cx) = i32::try_from(self.width) else {
-                return;
+                return false;
             };
             let Ok(cy) = i32::try_from(self.height) else {
-                return;
+                return false;
             };
             let dst_pt = POINT { x, y };
             let size = SIZE { cx, cy };
@@ -407,7 +407,9 @@ mod platform {
                 )
             } {
                 warn!("UpdateLayeredWindow failed: {error}");
+                return false;
             }
+            true
         }
     }
 
@@ -671,8 +673,10 @@ mod platform {
             if needs_new_dib {
                 self.dib = DibSurface::create(frame.width, frame.height);
             }
-            if let Some(dib) = &self.dib {
-                dib.upload_and_present(hwnd, self.x, self.y, &frame.bgra);
+            if let Some(dib) = &self.dib
+                && dib.upload_and_present(hwnd, self.x, self.y, &frame.bgra)
+            {
+                input.presented();
             }
         }
 
@@ -746,6 +750,10 @@ mod platform {
             controls.text_mode = text_mode;
             controls.appendix_available = available;
             controls.has_appendix = has_appendix;
+            let is_live = controls
+                .activation
+                .as_ref()
+                .map_or(is_live, |a| a.listening() && is_live);
 
             let colors = StudioTheme::for_overlay(&self.ctx, self.system_theme_hint);
             OverlayFrameInput {
@@ -777,7 +785,7 @@ mod platform {
             }
             if self.close_rect.contains(client_x, client_y) {
                 if let Ok(mut shared) = self.shared.lock() {
-                    shared.overlay.phase = OverlayPhase::Hidden;
+                    shared.overlay.close();
                 }
                 if let Ok(mut data) = self.studio.lock() {
                     #[cfg(feature = "dot")]

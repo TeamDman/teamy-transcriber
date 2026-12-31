@@ -110,6 +110,11 @@ fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> e
         assert!(report.contains(&name));
         let frame = image::open(folder.join(name))?.to_rgba8();
         assert_eq!(frame.dimensions(), size);
+        let waiting = format!("dictation-starting-{scale}.png");
+        assert!(report.contains(&waiting));
+        let startup = image::open(folder.join(waiting))?.to_rgba8();
+        assert_eq!(startup.dimensions(), size);
+        assert_ne!(frame, startup);
         let (width, height) = size;
         // The shadow must start at the stroke, including around the corners.
         // Scan from the outside through the first solid border pixel.

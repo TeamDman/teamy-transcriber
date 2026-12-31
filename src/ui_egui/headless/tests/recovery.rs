@@ -12,7 +12,6 @@ use crate::speech;
 use crate::speech::SpeechEngine;
 use crate::storage::RecordingStore;
 use crate::ui_egui::audio_player::AudioPlayer;
-use crate::ui_egui::session::SessionController;
 use crate::ui_egui::views::recordings;
 use crate::ui_egui::views::recordings::RecordingsViewState;
 use std::fs;

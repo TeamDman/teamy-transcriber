@@ -14,6 +14,8 @@ use super::open_dictation_overlay;
 use crate::live_microphone::SpeechFlushSignal;
 use crate::live_microphone::TranscriptRotateSignal;
 use crate::ui_egui::overlay::OverlayNotifier;
+#[cfg(test)]
+use crate::ui_egui::session::SessionController;
 use crate::ui_egui::session::StudioData;
 use arboard::Clipboard;
 use chrono::Local;
@@ -321,6 +323,9 @@ fn toggle_dictation_overlay(
     overlay_notifier: &OverlayNotifier,
     ctx: &Context,
 ) {
+    // RegisterHotKey posts the opening event on key-down. Waiting for
+    // release belongs only to paste injection at the other end.
+    let clock = Arc::new(crate::live_microphone::Activation::new());
     let phase = shared
         .lock()
         .map_or(OverlayPhase::Hidden, |state| state.overlay.phase);
@@ -328,7 +333,7 @@ fn toggle_dictation_overlay(
     match phase {
         OverlayPhase::Hidden => {
             info!(hotkey = %chord.display_label(), "Opening dictation overlay");
-            open_dictation_overlay(shared, studio, rotate_signal, chord.display_label());
+            open_dictation_overlay(shared, studio, rotate_signal, chord.display_label(), clock);
             overlay_notifier.notify();
             ctx.request_repaint();
         }
@@ -336,6 +341,9 @@ fn toggle_dictation_overlay(
             info!(hotkey = %chord.display_label(), "Finishing dictation overlay and flushing speech");
             let generation = if let Ok(mut state) = shared.lock() {
                 state.overlay.phase = OverlayPhase::Finishing;
+                if let Some(timer) = &state.overlay.activation {
+                    timer.finish_input();
+                }
                 state.overlay.open_generation
             } else {
                 return;
@@ -387,9 +395,14 @@ fn finish_overlay_and_paste(
     overlay_notifier: &OverlayNotifier,
     ctx: &Context,
 ) {
-    let target_epoch = flush_signal.request_flush();
+    // A cold overlay-only launch may still be admitting its first audio.
+    // Closing its input drains the queue through the real final window. A
+    // zero-recorder flush acknowledgment alone cannot certify this.
+    let wait_for_end = shared.lock().is_ok_and(|s| s.overlay.owns_input());
+    let target_epoch = (!wait_for_end).then(|| flush_signal.request_flush());
+    let flushed = || target_epoch.is_none_or(|epoch| flush_signal.is_flushed(epoch));
     let flush_deadline = Instant::now() + FLUSH_ACK_TIMEOUT;
-    while !flush_signal.is_flushed(target_epoch) && Instant::now() < flush_deadline {
+    while !flushed() && Instant::now() < flush_deadline {
         if is_overlay_cancelled(shared, generation) {
             return;
         }
@@ -407,7 +420,7 @@ fn finish_overlay_and_paste(
         let pending = studio
             .lock()
             .is_ok_and(|data| data.has_pending_transcription());
-        if !pending {
+        if !pending && shared.lock().is_ok_and(|s| !s.overlay.draining_input()) {
             break;
         }
         thread::sleep(DRAIN_POLL_INTERVAL);
@@ -423,8 +436,9 @@ fn finish_overlay_and_paste(
     }) else {
         return;
     };
+    let ended = shared.lock().is_ok_and(|s| !s.overlay.draining_input());
     let (committed, dot_discarded) = studio.lock().map_or((false, false), |mut data| {
-        let complete = !data.has_pending_transcription() && flush_signal.is_flushed(target_epoch);
+        let complete = ended && !data.has_pending_transcription() && flushed();
         #[cfg(feature = "dot")]
         let discarded = data.finish_dot_popup(complete);
         #[cfg(not(feature = "dot"))]
@@ -434,12 +448,17 @@ fn finish_overlay_and_paste(
         }
         (complete, discarded)
     });
-    let mut feedback = if paste {
+    let mut feedback = if paste && committed {
         execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx)
     } else {
         TriggerFeedback {
             at: Local::now(),
-            message: "Dictation finished without clipboard or paste".into(),
+            message: if committed {
+                "Dictation finished without clipboard or paste"
+            } else {
+                "Dictation still pending in Studio. Nothing pasted."
+            }
+            .into(),
             ok: true,
         }
     };
@@ -457,7 +476,7 @@ fn finish_overlay_and_paste(
         if state.overlay.open_generation != generation {
             return;
         }
-        state.overlay.phase = OverlayPhase::Hidden;
+        state.overlay.close();
         state.last_feedback = Some(feedback);
     }
     // Keep the finished push-to-talk overlay transcript isolated from any later
@@ -609,6 +628,27 @@ fn send_ctrl_v() -> bool {
     // SAFETY: `events` is a contiguous slice of valid `INPUT` structs with `cb_size == size_of::<INPUT>()`.
     let sent = unsafe { SendInput(&events, cb_size) };
     usize::try_from(sent).is_ok_and(|count| count == events.len())
+}
+
+#[cfg(test)]
+pub(crate) fn simulate_f23(shared: &Arc<Mutex<SharedHotkeyState>>, session: &SessionController) {
+    // No real key registration, HWND or paste. Exercise the normal dispatcher.
+    shared.lock().unwrap().overlay.delivery.paste_on_close = false;
+    handle_hotkey_trigger(
+        &HotkeyBinding {
+            id: 1,
+            action: HotkeyAction::ToggleDictationOverlay,
+            chord: HotkeyChord::from_egui(eframe::egui::Modifiers::NONE, eframe::egui::Key::F23)
+                .unwrap(),
+        },
+        shared,
+        session.studio(),
+        session.flush_signal(),
+        session.rotate_signal(),
+        &Arc::new(TranscriptCopyOptions::default()),
+        &OverlayNotifier::default(),
+        &Context::default(),
+    );
 }
 
 #[cfg(test)]

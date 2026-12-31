@@ -109,6 +109,10 @@ impl MicSessionLease {
         self.release_inner(reason);
     }
 
+    pub(crate) fn device_stopped(&self) -> bool {
+        self.multiplexer.device_stopped(&self.device_key)
+    }
+
     fn release_inner(&mut self, reason: &str) {
         if self.released {
             return;

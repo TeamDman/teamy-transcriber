@@ -130,6 +130,7 @@ impl LiveConsumerBackend {
             telemetry::emit(
                 telemetry,
                 LiveTelemetryEvent::WindowRecognized {
+                    source: row.source,
                     recording_id: id,
                     text,
                 },

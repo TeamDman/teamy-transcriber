@@ -2,6 +2,7 @@
 mod recovery;
 
 use super::*;
+use crate::ui_egui::session::SessionController;
 use eframe::egui::OutputCommand;
 use eframe::egui::Ui;
 
@@ -53,6 +54,32 @@ fn click(ctx: &Context, draw: &mut impl FnMut(&mut Ui), text: &str) -> Result<Ve
         0
     );
     Ok(paint(ctx, vec![button(false)], draw).1)
+}
+
+pub(crate) fn click_private_setting(
+    session: &SessionController,
+    settings: &mut SessionSettings,
+) -> Result<()> {
+    use crate::ui_egui::control_bar::show_settings_drawer;
+    use crate::ui_egui::control_bar_state::ControlBarState;
+    use crate::ui_egui::session::DeviceInventory;
+    use crate::ui_egui::speech_picker::SpeechPicker;
+    let ctx = Context::default();
+    let mut controls = ControlBarState::default();
+    controls.speech = SpeechPicker::fixture();
+    let mut devices = DeviceInventory::default();
+    let mut draw = |ui: &mut Ui| {
+        show_settings_drawer(
+            ui,
+            &mut controls,
+            settings,
+            &mut devices,
+            session,
+            |_, _, _| {},
+        );
+    };
+    assert_eq!(click(&ctx, &mut draw, "Private")?.len(), 0);
+    Ok(())
 }
 
 #[test]
@@ -219,6 +246,57 @@ fn compact_hotkeys_keep_both_actions_beside_their_binding_in_each_theme() {
 }
 
 #[test]
+fn overlay_activation_timing_fields_open_in_event_log_without_content() -> Result<()> {
+    use crate::live_microphone::Activation;
+    use crate::ui_egui::views::event_log;
+    use std::time::Duration;
+    use teamy_tracing::capture::CaptureLayer;
+    use teamy_tracing::capture::LogBuffer;
+    use tracing_subscriber::Registry;
+    use tracing_subscriber::prelude::*;
+
+    let buffer = LogBuffer::new();
+    let subscriber =
+        Registry::default().with(CaptureLayer::new(&buffer, Arc::new(|| true), |_| {}));
+    tracing::subscriber::with_default(subscriber, || {
+        let clock = Activation::new();
+        clock.first_packet.set(Duration::from_millis(10)).unwrap();
+        clock.observe(&LiveTelemetryEvent::WordPreview {
+            source: LiveAudioSource::Microphone,
+            text: WORDS.to_owned(),
+        });
+        clock.report();
+        clock.report();
+    });
+    let rows = buffer.records_since(&mut 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].fields.len(), 12);
+    assert!(!format!("{:?}", rows[0].fields).contains(WORDS));
+    let ctx = Context::default();
+    StudioTheme::apply_visuals(&ctx);
+    let mut state = event_log::EventLogViewState::default();
+    state.view.filter = "Dictation activation".into();
+    let mut draw = |ui: &mut Ui| {
+        event_log::show(ui, &mut state, &buffer);
+    };
+    assert_eq!(
+        click(&ctx, &mut draw, "Info · Dictation activation")?.len(),
+        0
+    );
+    for _ in 0..16 {
+        let (frame, commands) = paint(&ctx, vec![], &mut draw);
+        assert_eq!(commands.len(), 0);
+        if frame.contains("first_packet_us: Some(10000)")
+            && frame.contains("partial_us: Some(")
+            && frame.contains("overlay_waveform_us: None")
+        {
+            return Ok(());
+        }
+    }
+    Err(eyre!("Activation diagnostics missing from Event Log"))
+}
+
+#[test]
 fn theme_switch_preserves_log_filters_and_retained_records() {
     use crate::ui_egui::theme::StudioThemePreference;
     use crate::ui_egui::views::event_log;
@@ -296,7 +374,6 @@ fn recovery_panel_flushes_the_real_queue_and_leaves_private_work_separate() -> R
     use crate::paths::AppHome;
     use crate::paths::CacheHome;
     use crate::storage::RecordingStore;
-    use crate::ui_egui::session::SessionController;
     use crate::ui_egui::views::recovery_panel::RecoveryPanel;
     use std::sync::atomic::AtomicU64;
     let root = tempfile::tempdir()?;

@@ -476,7 +476,7 @@ fn show_transcript_more_menu(
     );
 }
 
-fn show_settings_drawer(
+pub(super) fn show_settings_drawer(
     ui: &mut Ui,
     state: &mut ControlBarState,
     settings: &mut SessionSettings,
@@ -484,6 +484,24 @@ fn show_settings_drawer(
     session: &SessionController,
     show_dot_settings: impl FnOnce(&mut Ui, &mut SessionSettings, &SessionController),
 ) {
+    // Withdraw the previous idle settings before a user action can change
+    // Private, the microphone or retention. If a shortcut has already won
+    // the lock, the session is running and storage controls are disabled.
+    // Studio publishes the edited snapshot at the end of the frame.
+    if ui.input(|input| {
+        input.pointer.any_click()
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    eframe::egui::Event::Key { .. }
+                        | eframe::egui::Event::Text(_)
+                        | eframe::egui::Event::Paste(_)
+                        | eframe::egui::Event::AccessKitActionRequest(_)
+                )
+            })
+    }) {
+        session.revoke_overlay();
+    }
     let running = session.is_running();
     settings_frame(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());

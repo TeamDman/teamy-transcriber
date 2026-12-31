@@ -11,8 +11,11 @@ use cpal::traits::StreamTrait;
 use eyre::Context;
 use eyre::Result;
 use eyre::ensure;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
 const MAX_QPC_WALL_SKEW: TimeDelta = TimeDelta::seconds(3);
 const FALLBACK_RESYNC_GAP: TimeDelta = TimeDelta::milliseconds(250);
@@ -141,6 +144,11 @@ fn signed_delta<T: ClockInstant>(current: T, origin: T) -> Option<TimeDelta> {
 }
 
 pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>) -> Result<()> {
+    if producer.cancellation.is_cancelled() {
+        return Ok(());
+    }
+    let requested = Instant::now();
+    let first = Arc::new(OnceLock::new());
     let device = select_device(endpoint_id)?;
     let supported = device.default_input_config()?;
     let config = supported.config();
@@ -150,15 +158,24 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
     );
     let channels = usize::from(config.channels);
     let rate = config.sample_rate.0;
-    report_connection(&device, &supported, &config, endpoint_id, producer);
+    let configured = requested.elapsed();
+    if producer.cancellation.is_cancelled() {
+        return Ok(());
+    }
     let (fail, errors) = mpsc::sync_channel(1);
     macro_rules! stream {
         ($sample:ty) => {{
             let queue = producer.packet_sender.clone();
             let mut clock = MicrophoneClock::default();
+            let callback = Arc::clone(&first);
             device.build_input_stream(
                 &config,
                 move |data: &[$sample], info| {
+                    // Record only a monotonic point in the CPAL callback. Emit
+                    // diagnostics on the producer, off the real-time thread.
+                    if !data.is_empty() {
+                        callback.get_or_init(|| requested.elapsed());
+                    }
                     let frames = u32::try_from(data.len() / channels).unwrap_or(u32::MAX);
                     let captured_at =
                         clock.packet_time(info.timestamp().capture, frames, rate, Utc::now());
@@ -197,9 +214,22 @@ pub(super) fn capture(endpoint_id: Option<&str>, producer: &CaptureProducer<'_>)
             eyre::bail!("unsupported microphone sample format: {format}");
         }
     };
+    if producer.cancellation.is_cancelled() {
+        return Ok(());
+    }
     stream.play().wrap_err("starting microphone capture")?;
+    let playing = requested.elapsed();
+    // The friendly name and connection UI do not gate device startup.
+    report_connection(&device, &supported, &config, endpoint_id, producer);
+    let mut reported = false;
     let mut running = producer.start(LiveAudioSource::Microphone, rate)?;
     while running() {
+        if !reported && let Some(callback) = first.get() {
+            reported = true;
+            tracing::info!(target:"teamy_transcriber::activation",
+                configuration_us=configured.as_micros(), playing_us=playing.as_micros(),
+                first_callback_us=callback.as_micros(), "Microphone device startup");
+        }
         match errors.recv_timeout(POLL_INTERVAL) {
             Ok(error) => return Err(error).wrap_err("microphone stream failed"),
             Err(mpsc::RecvTimeoutError::Disconnected) => {

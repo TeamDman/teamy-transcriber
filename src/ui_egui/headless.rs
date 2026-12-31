@@ -230,6 +230,8 @@ impl Viewport {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::click_private_setting;
 
 pub(crate) fn run() -> Result<HeadlessReport> {
     let mut viewport = Viewport::fixture();

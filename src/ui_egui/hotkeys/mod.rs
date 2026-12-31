@@ -2,7 +2,6 @@
 
 #[cfg(windows)]
 mod win32_listener;
-
 use crate::live_microphone::SpeechFlushSignal;
 use crate::live_microphone::TranscriptRotateSignal;
 use crate::paths::AppHome;
@@ -12,6 +11,7 @@ use crate::ui_egui::session::StudioData;
 use crate::ui_egui::views::live::format_transcript_segments;
 use chrono::DateTime;
 use chrono::Local;
+#[cfg(test)]
 use chrono::Utc;
 use eframe::egui::Context;
 use eframe::egui::Key;
@@ -30,6 +30,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use tracing::warn;
+#[cfg(all(test, windows))]
+pub(crate) use win32_listener::simulate_f23;
 
 const HOTKEYS_FILE: &str = "hotkeys.json";
 const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -685,6 +687,7 @@ pub enum OverlayPhase {
 )]
 pub struct OverlayState {
     pub phase: OverlayPhase,
+    pub(crate) activation: Option<Arc<crate::live_microphone::Activation>>,
     pub hotkey_label: String,
     pub open_generation: u64,
     pub request_start_session: bool,
@@ -702,10 +705,36 @@ pub struct OverlayState {
     pub(crate) arm_request: Option<bool>,
 }
 
+impl OverlayState {
+    pub(crate) fn close(&mut self) {
+        if let Some(clock) = &self.activation {
+            clock.finish_input();
+            if !clock.overlay_only.load(Ordering::Acquire) {
+                clock.report();
+            }
+        }
+        self.request_start_session = false;
+        self.phase = OverlayPhase::Hidden;
+    }
+
+    pub(crate) fn owns_input(&self) -> bool {
+        self.activation
+            .as_ref()
+            .is_some_and(|clock| clock.overlay_only.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn draining_input(&self) -> bool {
+        self.activation.as_ref().is_some_and(|clock| {
+            clock.overlay_only.load(Ordering::Acquire) && !clock.ended.load(Ordering::Acquire)
+        })
+    }
+}
+
 impl Default for OverlayState {
     fn default() -> Self {
         Self {
             phase: OverlayPhase::default(),
+            activation: None,
             hotkey_label: String::new(),
             open_generation: 0,
             request_start_session: false,
@@ -811,14 +840,17 @@ pub(crate) fn open_dictation_overlay(
     studio: &Arc<Mutex<StudioData>>,
     rotate_signal: &Arc<TranscriptRotateSignal>,
     hotkey_label: String,
+    clock: Arc<crate::live_microphone::Activation>,
 ) {
-    let opened_at = Utc::now();
+    let opened_at = clock.boundary;
+    let mut handled = false;
     rotate_signal.request_rotate(opened_at);
     if let Ok(mut data) = studio.lock() {
         if !data.active_document().is_empty() {
             data.new_document();
         }
         data.return_to_live_document();
+        handled = data.activate_overlay(studio, &clock);
         #[cfg(feature = "dot")]
         data.dot_batches.open_popup(opened_at.timestamp_micros());
     }
@@ -826,7 +858,8 @@ pub(crate) fn open_dictation_overlay(
         state.overlay.phase = OverlayPhase::Listening;
         state.overlay.hotkey_label = hotkey_label;
         state.overlay.open_generation = state.overlay.open_generation.wrapping_add(1);
-        state.overlay.request_start_session = true;
+        state.overlay.activation = Some(clock);
+        state.overlay.request_start_session = !handled;
         state.overlay.request_appendix = false;
     }
 }
@@ -1011,9 +1044,19 @@ impl HotkeyManager {
 
     /// Consume a pending request to ensure live capture is running for the overlay.
     #[must_use]
-    pub fn take_overlay_start_request(&self) -> bool {
+    pub(crate) fn take_overlay_start_request(&self, generation: u64, overlay_only: bool) -> bool {
         self.shared.lock().is_ok_and(|mut state| {
-            std::mem::replace(&mut state.overlay.request_start_session, false)
+            let overlay = &mut state.overlay;
+            if overlay.open_generation != generation
+                || overlay.phase != OverlayPhase::Listening
+                || !std::mem::take(&mut overlay.request_start_session)
+            {
+                return false;
+            }
+            if let Some(timer) = &overlay.activation {
+                timer.overlay_only.store(overlay_only, Ordering::Release);
+            }
+            true
         })
     }
 
@@ -1028,7 +1071,7 @@ impl HotkeyManager {
     /// Dismiss the floating dictation overlay without pasting.
     pub fn dismiss_overlay(&self) {
         if let Ok(mut state) = self.shared.lock() {
-            state.overlay.phase = OverlayPhase::Hidden;
+            state.overlay.close();
         }
         self.overlay.notifier().notify();
     }
@@ -1318,7 +1361,13 @@ mod tests {
         let studio = Arc::new(Mutex::new(StudioData::default()));
         let rotate_signal = Arc::new(TranscriptRotateSignal::default());
 
-        open_dictation_overlay(&shared, &studio, &rotate_signal, "F9".to_owned());
+        open_dictation_overlay(
+            &shared,
+            &studio,
+            &rotate_signal,
+            "F9".to_owned(),
+            Arc::new(crate::live_microphone::Activation::new()),
+        );
 
         let state = shared.lock().expect("shared hotkey state lock");
         assert_eq!(state.overlay.phase, OverlayPhase::Listening);
@@ -1346,7 +1395,13 @@ mod tests {
         let copy_options = Arc::new(TranscriptCopyOptions::default());
         let mut studio_text_mode = TranscriptTextMode::WordsAndIpa;
 
-        open_dictation_overlay(&shared, &studio, &rotate_signal, "F9".to_owned());
+        open_dictation_overlay(
+            &shared,
+            &studio,
+            &rotate_signal,
+            "F9".to_owned(),
+            Arc::new(crate::live_microphone::Activation::new()),
+        );
         let generation = shared.lock().expect("shared lock").overlay.open_generation;
 
         // Stale generation click is ignored.
