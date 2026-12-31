@@ -3,6 +3,15 @@ use eyre::Result;
 use std::env;
 use teamy_whisper_native::MAX_BATCH_SIZE;
 
+pub(crate) fn studio_cuda_options(home: &crate::paths::AppHome) -> Result<CudaWhisperOptions> {
+    if crate::speech::Selection::read(home)
+        .is_ok_and(|s| s.engine == crate::speech::SpeechEngine::Tinyasr)
+    {
+        return Ok(CudaWhisperOptions::default());
+    }
+    resolve_cuda_whisper_options()
+}
+
 pub(crate) fn resolve_cuda_whisper_options() -> Result<CudaWhisperOptions> {
     let defaults = CudaWhisperOptions::default();
     let device = match env::var("TEAMY_TRANSCRIBER_CUDA_DEVICE") {

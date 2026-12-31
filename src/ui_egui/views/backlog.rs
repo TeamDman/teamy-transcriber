@@ -142,7 +142,7 @@ fn show_daemon_summary_card(ui: &mut Ui, status: &DaemonStatusReport) {
                     .strong()
                     .color(colors.muted),
             );
-            model_badge(ui, "Whisper", status.models.whisper_loaded);
+            model_badge(ui, status.models.word_label(), status.models.has_words());
             model_badge(ui, "PhoneticXeus", status.models.phone_loaded);
             model_badge(ui, "Silero VAD", status.models.vad_loaded);
             if let Some(endpoint) = &status.endpoint {
@@ -501,10 +501,14 @@ mod tests {
             started_at: Some("2026-12-25T06:40:00.000Z".into()),
             idle_timeout_minutes: 15,
             studio_windows: 1,
+            window_streams: 0,
             models: ModelResidencySummary {
+                tinyasr_loaded: false,
+                tinyasr_model_dir: None,
                 whisper_loaded: true,
                 whisper_model_dir: None,
                 phone_loaded: true,
+                phone_device_bytes: None,
                 phone_model_dir: None,
                 vad_loaded: false,
             },

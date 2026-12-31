@@ -4891,6 +4891,7 @@ dependencies = [
  "egui_extras",
  "embed-resource",
  "eyre",
+ "flate2",
  "fontdue",
  "hound",
  "image",
@@ -4912,6 +4913,7 @@ dependencies = [
  "teamy-whisper-native",
  "tempfile",
  "thiserror 1.0.69",
+ "tinyasr",
  "tokenizers",
  "tokio",
  "tracing",
@@ -5211,6 +5213,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

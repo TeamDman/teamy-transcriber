@@ -13,6 +13,8 @@ enum Mode {
     Speech,
     Silence,
     CancelPlanning,
+    EmptyFirst,
+    EmptyAll,
 }
 
 struct Backend {
@@ -51,6 +53,15 @@ impl TranscriptionBackend for Backend {
             _ => SpeechPlan::Unavailable,
         })
     }
+    fn recognition_info(
+        &self,
+        words: &[crate::speech::TimedWord],
+    ) -> Option<crate::speech::RecognitionInfo> {
+        matches!(self.mode, Mode::EmptyFirst | Mode::EmptyAll).then(|| {
+            crate::speech::RecognitionInfo::new(crate::speech::SpeechEngine::Tinyasr, None, words)
+        })
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         FakeTranscriptionBackend::default().capabilities()
     }
@@ -95,7 +106,17 @@ impl TranscriptionBackend for Backend {
                 } else {
                     index
                 },
-                self.transcribe(request)?,
+                if matches!(self.mode, Mode::EmptyAll)
+                    || (matches!(self.mode, Mode::EmptyFirst) && index == 0)
+                {
+                    TranscriptionResult {
+                        provenance: TranscriptProvenance::RawAsr,
+                        text: String::new(),
+                        words: Vec::new(),
+                    }
+                } else {
+                    self.transcribe(request)?
+                },
             )?;
         }
         Ok(should_stop())
@@ -162,6 +183,49 @@ impl Drop for Fixture {
         // Only this fixture's freshly-created UUID directory is removed.
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn empty_detection_does_not_cancel_following_speech_or_create_blank_versions() -> Result<()> {
+    let f = Fixture::new()?;
+    let backend = Backend::new(Mode::EmptyFirst);
+    let mut progress = Vec::new();
+    let report = f.run(&backend, None, Some(&mut |done, _| progress.push(done)))?;
+    assert_eq!(progress, [0, 1, 2, 3, 4]);
+    assert!(!report.cancelled && !report.no_speech);
+    assert_eq!(report.chunks.len(), 2);
+    assert_eq!(
+        f.statuses()?,
+        [
+            ClipStatus::NoSpeech,
+            ClipStatus::Transcribed,
+            ClipStatus::Transcribed,
+            ClipStatus::NoSpeech
+        ]
+    );
+    let edited = report.chunks[0].clip_id;
+    commit_transcript_edit(&f.store, f.id, edited, "synthetic edit".into())?;
+    let resumed = transcribe_recording_inner(
+        &f.store,
+        f.id,
+        None,
+        AudioProfile::Original,
+        None,
+        None,
+        &backend,
+        true,
+    )?;
+    assert_eq!(resumed.chunks.len(), 2);
+    assert_eq!(resumed.chunks[0].text, "synthetic edit");
+    // Completed no-speech detections were not queued again.
+    assert_eq!(*backend.calls.borrow(), [3, 1]);
+    let report = f.run(&Backend::new(Mode::EmptyAll), None, None)?;
+    assert!(report.no_speech && report.chunks.is_empty() && !report.cancelled);
+    let saved = f.store.load_recording(f.id)?;
+    assert_eq!(saved.transcripts.len(), 3);
+    assert_eq!(saved.clips[1].status, ClipStatus::Edited);
+    assert!(saved.transcripts.iter().all(|v| !v.text.is_empty()));
+    Ok(())
 }
 
 #[test]

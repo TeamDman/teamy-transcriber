@@ -3,8 +3,10 @@ use crate::capture::LiveAudioSource;
 use crate::capture::live as live_capture;
 use crate::daemon::BacklogJobKind;
 use crate::daemon::InferencePriority;
+use crate::daemon::LiveWordLease;
 use crate::daemon::PriorityInferenceScheduler;
 use crate::daemon::SharedModelHost;
+use crate::daemon::WindowClient;
 use crate::domain::AppState;
 use crate::domain::AssetKind;
 use crate::domain::Command;
@@ -18,6 +20,9 @@ use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
 use crate::phone_runtime::PhoneChunk;
+use crate::speech::SpeechEngine;
+#[cfg(feature = "tinyasr-cpu")]
+use crate::speech::tiny::load_vad;
 use crate::storage::RecordingStore;
 use crate::transcript::TranscriptSpeaker;
 use crate::workflow::TranscriptionOptions;
@@ -53,12 +58,14 @@ use teamy_cancellation::CancellationToken;
 use teamy_whisper_native::CudaDeviceIndex;
 
 mod capture_input;
-mod endpoint;
+pub(crate) mod endpoint;
 mod playback_control;
 mod saved_window;
 mod studio_transcript_event;
 mod studio_transcript_file;
 mod studio_transcript_paths;
+#[cfg(all(test, feature = "tinyasr-cpu"))]
+mod synthetic_cpu;
 pub mod telemetry;
 mod transcript_file;
 mod transcript_output;
@@ -119,7 +126,7 @@ impl Recognition {
         matches!(self, Self::MonitorOnly)
     }
 
-    fn phone_model_dir(&self) -> Option<&PhoneModelDir> {
+    pub(crate) fn phone_model_dir(&self) -> Option<&PhoneModelDir> {
         match self {
             Self::Words | Self::MonitorOnly => None,
             Self::Phonemes(path) | Self::WordsAndPhonemes(path) => Some(path),
@@ -142,6 +149,10 @@ pub(crate) struct DrainProgress {
     pub(crate) total: usize,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "capture routing and the optional remote inference client are explicit"
+)]
 pub(crate) fn transcribe(
     store: &RecordingStore,
     model_dir: &WhisperModelDir,
@@ -150,8 +161,9 @@ pub(crate) fn transcribe(
     cancellation: &CancellationScope,
     captures: Vec<CaptureInput<'_>>,
     output: &mut (dyn Write + Send),
+    remote: Option<WindowClient>,
 ) -> Result<()> {
-    run_live_session(
+    run_live_session_inner(
         store,
         model_dir,
         recognition,
@@ -159,6 +171,9 @@ pub(crate) fn transcribe(
         cancellation,
         captures,
         output,
+        None,
+        None,
+        remote,
     )
 }
 
@@ -169,12 +184,14 @@ struct LoadedModels {
 
 enum LiveConsumerBackend {
     Local(LoadedModels),
+    Remote(WindowClient),
     Shared(Arc<PriorityInferenceScheduler<SharedModelHost>>),
 }
 
 /// Key identifying the models a live session needs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModelCacheKey {
+    engine: SpeechEngine,
     model_dir: WhisperModelDir,
     recognition: Recognition,
     cuda: CudaWhisperOptions,
@@ -193,6 +210,7 @@ struct CachedModels {
 /// the microphone can close while Whisper, `PhoneticXeus`, and Silero stay warm.
 #[derive(Default)]
 pub struct LiveModelCache {
+    home: Option<crate::paths::AppHome>,
     inner: Mutex<Option<CachedModels>>,
 }
 
@@ -209,7 +227,15 @@ impl LiveModelCache {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            home: None,
             inner: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn for_home(home: &crate::paths::AppHome) -> Self {
+        Self {
+            home: Some(home.clone()),
+            ..Self::new()
         }
     }
 
@@ -270,6 +296,7 @@ impl LiveModelCache {
     pub(crate) fn load_for_test(&self) {
         self.store(
             ModelCacheKey {
+                engine: SpeechEngine::Whisper,
                 model_dir: WhisperModelDir::from(PathBuf::from("test-whisper")),
                 recognition: Recognition::Words,
                 cuda: CudaWhisperOptions::default(),
@@ -444,6 +471,7 @@ pub fn run_live_session_with_shared_scheduler(
         output,
         None,
         Some(shared_scheduler),
+        None,
     )
 }
 
@@ -476,6 +504,7 @@ pub fn run_live_session_with_cache(
         output,
         model_cache,
         None,
+        None,
     )
 }
 
@@ -494,8 +523,31 @@ fn run_live_session_inner(
     output: &mut (dyn Write + Send),
     model_cache: Option<&LiveModelCache>,
     shared_scheduler: Option<&Arc<PriorityInferenceScheduler<SharedModelHost>>>,
+    mut remote: Option<WindowClient>,
 ) -> Result<()> {
-    let model_cache = if shared_scheduler.is_some() {
+    // A separate Studio may use an existing host. Only regular recordings
+    // enter this path. A private store is never mapped to the regular one.
+    if shared_scheduler.is_none()
+        && remote.is_none()
+        && let Some(cache) = model_cache
+        && let Some(home) = &cache.home
+        && home.as_ref() == store.root()
+        && WindowClient::registered(home, recognition)?
+    {
+        // A previous private session can leave a local model (and its
+        // word-model lock) in this cache. Release it before asking the host.
+        let _ = cache.unload();
+        remote = WindowClient::connect(
+            home,
+            None,
+            options.engine,
+            model_dir,
+            recognition,
+            options.cuda,
+            cancellation,
+        )?;
+    }
+    let model_cache = if shared_scheduler.is_some() || remote.is_some() {
         None
     } else {
         model_cache
@@ -510,6 +562,58 @@ fn run_live_session_inner(
         .count()
         > 1;
     let persist_windows = !recognition.is_monitor_only() || options.keep_recording;
+    // Claim the shared word slot before creating a transcript or opening a
+    // device. The guard stays alive until all queued audio is finalized.
+    let live_words =
+        if let Some(scheduler) = shared_scheduler.filter(|_| recognition.includes_words()) {
+            let token = CancellationToken::new();
+            let signal = token.clone();
+            let _listener = cancellation.register_listener(move |_| {
+                signal.request_cancel("Studio start cancelled");
+            });
+            Some(LiveWordLease::acquire(
+                scheduler,
+                options.word_options(model_dir),
+                token,
+            )?)
+        } else {
+            None
+        };
+    cancellation.bail_if_cancelled()?;
+    let cache_key = ModelCacheKey {
+        engine: options.engine,
+        model_dir: model_dir.clone(),
+        recognition: recognition.clone(),
+        cuda: options.cuda,
+    };
+    let cached = model_cache.and_then(|cache| cache.take_matching(&cache_key));
+    // A separate Studio process and playback-only/direct CLI sessions
+    // cannot borrow the embedded scheduler. Claim the same app-home slot
+    // before creating a transcript or starting any capture thread.
+    let mut pending = if shared_scheduler.is_none()
+        && remote.is_none()
+        && cached.is_none()
+        && recognition.includes_words()
+    {
+        let home = model_cache
+            .and_then(|cache| cache.home.clone())
+            .unwrap_or_else(|| crate::paths::AppHome(store.root().to_path_buf()));
+        let mut local = TranscriptionSession::for_home(&home);
+        local.slot.retain()?;
+        Some(local)
+    } else {
+        None
+    };
+    let mut load_local = || {
+        let session = if recognition.includes_words() {
+            pending
+                .take()
+                .ok_or_else(|| eyre::eyre!("word engine not reserved"))?
+        } else {
+            TranscriptionSession::default()
+        };
+        load_recognition_models(session, model_dir, recognition, options, telemetry)
+    };
     let mut transcript_file = options
         .transcript_file
         .as_deref()
@@ -526,12 +630,6 @@ fn run_live_session_inner(
         } else {
             (TranscriptStream::Unnumbered, TranscriptStream::Unnumbered)
         };
-    let cache_key = ModelCacheKey {
-        model_dir: model_dir.clone(),
-        recognition: recognition.clone(),
-        cuda: options.cuda,
-    };
-    let cached = model_cache.and_then(|cache| cache.take_matching(&cache_key));
     let cache_hit = cached.is_some();
     let (cached_models, mut base_detector) = match cached {
         Some((models, detector)) => (Some(models), detector),
@@ -557,6 +655,34 @@ fn run_live_session_inner(
             );
         }
     }
+    #[cfg(feature = "tinyasr-cpu")]
+    let cached_models = if remote.is_some()
+        && recognition.includes_words()
+        && options.engine == SpeechEngine::Tinyasr
+    {
+        // Keep PCM local. A remote stream only returns final results.
+        let vad = load_vad(model_dir)?;
+        base_detector = Some(endpoint::Detector::remote_vad(Arc::new(vad)));
+        telemetry::emit(telemetry, LiveTelemetryEvent::RemoteFinals);
+        None
+    } else if recognition.includes_words() && options.engine == SpeechEngine::Tinyasr {
+        let (models, model) = if let Some(guard) = &live_words {
+            (None, guard.tiny.as_ref().map(Arc::clone))
+        } else {
+            let models = match cached_models {
+                Some(models) => models,
+                None => load_local()?,
+            };
+            let model = models.session.tiny_model();
+            (Some(models), model)
+        };
+        base_detector = Some(endpoint::Detector::tiny(
+            model.ok_or_else(|| eyre::eyre!("TinyASR was not initialized"))?,
+        ));
+        models
+    } else {
+        cached_models
+    };
     if let Some(file) = &studio_transcript_file {
         telemetry::emit(
             telemetry,
@@ -573,7 +699,7 @@ fn run_live_session_inner(
     // stops capture while recognition drains saved windows.
     let result = TranscriptOutput::run(output, options.inactivity, cancellation, |output| {
         std::thread::scope(|vad_scope| {
-            let (detector_states, detector_loader) = if cache_hit {
+            let (detector_states, detector_loader) = if cache_hit || base_detector.is_some() {
                 if let Some(detector) = &base_detector {
                     telemetry::emit(
                         telemetry,
@@ -584,8 +710,17 @@ fn run_live_session_inner(
                     );
                     (
                         (0..capture_count)
-                            .map(|_| DetectorState::Ready(Some(Box::new(detector.new_stream()))))
-                            .collect(),
+                            .map(|_|{
+                               let stream=detector.new_stream();
+                               #[cfg(feature="tinyasr-cpu")]
+                               let stream={
+                                   let mut stream=stream;
+                                   if telemetry.is_some() && recognition.includes_words(){stream.enable_preview()?;}
+                                   stream
+                               };
+                               Ok(DetectorState::Ready(Some(Box::new(stream))))
+                            })
+                            .collect::<Result<Vec<_>>>()?,
                         None,
                     )
                 } else {
@@ -611,15 +746,15 @@ fn run_live_session_inner(
                 cancellation,
                 captures,
                 || {
+                    if let Some(client) = remote {
+                        return Ok(LiveConsumerBackend::Remote(client));
+                    }
                     if let Some(scheduler) = shared_scheduler {
                         warm_up_shared_models(scheduler, model_dir, recognition, options, telemetry)?;
                         return Ok(LiveConsumerBackend::Shared(Arc::clone(scheduler)));
                     }
                     cached_models
-                        .map_or_else(
-                            || load_recognition_models(model_dir, recognition, options, telemetry),
-                            Ok,
-                        )
+                        .map_or_else(&mut load_local, Ok)
                         .map(LiveConsumerBackend::Local)
                 },
                 |backend, window, queue| {
@@ -703,24 +838,24 @@ fn run_live_session_inner(
                             }
                         }
                         if recognition.includes_words() {
-                            let report = run_whisper_transcription_on_backend(
+                            let report = run_word_transcription_on_backend(
                                 backend,
                                 store,
                                 id,
                                 model_dir,
-                                options.cuda,
+                                options,
                                 telemetry,
                                 &mut whisper_ms,
                             )?;
-                            for chunk in report.chunks {
-                                let text = chunk.text.trim();
+                            for (start_us, text) in report {
+                                let text = text.trim();
                                 if options.inactivity.is_none() || !text.is_empty() {
                                     emit(
                                         EmitKind::Words,
                                         word_stream,
                                         text,
                                         TimeDelta::microseconds(i64::try_from(
-                                            chunk.source_range.start_us,
+                                            start_us,
                                         )?),
                                     )?;
                                 }
@@ -871,7 +1006,7 @@ fn run_live_session_inner(
         .wrap_err("live transcription stopped; failed or unprocessed windows remain available through recording list")
     });
     if let (Some(cache), Some(models)) = (model_cache, returned_models) {
-        let detector = if cache_hit {
+        let detector = if cache_hit || base_detector.is_some() {
             base_detector.take()
         } else {
             loaded_detector
@@ -883,8 +1018,22 @@ fn run_live_session_inner(
     {
         journal.finish_or_warn();
     }
+    drop(live_words);
     telemetry::emit(telemetry, LiveTelemetryEvent::SessionStopped);
     result
+}
+
+impl LiveTranscriptionOptions {
+    fn word_options(&self, model_dir: &WhisperModelDir) -> TranscriptionOptions {
+        TranscriptionOptions {
+            engine: self.engine,
+            cuda: self.cuda,
+            model_dir: model_dir.to_path_buf(),
+            max_decode_tokens: 448,
+            chunk_duration_us: None,
+            profile: AudioProfile::Original,
+        }
+    }
 }
 
 fn warm_up_shared_models(
@@ -907,19 +1056,13 @@ fn warm_up_shared_models(
         )?;
     }
     if recognition.includes_words() {
-        let whisper_options = TranscriptionOptions {
-            cuda: options.cuda,
-            model_dir: model_dir.to_path_buf(),
-            max_decode_tokens: 448,
-            chunk_duration_us: None,
-            profile: AudioProfile::Original,
-        };
+        let word_options = options.word_options(model_dir);
         run_shared_model_warmup(
             scheduler,
             ModelComponent::Whisper,
-            "Studio Whisper warm-up",
+            "Studio word engine warm-up",
             telemetry,
-            move |model_host, progress| model_host.warm_up_whisper(&whisper_options, progress),
+            move |model_host, progress| model_host.warm_up_words(&word_options, progress),
         )?;
     }
     Ok(())
@@ -1002,6 +1145,7 @@ fn run_phone_recognition_on_backend(
 ) -> Result<Option<Vec<PhoneChunk>>> {
     let started = Instant::now();
     let chunks = match backend {
+        LiveConsumerBackend::Remote(client) => client.phones(id)?,
         LiveConsumerBackend::Local(models) => {
             let Some(model) = &models.phone_model else {
                 return Ok(None);
@@ -1050,15 +1194,15 @@ fn run_phone_recognition_on_backend(
     Ok(Some(chunks))
 }
 
-fn run_whisper_transcription_on_backend(
+fn run_word_transcription_on_backend(
     backend: &mut LiveConsumerBackend,
     store: &RecordingStore,
     id: RecordingId,
     model_dir: &WhisperModelDir,
-    cuda: CudaWhisperOptions,
+    options: &LiveTranscriptionOptions,
     telemetry: Option<&LiveTelemetrySink>,
     whisper_ms: &mut Option<u64>,
-) -> Result<crate::workflow::TranscriptionReport> {
+) -> Result<Vec<(u64, String)>> {
     telemetry::emit(
         telemetry,
         LiveTelemetryEvent::ModelStage {
@@ -1067,18 +1211,22 @@ fn run_whisper_transcription_on_backend(
         },
     );
     let started = Instant::now();
-    let whisper_options = TranscriptionOptions {
-        cuda,
-        model_dir: model_dir.to_path_buf(),
-        max_decode_tokens: 448,
-        chunk_duration_us: None,
-        profile: AudioProfile::Original,
+    let word_options = options.word_options(model_dir);
+    let chunks = |report: crate::workflow::TranscriptionReport| {
+        report
+            .chunks
+            .into_iter()
+            .map(|c| (c.source_range.start_us, c.text))
+            .collect::<Vec<_>>()
     };
     let report = match backend {
+        LiveConsumerBackend::Remote(client) => client.words(id)?,
         LiveConsumerBackend::Local(models) => {
-            models
-                .session
-                .transcribe(store, id, whisper_options, None, None)?
+            chunks(
+                models
+                    .session
+                    .transcribe(store, id, word_options, None, None)?,
+            )
         }
         LiveConsumerBackend::Shared(scheduler) => {
             let store_owned = RecordingStore::new(store.root());
@@ -1088,12 +1236,14 @@ fn run_whisper_transcription_on_backend(
                 "Studio live",
                 CancellationToken::new(),
                 move |model_host, scope| {
-                    model_host.transcribe_whisper(&store_owned, id, whisper_options, false, scope)
+                    model_host.transcribe_words(&store_owned, id, word_options, false, scope)
                 },
             )?;
-            reply_rx
-                .recv()
-                .map_err(|_disconnected| eyre::eyre!("daemon inference scheduler stopped"))??
+            chunks(
+                reply_rx
+                    .recv()
+                    .map_err(|_disconnected| eyre::eyre!("daemon inference scheduler stopped"))??,
+            )
         }
     };
     *whisper_ms = Some(elapsed_millis(started.elapsed()));
@@ -1108,33 +1258,22 @@ fn run_whisper_transcription_on_backend(
 }
 
 fn load_recognition_models(
+    mut session: TranscriptionSession,
     model_dir: &WhisperModelDir,
     recognition: &Recognition,
     options: &LiveTranscriptionOptions,
     telemetry: Option<&LiveTelemetrySink>,
 ) -> Result<LoadedModels> {
-    let mut session = TranscriptionSession::default();
     if recognition.includes_words() && recognition.includes_phonemes() {
-        let mut whisper_result = None;
-        let mut phone_result = None;
-        std::thread::scope(|scope| {
-            let whisper_thread = scope.spawn(|| {
-                let mut whisper_session = TranscriptionSession::default();
-                let outcome =
-                    load_whisper_model(&mut whisper_session, model_dir, options, telemetry);
-                outcome.map(|()| whisper_session)
-            });
-            phone_result = Some(load_phone_worker(recognition.phone_model_dir(), telemetry));
-            whisper_result = Some(
-                whisper_thread
-                    .join()
-                    .map_err(|_panic| eyre::eyre!("Whisper model loader thread panicked"))
-                    .flatten(),
-            );
-        });
-        let phone_model = phone_result.transpose()?.flatten();
-        session = whisper_result
-            .ok_or_else(|| eyre::eyre!("Whisper model loader returned no result"))??;
+        let phone_model = std::thread::scope(|scope| -> Result<_> {
+            let words =
+                scope.spawn(|| load_word_model(&mut session, model_dir, options, telemetry));
+            let phones = load_phone_worker(recognition.phone_model_dir(), telemetry);
+            words
+                .join()
+                .map_err(|_panic| eyre::eyre!("Word model loader thread panicked"))??;
+            phones
+        })?;
         return Ok(LoadedModels {
             session,
             phone_model,
@@ -1142,7 +1281,7 @@ fn load_recognition_models(
     }
     let phone_model = load_phone_worker(recognition.phone_model_dir(), telemetry)?;
     if recognition.includes_words() {
-        load_whisper_model(&mut session, model_dir, options, telemetry)?;
+        load_word_model(&mut session, model_dir, options, telemetry)?;
     }
     Ok(LoadedModels {
         session,
@@ -1150,7 +1289,7 @@ fn load_recognition_models(
     })
 }
 
-fn load_whisper_model(
+fn load_word_model(
     session: &mut TranscriptionSession,
     model_dir: &WhisperModelDir,
     options: &LiveTranscriptionOptions,
@@ -1163,13 +1302,7 @@ fn load_whisper_model(
             stage: ModelLoadStage::Loading(ModelLoadProgress::from_fraction(0.0, "starting")),
         },
     );
-    let whisper_options = TranscriptionOptions {
-        cuda: options.cuda,
-        model_dir: model_dir.to_path_buf(),
-        max_decode_tokens: 448,
-        chunk_duration_us: None,
-        profile: AudioProfile::Original,
-    };
+    let word_options = options.word_options(model_dir);
     let progress_callback = telemetry.cloned().map(|sink| {
         Arc::new(move |step: teamy_whisper_native::LoadProgress| {
             LiveTelemetryEvent::ModelStage {
@@ -1182,7 +1315,7 @@ fn load_whisper_model(
             .send(Some(&sink));
         }) as LoadProgressCallback
     });
-    match session.warm_up_with_progress(&whisper_options, progress_callback) {
+    match session.warm_up_with_progress(&word_options, progress_callback) {
         Ok(elapsed) => {
             telemetry::emit(
                 telemetry,
@@ -1691,6 +1824,19 @@ impl WindowRecorder<'_> {
         self.push_ready(samples, rate, packet_at)
     }
 
+    fn detect_endpoint(&mut self, sample: f32, rate: u32) -> Result<bool> {
+        let Some(detector) = self.detector.ready_mut() else {
+            return Ok(false);
+        };
+        let endpoint = detector.push(sample, rate)?;
+        if let Some(probability) = detector.last_probability()
+            && let Some(vad_level) = &self.vad_level
+        {
+            vad_level.update(probability);
+        }
+        Ok(endpoint)
+    }
+
     fn push_ready(&mut self, samples: &[f32], rate: u32, packet_at: DateTime<Utc>) -> Result<()> {
         let size = usize::try_from(u64::from(rate) * self.options.chunk_ms.get() / 1000)?;
         ensure!(size > 0, "audio window is empty");
@@ -1708,24 +1854,16 @@ impl WindowRecorder<'_> {
             } else {
                 self.pre_roll.clear();
             }
+            if let Some(detector) = self.detector.ready_mut() {
+                detector.reset_stream();
+            }
         }
         self.next_packet_at = Some(packet_sample_time(packet_at, samples.len(), rate)?);
         let pre_roll_cap = usize::try_from(u64::from(rate) * PRE_ROLL_MILLISECONDS / 1000)
             .unwrap_or(0)
             .min(size);
         for (index, &sample) in samples.iter().enumerate() {
-            let endpoint = match self.detector.ready_mut() {
-                Some(detector) => {
-                    let endpoint = detector.push(sample, rate)?;
-                    if let Some(probability) = detector.last_probability()
-                        && let Some(vad_level) = &self.vad_level
-                    {
-                        vad_level.update(probability);
-                    }
-                    endpoint
-                }
-                None => false,
-            };
+            let endpoint = self.detect_endpoint(sample, rate)?;
             if !self.persist_windows {
                 continue;
             }
@@ -1736,6 +1874,11 @@ impl WindowRecorder<'_> {
                 self.samples.push(sample);
                 if endpoint || self.samples.len() == size {
                     self.finish_ready()?;
+                } else if let Some(detector) = self.detector.ready_mut()
+                    && detector.is_stale_noise_blip()
+                {
+                    // Keep the requested raw audio. Only the preview and endpoint reset.
+                    detector.boundary();
                 }
                 continue;
             }
@@ -1792,7 +1935,25 @@ impl WindowRecorder<'_> {
             self.seen_flush_epoch = target_epoch;
             signal.ack_recorder(target_epoch);
         }
+        self.emit_preview();
         Ok(())
+    }
+
+    fn emit_preview(&self) {
+        #[cfg(feature = "tinyasr-cpu")]
+        if let Some(text) = self
+            .detector
+            .ready_ref()
+            .and_then(endpoint::Detector::take_preview)
+        {
+            telemetry::emit(
+                self.options.telemetry.as_ref(),
+                LiveTelemetryEvent::WordPreview {
+                    source: self.source,
+                    text,
+                },
+            );
+        }
     }
 
     fn run_switchable_playback(
@@ -1841,6 +2002,7 @@ impl WindowRecorder<'_> {
             if let Some(detector) = self.detector.ready_mut() {
                 detector.reset_stream();
             }
+            self.emit_preview();
             self.rate = None;
             self.next_packet_at = None;
             let failure = result.err().or_else(|| finish_result.err());
@@ -1877,8 +2039,13 @@ impl WindowRecorder<'_> {
     }
 
     fn finish(&mut self) -> Result<()> {
-        let _ = self.poll_detector(true)?;
-        self.finish_ready()
+        let outcome = self.poll_detector(true).and_then(|_| self.finish_ready());
+        // A stopped source may never get another capture callback to deliver the reset.
+        if let Some(detector) = self.detector.ready_mut() {
+            detector.boundary();
+        }
+        self.emit_preview();
+        outcome
     }
 
     fn finish_ready(&mut self) -> Result<()> {
@@ -2056,6 +2223,7 @@ mod tests {
 
     fn pipeline_options(keep_recording: bool) -> LiveTranscriptionOptions {
         LiveTranscriptionOptions {
+            engine: SpeechEngine::Whisper,
             cuda: CudaWhisperOptions::default(),
             chunk_ms: MicrophoneChunkMilliseconds::try_from(500).unwrap(),
             keep_recording,
@@ -2079,6 +2247,7 @@ mod tests {
 
     fn cache_key(name: &str) -> ModelCacheKey {
         ModelCacheKey {
+            engine: SpeechEngine::Whisper,
             model_dir: WhisperModelDir::from(PathBuf::from(name)),
             recognition: Recognition::Words,
             cuda: CudaWhisperOptions::default(),
@@ -2625,7 +2794,7 @@ mod tests {
         let journal = fixture.0.join("combined.jsonl");
         let mut output = Vec::new();
         CancellationToken::new().with_scope(|cancellation| {
-            transcribe(
+            run_live_session(
                 &store,
                 &model,
                 &Recognition::WordsAndPhonemes(phone_model),
@@ -2696,7 +2865,7 @@ mod tests {
             sent: false,
         };
         CancellationToken::new().with_scope(|cancellation| {
-            transcribe(
+            run_live_session(
                 &store,
                 &model,
                 &Recognition::Words,
@@ -2772,7 +2941,7 @@ mod tests {
             sent: false,
         };
         CancellationToken::new().with_scope(|cancellation| {
-            transcribe(
+            run_live_session(
                 &store,
                 &vad,
                 &Recognition::Phonemes(model),
@@ -2876,6 +3045,7 @@ mod tests {
                 &mut output,
                 Some(&local_cache),
                 Some(&scheduler),
+                None,
             )
         })?;
         stopper.join().expect("stopper thread joined");

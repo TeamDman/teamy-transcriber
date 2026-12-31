@@ -2,6 +2,7 @@ use super::mic_session_kind::MicSessionKind;
 use super::studio_capture_region::StudioCaptureRegion;
 use super::studio_window_reply::StudioWindowReply;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
+use crate::cli::recording::transcribe::RecordingTranscribeArgs;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::ui_egui::nav::PageKind;
 use facet::Facet;
@@ -40,6 +41,30 @@ pub enum DaemonRequest {
         minutes: u32,
     },
     UnloadIdleModels,
+    #[cfg(feature = "tinyasr-cpu")]
+    CompareSpeech {
+        model_dir: std::path::PathBuf,
+        audio: std::path::PathBuf,
+        glossary: Option<String>,
+    },
+    /// Reserve the model for this connection without requesting capture.
+    OpenWindowStream {
+        engine: Option<crate::speech::SpeechEngine>,
+        model_dir: Option<String>,
+        phone_model_dir: Option<String>,
+        cuda: Option<super::WindowCuda>,
+    },
+    /// Release the connection's lease before acknowledging session exit.
+    CloseWindowStream,
+    WindowWords {
+        recording_id: crate::domain::RecordingId,
+    },
+    WindowPhonemes {
+        recording_id: crate::domain::RecordingId,
+    },
+    TranscribeRecording {
+        args: RecordingTranscribeArgs,
+    },
     TranscribeFiles {
         args: TranscribeArgs,
         allow_batch_sidecars: bool,
@@ -49,6 +74,8 @@ pub enum DaemonRequest {
         mode: LiveTranscribeMode,
         duration_ms: Option<u64>,
         chunk_duration_ms: u64,
+        #[facet(default)]
+        engine: Option<crate::speech::SpeechEngine>,
         model_dir: Option<String>,
         phone_model_dir: Option<String>,
         inactivity_ms: Option<u64>,

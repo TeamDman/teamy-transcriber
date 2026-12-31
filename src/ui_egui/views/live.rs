@@ -120,7 +120,14 @@ enum DocumentAction {
     Delete(TranscriptDocumentId),
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent session indicators are copied under one lock before rendering"
+)]
 struct LiveSnapshot {
+    remote_finals: bool,
+    word_previews: [String; 2],
+    engine: crate::speech::SpeechEngine,
     session: SessionStatus,
     whisper: ModelStatus,
     phone: ModelStatus,
@@ -185,6 +192,9 @@ pub fn show(
         };
         LiveSnapshot {
             session: data.session,
+            remote_finals: data.remote_finals,
+            word_previews: data.word_previews.clone(),
+            engine: data.word_engine,
             whisper: data.whisper.clone(),
             phone: data.phone.clone(),
             vad: data.vad.clone(),
@@ -222,6 +232,25 @@ pub fn show(
         ui.add_space(4.0);
     }
     show_waveform_section(ui, &snapshot, state.show_vad);
+    if snapshot.is_viewing_active()
+        && snapshot.session == SessionStatus::Live
+        && !matches!(state.transcript.text_mode, TranscriptTextMode::IpaOnly)
+    {
+        if snapshot.remote_finals {
+            ui.label("Using a separate local model host. Each phrase appears after the pause.");
+        }
+        for (source, draft) in ["Mic", "Playback"].into_iter().zip(&snapshot.word_previews) {
+            if !draft.is_empty() {
+                ui.add(
+                    eframe::egui::Label::new(
+                        RichText::new(format!("{source} draft   {draft}")).italics(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text("Local draft. Only finalized speech goes into the transcript.");
+            }
+        }
+    }
     ui.add_space(8.0);
     ui.separator();
     ui.add_space(6.0);
@@ -269,11 +298,17 @@ fn collect_model_issues(
     if whisper_enabled {
         match &snapshot.whisper {
             ModelStatus::Failed(error) => {
-                issues.push((format!("Whisper failed: {error}"), error.clone()));
+                issues.push((
+                    format!("{} failed: {error}", snapshot.engine.label()),
+                    error.clone(),
+                ));
             }
-            ModelStatus::Unknown if diagnostics.whisper_model.is_err() => {
-                if let Err(error) = &diagnostics.whisper_model {
-                    issues.push(("Whisper model missing".to_owned(), error.clone()));
+            ModelStatus::Unknown if diagnostics.word_model.is_err() => {
+                if let Err(error) = &diagnostics.word_model {
+                    issues.push((
+                        format!("{} model missing", diagnostics.word_engine.label()),
+                        error.clone(),
+                    ));
                 }
             }
             _ => {}
@@ -651,7 +686,9 @@ fn show_transcript_toolbar(
             },
         );
         ui.separator();
-        ui.horizontal(|ui| {
+        // Reserve the full segment before choosing a row. A nested horizontal
+        // otherwise starts in the remaining space and overflows at 150% DPI.
+        fixed_slot(ui, 222.0, TOOLBAR_ROW_HEIGHT, slot_ltr(), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for mode in TranscriptTextMode::ALL {
                 let tooltip = match mode {
@@ -671,7 +708,8 @@ fn show_transcript_toolbar(
         ui.checkbox(&mut state.transcript.auto_scroll, "Auto-scroll");
         ui.checkbox(&mut state.show_vad, "VAD overlay")
             .on_hover_text("Show speech activity curve on the waveform");
-        ui.with_layout(slot_rtl(), |ui| {
+        let copy_width = ui.available_width().max(COPY_BUTTON_WIDTH);
+        fixed_slot(ui, copy_width, TOOLBAR_ROW_HEIGHT, slot_rtl(), |ui| {
             let copy_label = if just_copied { "Copied" } else { "Copy all" };
             let copy_fg = if just_copied {
                 colors.success
@@ -1219,7 +1257,8 @@ mod tests {
     #[test]
     fn model_issues_stay_quiet_when_models_are_healthy_and_report_failures() {
         let healthy_diag = DiagnosticsInfo {
-            whisper_model: Ok(PathBuf::from("whisper")),
+            word_engine: crate::speech::SpeechEngine::Whisper,
+            word_model: Ok(PathBuf::from("whisper")),
             phone_model: Ok(PathBuf::from("phone")),
             vad_present: true,
             cuda_label: "CUDA".to_owned(),
@@ -1227,6 +1266,9 @@ mod tests {
         let default_studio = StudioData::default();
         let snapshot = LiveSnapshot {
             session: SessionStatus::Live,
+            remote_finals: false,
+            word_previews: Default::default(),
+            engine: crate::speech::SpeechEngine::Whisper,
             whisper: ModelStatus::Ready { elapsed_ms: 1_000 },
             phone: ModelStatus::Ready { elapsed_ms: 1_200 },
             vad: ModelStatus::Ready { elapsed_ms: 20 },
@@ -1255,7 +1297,7 @@ mod tests {
         };
         let issues = collect_model_issues(&failed, &healthy_diag, StudioMode::WordsAndPhonemes);
         assert_eq!(issues.len(), 1);
-        assert!(issues[0].0.contains("Whisper failed"));
+        assert!(issues[0].0.contains("Whisper") && issues[0].0.contains("failed"));
     }
 
     #[test]
@@ -1331,13 +1373,25 @@ mod tests {
         dot_ready: bool,
         events: Vec<eframe::egui::Event>,
     ) -> LiveTestFrame {
+        run_live_test_frame_at_width(ctx, studio, state, dot_ready, events, 1100.0)
+    }
+
+    fn run_live_test_frame_at_width(
+        ctx: &eframe::egui::Context,
+        studio: &Arc<Mutex<StudioData>>,
+        state: &mut LiveViewState,
+        dot_ready: bool,
+        events: Vec<eframe::egui::Event>,
+        width: f32,
+    ) -> LiveTestFrame {
         use eframe::egui::Pos2;
         use eframe::egui::RawInput;
         use eframe::egui::Rect;
         use eframe::egui::Shape;
 
         let diagnostics = DiagnosticsInfo {
-            whisper_model: Ok(PathBuf::default()),
+            word_engine: crate::speech::SpeechEngine::Whisper,
+            word_model: Ok(PathBuf::default()),
             phone_model: Ok(PathBuf::default()),
             vad_present: true,
             cuda_label: String::new(),
@@ -1345,7 +1399,7 @@ mod tests {
         let mut action = None;
         let mut output = ctx.run_ui(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 680.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 680.0))),
                 events,
                 ..Default::default()
             },
@@ -1546,6 +1600,25 @@ mod tests {
             PointerButton::Primary,
         );
         assert_eq!(clicked.action, Some(LiveViewAction::ReplayUnsentToDot));
+    }
+
+    #[test]
+    fn narrow_live_toolbar_keeps_the_whole_mode_switch_and_copy_label_visible() {
+        for width in [590.0, 634.0, 690.0, 805.0, 1100.0] {
+            let ctx = eframe::egui::Context::default();
+            StudioTheme::apply_visuals(&ctx);
+            let studio = Arc::new(Mutex::new(StudioData::default()));
+            let mut state = LiveViewState::default();
+            let frame =
+                run_live_test_frame_at_width(&ctx, &studio, &mut state, false, vec![], width);
+            for name in ["Words", "Words + IPA", "IPA only", "Copy all"] {
+                let rect = frame.find_rect(name);
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= width,
+                    "{name} {rect:?} at {width}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -138,6 +138,13 @@ pub enum ModelLoadStage {
 /// One observable event from a live capture/transcription session.
 #[derive(Clone, Debug)]
 pub enum LiveTelemetryEvent {
+    /// Finalization only. Endpoints run here and ASR stays with the model owner.
+    RemoteFinals,
+    /// Local replaceable hypothesis only. Never emitted as a transcript or shared session event.
+    WordPreview {
+        source: LiveAudioSource,
+        text: String,
+    },
     DeviceConnected {
         source: LiveAudioSource,
         device_name: String,

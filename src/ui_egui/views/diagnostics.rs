@@ -69,19 +69,19 @@ pub fn show(
             );
         });
         ui.collapsing(RichText::new("Models").strong(), |ui| {
-            model_row(ui, "Whisper", &diagnostics.whisper_model);
+            model_row(ui, diagnostics.word_engine.label(), &diagnostics.word_model);
             model_row(ui, "Phone", &diagnostics.phone_model);
             ui.label(format!(
                 "Silero VAD: {}",
                 if diagnostics.vad_present {
                     "present"
                 } else {
-                    "not found in the Whisper model directory"
+                    "missing from the selected word package"
                 }
             ));
             if let Ok(data) = studio.lock() {
                 for (component, name) in [
-                    (ModelComponent::Whisper, "Whisper"),
+                    (ModelComponent::Whisper, data.word_engine.label()),
                     (ModelComponent::Phone, "PhoneticXeus"),
                     (ModelComponent::Vad, "Silero VAD"),
                 ] {
@@ -209,8 +209,9 @@ pub fn diagnostic_summary(
     let _ = writeln!(summary, "Runtime: {}", diagnostics.cuda_label);
     let _ = writeln!(
         summary,
-        "Whisper model: {}",
-        path_text(&diagnostics.whisper_model)
+        "Word model ({}): {}",
+        diagnostics.word_engine.label(),
+        path_text(&diagnostics.word_model)
     );
     let _ = writeln!(
         summary,
@@ -292,7 +293,8 @@ mod tests {
             error: None,
         };
         let diagnostics = DiagnosticsInfo {
-            whisper_model: Ok(std::path::PathBuf::from("models/whisper")),
+            word_engine: crate::speech::SpeechEngine::Whisper,
+            word_model: Ok(std::path::PathBuf::from("models/whisper")),
             phone_model: Err("missing".to_owned()),
             vad_present: true,
             cuda_label: "CUDA device 0".to_owned(),

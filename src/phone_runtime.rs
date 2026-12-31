@@ -6,8 +6,8 @@ use std::path::Path;
 use teamy_cancellation::CancellationScope;
 use teamy_whisper_native::phones::PhoneModel;
 
-#[derive(Debug, Facet)]
-pub(crate) struct PhoneChunk {
+#[derive(Clone, Debug, Eq, PartialEq, Facet)]
+pub struct PhoneChunk {
     pub start_ms: u64,
     pub duration_ms: u64,
     pub phones: Vec<String>,

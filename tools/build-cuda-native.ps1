@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$CudaRoot = $env:CUDA_PATH,
+    [switch]$TinyAsr,
     [ValidateSet('Standalone', 'Dot')][string]$BuildProfile = 'Standalone'
 )
 
@@ -17,6 +18,7 @@ Push-Location $repo
 try {
     $env:CUDA_PATH = $cuda
     $features = if ($BuildProfile -eq 'Dot') { @('--features', 'dot') } else { @() }
+    if ($TinyAsr) { $features = @($features | Where-Object { $_ }) + @('--features', 'tinyasr-cpu') }
     & cargo build --release --locked @features
     if ($LASTEXITCODE -ne 0) { throw 'Native release build failed.' }
     $metadata = & cargo metadata --locked --no-deps --format-version 1 @features | ConvertFrom-Json

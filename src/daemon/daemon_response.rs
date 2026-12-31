@@ -4,6 +4,7 @@ use super::session_event::SessionEvent;
 use super::studio_window_command::StudioWindowCommand;
 use super::studio_window_reply::StudioWindowReply;
 use super::window_close_decision::WindowCloseDecision;
+use crate::cli::recording::transcribe::RecordingTranscribeReport;
 use crate::cli::transcribe::TranscribeOutput;
 use facet::Facet;
 
@@ -37,6 +38,17 @@ pub enum DaemonResponse {
     },
     WindowClosePolicy {
         decision: WindowCloseDecision,
+    },
+    #[cfg(feature = "tinyasr-cpu")]
+    SpeechComparison {
+        report: Box<crate::speech::Comparison>,
+    },
+    WindowPhonemes {
+        recording_id: crate::domain::RecordingId,
+        chunks: Vec<crate::phone_runtime::PhoneChunk>,
+    },
+    RecordingResult {
+        report: Box<RecordingTranscribeReport>,
     },
     TranscribeResult {
         output: TranscribeOutput,

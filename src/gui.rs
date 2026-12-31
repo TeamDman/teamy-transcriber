@@ -224,6 +224,7 @@ impl GuiApplication {
         );
         state.global_hotkey_enabled = preferences.global_hotkey_enabled.unwrap_or(true);
         state.set_recording(current_recording.as_ref(), &store);
+        let transcription_session = Arc::new(Mutex::new(TranscriptionSession::for_home(&app_home)));
         let mut application = Self {
             window: None,
             window_attributes: Window::default_attributes()
@@ -241,7 +242,7 @@ impl GuiApplication {
             stop_recording: None,
             operation_cancel: None,
             cuda,
-            transcription_session: Arc::default(),
+            transcription_session,
             close_requested: false,
             redraw_pending: false,
             last_animation: Instant::now(),
@@ -1076,6 +1077,7 @@ impl GuiApplication {
                             &store,
                             recording_id,
                             TranscriptionOptions {
+                                engine: crate::speech::SpeechEngine::Whisper,
                                 cuda,
                                 model_dir,
                                 max_decode_tokens: DEFAULT_MAX_DECODE_TOKENS,

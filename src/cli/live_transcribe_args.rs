@@ -1,5 +1,4 @@
 use crate::capture::LiveAudioSource;
-use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
 use crate::cli::output::CliOutput;
 use crate::cli::positive_milliseconds::PositiveMilliseconds;
@@ -13,12 +12,13 @@ use crate::live_microphone::Recognition;
 use crate::live_microphone::transcribe;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
 use crate::native_whisper::cuda::CudaWhisperOptions;
-use crate::native_whisper::selection::validate_prepared;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
+use crate::speech::Profile;
+use crate::speech::SpeechEngine;
 use crate::storage::RecordingStore;
 use crate::ui_egui::studio_settings::StudioSettings;
 use crate::ui_egui::transcript_directory::TranscriptDirectory;
@@ -39,7 +39,10 @@ pub(crate) struct LiveTranscribeArgs {
     /// Maximum audio window in milliseconds; VAD submits pauses sooner (500..30000; default 5000).
     #[facet(args::named)]
     chunk_duration_ms: Option<MicrophoneChunkMilliseconds>,
-    /// Whisper package; in phone mode this supplies only the VAD weights.
+    /// Override the saved word engine (whisper or tinyasr) for this session.
+    #[facet(args::named)]
+    engine: Option<SpeechEngine>,
+    /// Word model folder. Without --engine this retains the original Whisper override.
     #[facet(args::named)]
     model_dir: Option<String>,
     /// Output mode: words (default), phonemes, or words-and-phonemes.
@@ -70,6 +73,20 @@ pub(crate) struct LiveTranscribeArgs {
 }
 
 impl LiveTranscribeArgs {
+    fn resolve_models(
+        &self,
+        home: &AppHome,
+        cache: &CacheHome,
+        recognition: &Recognition,
+    ) -> Result<(SpeechEngine, WhisperModelDir, CudaWhisperOptions)> {
+        if recognition.includes_words() {
+            Profile::live_words(home, cache, self.engine, self.model_dir.as_deref())
+        } else {
+            let dir = Profile::optional_vad(home, cache, self.model_dir.as_deref())?;
+            Ok((SpeechEngine::Whisper, dir, CudaWhisperOptions::default()))
+        }
+    }
+
     pub(crate) fn invoke<const N: usize>(
         self,
         app_home: &AppHome,
@@ -120,6 +137,9 @@ impl LiveTranscribeArgs {
         session_label: &str,
     ) -> Result<CliOutput> {
         let recognition = self.resolve_recognition(app_home)?;
+        if self.engine.is_some() && !recognition.includes_words() {
+            bail!("--engine requires words or words-and-phonemes");
+        }
         let inactivity = self
             .inactivity_ms
             .map(PositiveMilliseconds::duration)
@@ -150,13 +170,7 @@ impl LiveTranscribeArgs {
             tracing::info!("Daemon microphone session stopped cleanly.");
             return Ok(CliOutput::none(elapsed_duration_warn_threshold));
         }
-        let model = self.model_dir.as_ref().map_or_else(
-            || WhisperModelDir::resolve(app_home, cache_home),
-            |path| Ok(WhisperModelDir::from(PathBuf::from(path))),
-        )?;
-        if recognition.includes_words() {
-            validate_prepared(&model)?;
-        }
+        let (engine, model, cuda) = self.resolve_models(app_home, cache_home, &recognition)?;
         let store = RecordingStore::new(app_home.as_ref());
         let source_names = match devices.as_slice() {
             [(source, _)] => source.name(),
@@ -183,16 +197,26 @@ impl LiveTranscribeArgs {
             .into_iter()
             .map(|(source, id)| CaptureInput::device(source, id, duration))
             .collect();
+        let remote = if self.no_daemon {
+            None
+        } else {
+            crate::daemon::WindowClient::connect(
+                app_home,
+                Some(cache_home),
+                engine,
+                &model,
+                &recognition,
+                cuda,
+                cancellation,
+            )?
+        };
         transcribe(
             &store,
             &model,
             &recognition,
             &LiveTranscriptionOptions {
-                cuda: if recognition.includes_words() {
-                    resolve_cuda_whisper_options()?
-                } else {
-                    CudaWhisperOptions::default()
-                },
+                engine,
+                cuda,
                 chunk_ms,
                 keep_recording: self.keep_recording,
                 inactivity,
@@ -206,6 +230,7 @@ impl LiveTranscribeArgs {
             cancellation,
             captures,
             output,
+            remote,
         )?;
         tracing::info!("Capture stopped; all queued transcription drained.");
         Ok(CliOutput::none(elapsed_duration_warn_threshold))
@@ -252,12 +277,25 @@ impl LiveTranscribeArgs {
             mode: self.mode,
             duration_ms: self.duration_ms.map(PositiveMilliseconds::get),
             chunk_duration_ms,
-            model_dir: self.model_dir.clone(),
-            phone_model_dir: self.phone_model_dir.clone(),
+            engine: self.engine,
+            model_dir: self
+                .model_dir
+                .as_deref()
+                .map(DaemonClient::caller_path)
+                .transpose()?,
+            phone_model_dir: self
+                .phone_model_dir
+                .as_deref()
+                .map(DaemonClient::caller_path)
+                .transpose()?,
             inactivity_ms: inactivity
                 .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
             keep_recording: self.keep_recording,
-            transcript_file: self.transcript_file.clone(),
+            transcript_file: self
+                .transcript_file
+                .as_deref()
+                .map(DaemonClient::caller_path)
+                .transpose()?,
             save: self.save,
             label: session_label.to_owned(),
             kind: session_kind,

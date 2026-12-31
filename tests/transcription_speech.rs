@@ -173,6 +173,7 @@ fn exercise_silent_workflow(root: &Path, model: &Path, wav: &Path) -> Result<()>
     let id = create_recording(&store, AssetKind::AudioFile, wav)?;
     prepare_recording(&store, id)?;
     let options = TranscriptionOptions {
+        engine: teamy_transcriber::speech::SpeechEngine::Whisper,
         cuda: CudaWhisperOptions::default(),
         model_dir: model.into(),
         max_decode_tokens: 448,

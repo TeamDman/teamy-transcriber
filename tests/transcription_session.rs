@@ -48,6 +48,7 @@ fn exercise_session(model: &Path, wav: &Path, root: &Path) -> Result<()> {
         "supply a speech WAV between two and thirty seconds long"
     );
     let options = TranscriptionOptions {
+        engine: teamy_transcriber::speech::SpeechEngine::Whisper,
         cuda: CudaWhisperOptions::default(),
         model_dir: staged.clone(),
         max_decode_tokens: 448,

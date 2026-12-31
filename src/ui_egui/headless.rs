@@ -134,7 +134,8 @@ impl Viewport {
                 ..Default::default()
             },
             diagnostics: DiagnosticsInfo {
-                whisper_model: Ok(PathBuf::default()),
+                word_engine: crate::speech::SpeechEngine::Whisper,
+                word_model: Ok(PathBuf::default()),
                 phone_model: Ok(PathBuf::default()),
                 vad_present: true,
                 cuda_label: String::new(),

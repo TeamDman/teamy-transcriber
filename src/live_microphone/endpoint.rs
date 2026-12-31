@@ -2,13 +2,30 @@
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
 use crate::native_whisper::speech::load_with_progress as load_speech_model_with_progress;
 use crate::paths::WhisperModelDir;
+#[cfg(feature = "tinyasr-cpu")]
+use crate::speech::tiny::TinyModel;
 use eyre::Context;
 use eyre::Result;
 use teamy_whisper_native::vad::Silero;
 use teamy_whisper_native::vad::WINDOW;
 
-pub(super) struct Detector {
-    model: Silero,
+enum Engine {
+    Native(Box<Silero>),
+    #[cfg(feature = "tinyasr-cpu")]
+    RemoteVad {
+        model: std::sync::Arc<tinyasr::Vad>,
+        state: Box<tinyasr::VadState>,
+    },
+    #[cfg(feature = "tinyasr-cpu")]
+    Tiny {
+        model: std::sync::Arc<TinyModel>,
+        state: Box<tinyasr::VadState>,
+        preview: Option<crate::speech::Preview>,
+    },
+}
+
+pub(crate) struct Detector {
+    model: Engine,
     window: [f32; WINDOW],
     used: usize,
     phase: u32,
@@ -38,8 +55,9 @@ impl Endpoint {
         } else {
             self.silence = 0;
         }
-        // 96ms of confirmed speech followed by 320ms of quiet.
-        self.confirmed_speech >= 3 && self.silence >= 10
+        // Short speech can be the tail of a word split at a maximum window.
+        // Allow more time for it to continue, but never discard confirmed audio.
+        self.has_speech() && self.silence >= if self.confirmed_speech >= 3 { 10 } else { 15 }
     }
 
     const fn should_buffer(&self) -> bool {
@@ -50,9 +68,9 @@ impl Endpoint {
         self.confirmed_speech > 0
     }
 
-    /// Brief sub-96ms acoustic blip followed by 480ms of quiet.
+    /// Only unconfirmed activity may be discarded after 480ms of quiet.
     const fn is_stale_noise_blip(&self) -> bool {
-        self.soft_speech > 0 && self.confirmed_speech < 3 && self.silence >= 15
+        self.soft_speech > 0 && !self.has_speech() && self.silence >= 15
     }
 }
 
@@ -73,14 +91,53 @@ impl Detector {
         }
         let (model, _) = load_speech_model_with_progress(&path, on_progress)
             .wrap_err("loading live audio VAD")?;
-        Ok(Some(Self::new(model)))
+        Ok(Some(Self::new(Engine::Native(Box::new(model)))))
     }
 
     pub(super) fn new_stream(&self) -> Self {
-        Self::new(self.model.new_stream())
+        match &self.model {
+            Engine::Native(model) => Self::new(Engine::Native(Box::new(model.new_stream()))),
+            #[cfg(feature = "tinyasr-cpu")]
+            Engine::Tiny { model, .. } => Self::tiny(std::sync::Arc::clone(model)),
+            #[cfg(feature = "tinyasr-cpu")]
+            Engine::RemoteVad { model, .. } => Self::remote_vad(std::sync::Arc::clone(model)),
+        }
     }
 
-    fn new(model: Silero) -> Self {
+    #[cfg(feature = "tinyasr-cpu")]
+    pub(super) fn remote_vad(model: std::sync::Arc<tinyasr::Vad>) -> Self {
+        Self::new(Engine::RemoteVad {
+            model,
+            state: Box::new(tinyasr::VadState::new()),
+        })
+    }
+
+    #[cfg(feature = "tinyasr-cpu")]
+    pub(crate) fn tiny(model: std::sync::Arc<TinyModel>) -> Self {
+        Self::new(Engine::Tiny {
+            model,
+            state: Box::new(tinyasr::VadState::new()),
+            preview: None,
+        })
+    }
+
+    #[cfg(feature = "tinyasr-cpu")]
+    pub(crate) fn enable_preview(&mut self) -> Result<()> {
+        if let Engine::Tiny { model, preview, .. } = &mut self.model {
+            *preview = Some(crate::speech::Preview::start(std::sync::Arc::clone(model))?);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tinyasr-cpu")]
+    pub(crate) fn take_preview(&self) -> Option<String> {
+        match &self.model {
+            Engine::Tiny { preview, .. } => preview.as_ref()?.take(),
+            Engine::Native(_) | Engine::RemoteVad { .. } => None,
+        }
+    }
+
+    fn new(model: Engine) -> Self {
         Self {
             model,
             window: [0.; WINDOW],
@@ -100,7 +157,7 @@ impl Detector {
         self.endpoint.should_buffer()
     }
 
-    pub(super) const fn has_speech(&self) -> bool {
+    pub(crate) const fn has_speech(&self) -> bool {
         self.endpoint.has_speech()
     }
 
@@ -108,7 +165,7 @@ impl Detector {
         self.endpoint.is_stale_noise_blip()
     }
 
-    pub(super) fn push(&mut self, sample: f32, rate: u32) -> Result<bool> {
+    pub(crate) fn push(&mut self, sample: f32, rate: u32) -> Result<bool> {
         let model = &mut self.model;
         let last_probability = &mut self.last_probability;
         let endpoint = &mut self.endpoint;
@@ -120,16 +177,40 @@ impl Detector {
             sample,
             rate,
             |window| {
-                let probability = model
-                    .step(window)
-                    .map_err(|error| eyre::eyre!(error.to_string()))?;
+                let probability = match model {
+                    Engine::Native(native) => native
+                        .step(window)
+                        .map_err(|error| eyre::eyre!(error.to_string()))?,
+                    #[cfg(feature = "tinyasr-cpu")]
+                    Engine::RemoteVad { model, state } => model.chunk(state, window),
+                    #[cfg(feature = "tinyasr-cpu")]
+                    Engine::Tiny {
+                        model,
+                        state,
+                        preview,
+                    } => {
+                        let probability = model.models.silero().chunk(state, window);
+                        if let Some(worker) = preview {
+                            worker.push(window, endpoint.should_buffer() || probability >= 0.35);
+                        }
+                        probability
+                    }
+                };
                 *last_probability = Some(probability);
                 Ok(endpoint.step(probability))
             },
         )
     }
 
-    pub(super) fn boundary(&mut self) {
+    pub(crate) fn boundary(&mut self) {
+        #[cfg(feature = "tinyasr-cpu")]
+        if let Engine::Tiny {
+            preview: Some(preview),
+            ..
+        } = &mut self.model
+        {
+            preview.clear();
+        }
         self.endpoint = Endpoint::default();
     }
 
@@ -139,7 +220,11 @@ impl Detector {
         self.used = 0;
         self.phase = 0;
         self.sum = 0.0;
-        self.endpoint = Endpoint::default();
+        self.boundary();
+        #[cfg(feature = "tinyasr-cpu")]
+        if let Engine::Tiny { state, .. } | Engine::RemoteVad { state, .. } = &mut self.model {
+            **state = tinyasr::VadState::new();
+        }
         self.last_probability = None;
     }
 }
@@ -212,6 +297,20 @@ mod tests {
             assert!(!endpoint.step(0.1));
         }
         assert!(endpoint.step(0.1));
+    }
+
+    #[test]
+    fn confirmed_tail_after_a_hard_boundary_is_submitted_even_if_brief() {
+        for frames in 1..=2 {
+            let mut endpoint = Endpoint::default();
+            for _ in 0..frames {
+                assert!(!endpoint.step(0.5));
+            }
+            for quiet in 1..=15 {
+                assert_eq!(endpoint.step(0.0), quiet == 15);
+                assert!(!endpoint.is_stale_noise_blip());
+            }
+        }
     }
 
     #[test]

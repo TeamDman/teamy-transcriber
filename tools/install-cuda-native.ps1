@@ -5,6 +5,7 @@ param(
     [switch]$Stop,
     [switch]$Sign,
     [switch]$SignScripts,
+    [switch]$TinyAsr,
     [ValidateSet('Auto', 'Standalone', 'Dot')][string]$BuildProfile = 'Auto'
 )
 
@@ -31,7 +32,7 @@ function Resolve-CtmpPackager {
 # Inspect the packaged CTMP command tree without loading or executing an old
 # binary. PE resource entries are relative to the resource directory. Follow
 # RT_RCDATA / CTMP / neutral language, as in cloud_terrastodon_ctmp::Manifest.
-function Get-TranscriberPackageProfile([string]$Executable) {
+function Get-TranscriberPackageProfile([string]$Executable, [ref]$HasTinyAsr) {
     $stream = [IO.File]::OpenRead($Executable)
     try {
         $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
@@ -76,6 +77,10 @@ function Get-TranscriberPackageProfile([string]$Executable) {
         $command.name -cne 'teamy-transcriber' -or $command.children.name -cnotcontains 'gui') {
         throw 'Unrecognized Transcriber manifest.'
     }
+    if ($null -ne $HasTinyAsr) {
+        $models = $command.children | Where-Object { $_.name -ceq 'model' }
+        $HasTinyAsr.Value = $models.children.name -ccontains 'compare'
+    }
     if ($command.children.name -ccontains 'dot-bridge') { return 'Dot' }
     return 'Standalone'
 }
@@ -94,7 +99,9 @@ $executable = Join-Path $destination 'teamy-transcriber.exe'
 if ($BuildProfile -eq 'Auto') {
     if (Test-Path -LiteralPath $executable -PathType Leaf) {
         try {
-            $BuildProfile = Get-TranscriberPackageProfile $executable
+            $installedTiny = $false
+            $BuildProfile = Get-TranscriberPackageProfile $executable ([ref]$installedTiny)
+            if (!$PSBoundParameters.ContainsKey('TinyAsr')) { $TinyAsr = $installedTiny }
         } catch {
             throw "Could not identify the installed profile. Choose -BuildProfile Standalone or -BuildProfile Dot explicitly. $_"
         }
@@ -104,12 +111,14 @@ if ($BuildProfile -eq 'Auto') {
 }
 Write-Output "Transcriber build profile: $BuildProfile"
 $features = if ($BuildProfile -eq 'Dot') { @('--features', 'dot') } else { @() }
+if ($TinyAsr) { $features = @($features | Where-Object { $_ }) + @('--features', 'tinyasr-cpu') }
+Write-Output "TinyASR CPU support: $([bool]$TinyAsr)"
 if ([string]::IsNullOrWhiteSpace($CudaRoot)) { throw 'Set CUDA_PATH or pass -CudaRoot.' }
 $cuda = (Resolve-Path -LiteralPath $CudaRoot).Path
 
 # Build and resolve all dependencies before changing the installation. This
 # script never changes PATH, downloads weights, or registers a background app.
-& (Join-Path $PSScriptRoot 'build-cuda-native.ps1') -CudaRoot $cuda -BuildProfile $BuildProfile
+& (Join-Path $PSScriptRoot 'build-cuda-native.ps1') -CudaRoot $cuda -BuildProfile $BuildProfile -TinyAsr:$TinyAsr
 Push-Location $repo
 try {
     $metadataJson = & cargo metadata --locked --no-deps --format-version 1 @features
@@ -182,7 +191,9 @@ try {
         throw "Missing installed executable: $executable"
     }
     & $ctmp.Script -Packager $ctmp.Executable -Executable $executable -Dependencies @($dependencies.Name)
-    if ((Get-TranscriberPackageProfile $executable) -ne $BuildProfile) {
+    $packagedTiny = $false
+    if ((Get-TranscriberPackageProfile $executable ([ref]$packagedTiny)) -ne $BuildProfile -or
+        $packagedTiny -ne [bool]$TinyAsr) {
         throw "Packaged executable did not match the requested $BuildProfile profile."
     }
     if ($Sign) {

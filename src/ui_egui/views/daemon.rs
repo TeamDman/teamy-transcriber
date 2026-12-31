@@ -114,7 +114,7 @@ pub fn show(
 
     if unload_requested {
         let daemon_has_models =
-            status.models.whisper_loaded || status.models.phone_loaded || status.models.vad_loaded;
+            status.models.has_words() || status.models.phone_loaded || status.models.vad_loaded;
         if mode == DaemonHostingMode::Embedded && studio_models_loaded && !studio_capturing {
             action = Some(DaemonViewAction::UnloadStudioModels);
         }
@@ -224,10 +224,11 @@ fn show_toolbar(
 ) {
     let colors = StudioTheme::for_ui(ui);
     let daemon_has_models =
-        status.models.whisper_loaded || status.models.phone_loaded || status.models.vad_loaded;
+        status.models.has_words() || status.models.phone_loaded || status.models.vad_loaded;
     let any_models_loaded =
         daemon_has_models || (mode == DaemonHostingMode::Embedded && studio_models_loaded);
     let busy_work = studio_capturing
+        || status.window_streams > 0
         || !status.active_sessions.is_empty()
         || status.backlog_running > 0
         || status.backlog_queued > 0;
@@ -476,7 +477,7 @@ fn show_model_residency_section(
                     .strong()
                     .size(14.0),
             );
-            let loaded_count = usize::from(status.models.whisper_loaded)
+            let loaded_count = usize::from(status.models.has_words())
                 + usize::from(status.models.phone_loaded)
                 + usize::from(status.models.vad_loaded);
             badge(
@@ -494,27 +495,36 @@ fn show_model_residency_section(
         });
         ui.add_space(8.0);
 
+        let phone_note = status.models.phone_device_bytes.map_or_else(
+            || "PhoneticXeus IPA recognizer (CUDA, loaded on demand).".to_owned(),
+            |bytes| {
+                format!(
+                    "PhoneticXeus · {} MiB of CUDA model buffers, excluding runtime and scratch.",
+                    bytes.div_ceil(1024 * 1024)
+                )
+            },
+        );
         let cards = [
             (
-                "Whisper",
-                status.models.whisper_loaded,
-                status.models.whisper_model_dir.as_deref(),
+                status.models.word_label(),
+                status.models.has_words(),
+                status.models.word_dir(),
                 "Shared speech-to-text model (loaded on demand).",
             ),
             (
                 "Phone / IPA",
                 status.models.phone_loaded,
                 status.models.phone_model_dir.as_deref(),
-                "PhoneticXeus IPA recognizer (loaded on demand).",
+                phone_note.as_str(),
             ),
             (
                 "Silero VAD",
                 status.models.vad_loaded,
                 None,
                 if status.models.vad_loaded {
-                    "Bundled Silero VAD present for loaded Whisper directory."
+                    "Silero VAD available for the resident word model."
                 } else {
-                    "Standby until Whisper loads a model directory with Silero VAD."
+                    "Standby until a word model with Silero VAD loads."
                 },
             ),
         ];
@@ -737,6 +747,12 @@ fn show_activity_section(
         });
 
         ui.add_space(8.0);
+        if status.window_streams > 0 {
+            ui.label(format!(
+                "Local capture streams using this model host: {}",
+                status.window_streams
+            ));
+        }
         show_mic_leases_list(ui, &status.active_leases);
         ui.add_space(8.0);
         show_active_sessions_list(
@@ -1571,10 +1587,14 @@ mod tests {
             idle_timeout_minutes: 15,
             idle_remaining_secs: Some(725),
             studio_windows: 1,
+            window_streams: 0,
             models: ModelResidencySummary {
+                tinyasr_loaded: false,
+                tinyasr_model_dir: None,
                 whisper_loaded: true,
                 whisper_model_dir: Some("models/whisper-large-v3".into()),
                 phone_loaded: true,
+                phone_device_bytes: Some(2_300_000_000),
                 phone_model_dir: Some("models/phonetic-xeus".into()),
                 vad_loaded: true,
             },

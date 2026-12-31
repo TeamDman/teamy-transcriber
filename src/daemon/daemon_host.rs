@@ -22,8 +22,11 @@ use super::shared_model_host::SharedModelHost;
 use super::studio_window_command::StudioWindowCommand;
 use super::studio_window_hub::StudioWindowHub;
 use super::window_close_decision::WindowCloseDecision;
+use super::window_lease::WindowLease;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::window::control_studio_window;
+#[cfg(feature = "tinyasr-cpu")]
+use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use eyre::Result;
@@ -35,6 +38,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use teamy_cancellation::CancellationToken;
+use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::BufReader;
@@ -56,6 +60,7 @@ pub struct DaemonHost {
     multiplexer: Arc<MicrophoneMultiplexer>,
     idle_tracker: Mutex<IdleShutdownTracker>,
     studio_windows: AtomicUsize,
+    window_streams: Arc<AtomicUsize>,
     window_hub: Arc<StudioWindowHub>,
     focus_window_requested: AtomicBool,
     focus_callback: Mutex<Option<StudioFocusCallback>>,
@@ -119,9 +124,9 @@ impl DaemonHost {
     ) -> Result<Arc<Self>> {
         let mut lock_guard = DaemonLockGuard::acquire(&app_home)?;
         let residency = Arc::new(Mutex::new(ModelResidencySummary::default()));
-        let scheduler = Arc::new(PriorityInferenceScheduler::start_shared(Arc::clone(
-            &residency,
-        ))?);
+        let scheduler = Arc::new(PriorityInferenceScheduler::start_with_state(
+            SharedModelHost::for_home(Arc::clone(&residency), &app_home),
+        )?);
         let multiplexer = MicrophoneMultiplexer::with_driver(driver);
 
         #[cfg(windows)]
@@ -154,6 +159,7 @@ impl DaemonHost {
             multiplexer,
             idle_tracker: Mutex::new(IdleShutdownTracker::new(idle_timeout_minutes)),
             studio_windows: AtomicUsize::new(0),
+            window_streams: Arc::default(),
             window_hub: Arc::new(StudioWindowHub::default()),
             focus_window_requested: AtomicBool::new(false),
             focus_callback: Mutex::new(None),
@@ -229,7 +235,11 @@ impl DaemonHost {
         };
         let external_sessions = self.multiplexer.external_session_count();
         let pending_backlog = self.scheduler.pending_count();
-        WindowCloseDecision::evaluate(remaining, external_sessions, pending_backlog)
+        WindowCloseDecision::evaluate(
+            remaining,
+            external_sessions + self.window_stream_count(),
+            pending_backlog,
+        )
     }
 
     /// Evaluate the Studio `X`-close policy without decrementing the window counter yet.
@@ -241,7 +251,11 @@ impl DaemonHost {
             .saturating_sub(1);
         let external_sessions = self.multiplexer.external_session_count();
         let pending_backlog = self.scheduler.pending_count();
-        WindowCloseDecision::evaluate(remaining, external_sessions, pending_backlog)
+        WindowCloseDecision::evaluate(
+            remaining,
+            external_sessions + self.window_stream_count(),
+            pending_backlog,
+        )
     }
 
     /// Mark whether the Studio window is open (`1`, including minimized to tray) or closed
@@ -275,13 +289,19 @@ impl DaemonHost {
     pub fn has_loaded_models(&self) -> bool {
         self.residency
             .lock()
-            .is_ok_and(|guard| guard.whisper_loaded || guard.phone_loaded || guard.vad_loaded)
+            .is_ok_and(|guard| guard.has_words() || guard.phone_loaded || guard.vad_loaded)
+    }
+
+    fn window_stream_count(&self) -> usize {
+        self.window_streams.load(Ordering::Acquire)
     }
 
     /// Whether any live sessions or transcription backlog jobs are currently active.
     #[must_use]
     pub fn has_active_work(&self) -> bool {
-        self.multiplexer.active_session_count() > 0 || self.scheduler.pending_count() > 0
+        self.multiplexer.active_session_count() > 0
+            || self.window_stream_count() > 0
+            || self.scheduler.pending_count() > 0
     }
 
     /// Request cooperative cancellation of one active session without affecting siblings.
@@ -300,7 +320,7 @@ impl DaemonHost {
     /// Returns an error if active sessions or pending backlog jobs are running, or if the
     /// scheduler has shut down.
     pub fn unload_idle_models(&self) -> Result<bool> {
-        let active_sessions = self.multiplexer.active_session_count();
+        let active_sessions = self.multiplexer.active_session_count() + self.window_stream_count();
         if active_sessions > 0 {
             eyre::bail!(
                 "Cannot unload daemon models while {} active session(s) are running.",
@@ -361,6 +381,7 @@ impl DaemonHost {
             models,
             active_leases: self.multiplexer.list_leases(),
             active_sessions: self.multiplexer.list_sessions(),
+            window_streams: self.window_stream_count(),
             backlog_queued,
             backlog_running,
         }
@@ -378,6 +399,7 @@ impl DaemonHost {
     {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
+        let mut windows = None;
         while !self.cancellation.is_cancelled() {
             let request = tokio::select! {
                 () = self.cancellation.cancelled() => return,
@@ -418,7 +440,33 @@ impl DaemonHost {
                     | DaemonRequest::StartListen { .. }
                     | DaemonRequest::AttuneSession { .. }
             );
-            if let Err(error) = self.dispatch_request(request, &mut write_half).await {
+            // Window IPC is strictly one request / one reply. A peer can
+            // cancel a pending reservation or window by closing its stream.
+            // Never leave a queued model switch alive after the caller exits.
+            let window_work = matches!(
+                request,
+                DaemonRequest::OpenWindowStream { .. }
+                    | DaemonRequest::WindowWords { .. }
+                    | DaemonRequest::WindowPhonemes { .. }
+            );
+            let window_cancel = self.cancellation.child_token();
+            let dispatch =
+                self.dispatch_request(request, &mut write_half, &mut windows, &window_cancel);
+            let result = if window_work {
+                tokio::select! {
+                    biased;
+                    response = dispatch => response,
+                    _ = reader.fill_buf() => {
+                        window_cancel.request_cancel("window caller disconnected");
+                        return;
+                    }
+                    () = self.cancellation.cancelled() => return,
+                }
+            } else {
+                dispatch.await
+            };
+            if let Err(error) = result {
+                drop(windows.take());
                 let _ = write_json_line(
                     &mut write_half,
                     &DaemonResponse::Error {
@@ -438,7 +486,13 @@ impl DaemonHost {
         clippy::too_many_lines,
         reason = "flat IPC router dispatching each DaemonRequest variant explicitly"
     )]
-    async fn dispatch_request<W>(&self, request: DaemonRequest, writer: &mut W) -> Result<()>
+    async fn dispatch_request<W>(
+        &self,
+        request: DaemonRequest,
+        writer: &mut W,
+        windows: &mut Option<WindowLease>,
+        window_cancel: &CancellationToken,
+    ) -> Result<()>
     where
         W: AsyncWrite + Unpin,
     {
@@ -541,6 +595,136 @@ impl DaemonHost {
                 };
                 write_json_line(writer, &DaemonResponse::Ack { message }).await?;
             }
+            #[cfg(feature = "tinyasr-cpu")]
+            DaemonRequest::CompareSpeech {
+                model_dir,
+                audio,
+                glossary,
+            } => {
+                use super::backlog_job_kind::BacklogJobKind;
+                use super::inference_priority::InferencePriority;
+                use crate::speech;
+                let (_, rx) = self.scheduler.submit(
+                    InferencePriority::Batch,
+                    BacklogJobKind::FileTranscription,
+                    "TinyASR comparison".to_owned(),
+                    self.cancellation.child_token(),
+                    move |host, scope| {
+                        scope.bail_if_cancelled()?;
+                        speech::validate_comparison(&audio, glossary.as_deref())?;
+                        let options = crate::workflow::TranscriptionOptions {
+                            engine: speech::SpeechEngine::Tinyasr,
+                            model_dir,
+                            cuda: CudaWhisperOptions::default(),
+                            max_decode_tokens: 448,
+                            chunk_duration_us: None,
+                            profile: crate::media::AudioProfile::Original,
+                        };
+                        let load = host.warm_up_words(&options, None)?;
+                        let model = host
+                            .tiny_model()
+                            .ok_or_else(|| eyre::eyre!("TinyASR not loaded"))?;
+                        speech::compare(
+                            &model,
+                            u64::try_from(load.as_millis())?,
+                            &audio,
+                            glossary.as_deref(),
+                            scope,
+                        )
+                    },
+                )?;
+                let report = tokio::task::spawn_blocking(move || rx.recv()).await???;
+                write_json_line(
+                    writer,
+                    &DaemonResponse::SpeechComparison {
+                        report: Box::new(report),
+                    },
+                )
+                .await?;
+            }
+            DaemonRequest::CloseWindowStream => {
+                eyre::ensure!(windows.take().is_some(), "no open window stream");
+                write_json_line(
+                    writer,
+                    &DaemonResponse::Ack {
+                        message: "Window stream released".to_owned(),
+                    },
+                )
+                .await?;
+            }
+            DaemonRequest::OpenWindowStream {
+                engine,
+                model_dir,
+                phone_model_dir,
+                cuda,
+            } => {
+                eyre::ensure!(windows.is_none(), "a window stream is already open");
+                *windows = Some(
+                    WindowLease::open(
+                        &self.app_home,
+                        &self.cache_home,
+                        engine,
+                        model_dir.as_deref(),
+                        phone_model_dir.as_deref(),
+                        cuda,
+                        Arc::clone(&self.scheduler),
+                        window_cancel.clone(),
+                        Arc::clone(&self.window_streams),
+                    )
+                    .await?,
+                );
+                write_json_line(
+                    writer,
+                    &DaemonResponse::Ack {
+                        message: "Window stream ready".to_owned(),
+                    },
+                )
+                .await?;
+            }
+            DaemonRequest::WindowWords { recording_id }
+            | DaemonRequest::WindowPhonemes { recording_id } => {
+                let phonemes = matches!(request, DaemonRequest::WindowPhonemes { .. });
+                let lease = windows
+                    .as_ref()
+                    .ok_or_else(|| eyre::eyre!("reserve a window stream first"))?;
+                let response = lease
+                    .recognize(
+                        &self.app_home,
+                        &self.scheduler,
+                        window_cancel.clone(),
+                        recording_id,
+                        phonemes,
+                    )
+                    .await?;
+                write_json_line(writer, &response).await?;
+            }
+            DaemonRequest::TranscribeRecording { args } => {
+                use super::backlog_job_kind::BacklogJobKind;
+                use super::inference_priority::InferencePriority;
+                use crate::cli::recording::transcribe::RecordingTranscribeReport;
+
+                let id = args.recording_id;
+                let options = args.transcription_options(&self.app_home, &self.cache_home)?;
+                let store = crate::storage::RecordingStore::new(self.app_home.as_ref());
+                let (_, rx) = self.scheduler.submit(
+                    InferencePriority::Batch,
+                    BacklogJobKind::FileTranscription,
+                    format!("Recording {id}"),
+                    self.cancellation.child_token(),
+                    move |host, scope| {
+                        let report = host.transcribe_words(&store, id, options, false, scope)?;
+                        Ok(RecordingTranscribeReport::from_report(id, report))
+                    },
+                )?;
+                let report = tokio::task::spawn_blocking(move || rx.recv()).await???;
+                write_json_line(
+                    writer,
+                    &DaemonResponse::RecordingResult {
+                        report: Box::new(report),
+                    },
+                )
+                .await?;
+            }
             DaemonRequest::TranscribeFiles {
                 args,
                 allow_batch_sidecars,
@@ -553,6 +737,7 @@ impl DaemonHost {
                 mode,
                 duration_ms,
                 chunk_duration_ms,
+                engine,
                 model_dir,
                 phone_model_dir,
                 keep_recording,
@@ -566,6 +751,7 @@ impl DaemonHost {
                     mode,
                     duration_ms,
                     chunk_duration_ms,
+                    engine,
                     model_dir,
                     phone_model_dir,
                     keep_recording,
@@ -641,7 +827,19 @@ impl DaemonHost {
     where
         W: AsyncWrite + Unpin,
     {
-        let (whisper_dir, phone_dir) = session.validate(&self.app_home, &self.cache_home)?;
+        let (words, phone_dir) = session.validate(&self.app_home, &self.cache_home)?;
+        let word_lease = if let Some(words) = words {
+            let scheduler = Arc::clone(&self.scheduler);
+            let token = self.cancellation.child_token();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    super::LiveWordLease::acquire(&scheduler, words, token)
+                })
+                .await??,
+            )
+        } else {
+            None
+        };
         let mode_label = format!("{:?}", session.mode);
         let lease = self.multiplexer.acquire_session(
             MicDeviceKey::new(device_id),
@@ -656,7 +854,7 @@ impl DaemonHost {
                 lease,
                 writer,
                 &self.app_home,
-                whisper_dir,
+                word_lease,
                 phone_dir,
                 &self.scheduler,
                 &self.cancellation,
@@ -879,7 +1077,7 @@ fn spawn_idle_monitor(host: Arc<DaemonHost>) {
                 () = cancel.cancelled() => break,
                 _ = interval.tick() => {
                     let windows = host.studio_windows.load(Ordering::Acquire);
-                    let sessions = host.multiplexer.active_session_count();
+                    let sessions = host.multiplexer.active_session_count() + host.window_stream_count();
                     let backlog = host.scheduler.pending_count();
                     let state = host.idle_tracker.lock().map_or(
                         IdleShutdownState::IdleDisabled,
@@ -1226,7 +1424,7 @@ mod tests {
         let session_id = lease.session_id();
         let session_token = lease.cancellation_token().clone();
         assert!(host.has_active_work());
-        assert!(host.unload_idle_models().is_err());
+        let _rejection = host.unload_idle_models().unwrap_err();
 
         // Stop the session over IPC (same path used by external Studio Daemon view).
         let mut client = DaemonClient::connect_if_running(&app_home)

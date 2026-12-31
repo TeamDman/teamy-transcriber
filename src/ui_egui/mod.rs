@@ -22,6 +22,7 @@ pub mod nav;
 pub mod overlay;
 pub(crate) mod screen_rect;
 pub mod session;
+mod speech_picker;
 pub mod studio_settings;
 pub mod theme;
 pub mod transcript_directory;

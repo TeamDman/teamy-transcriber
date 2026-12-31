@@ -509,6 +509,7 @@ pub fn run_vctk_canary(
         &store,
         recording_id,
         TranscriptionOptions {
+            engine: crate::speech::SpeechEngine::Whisper,
             cuda: options.cuda,
             model_dir,
             max_decode_tokens,

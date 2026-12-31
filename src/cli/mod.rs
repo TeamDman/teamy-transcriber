@@ -34,7 +34,7 @@ pub mod verify;
 pub mod window;
 use crate::cli::cache::CacheArgs;
 use crate::cli::cloud_terrastodon::CloudTerrastodonArgs;
-use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
+use crate::cli::cuda_whisper_options::studio_cuda_options;
 use crate::cli::daemon::DaemonArgs;
 use crate::cli::doctor::DoctorArgs;
 use crate::cli::document::DocumentArgs;
@@ -130,7 +130,7 @@ impl Cli {
             return crate::ui_egui::run(
                 app_home,
                 cache_home,
-                resolve_cuda_whisper_options()?,
+                studio_cuda_options(app_home)?,
                 cancellation,
             )
             .map(|()| CliOutput::none(None));
@@ -238,7 +238,7 @@ impl Command {
             Command::Home(args) => args.invoke(app_home).await,
             Command::Gui(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Listen(args) => args.invoke(app_home, cache_home, cancellation),
-            Command::Model(args) => args.invoke(app_home, cache_home).await,
+            Command::Model(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Microphone(args) => args.invoke(app_home, cache_home, cancellation).await,
             Command::Playback(args) => args.invoke(app_home, cache_home, cancellation),
             Command::Recording(args) => args.invoke(app_home, cache_home, cancellation).await,

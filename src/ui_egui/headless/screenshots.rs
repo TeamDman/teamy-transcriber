@@ -22,11 +22,14 @@ use crate::ui_egui::nav::PageKind;
 use crate::ui_egui::nav::nav_rail;
 use crate::ui_egui::overlay::canvas::OverlayFrameInput;
 use crate::ui_egui::overlay::canvas::OverlayRenderer;
+use crate::ui_egui::session::SessionStatus;
+use crate::ui_egui::speech_picker::SpeechPicker;
 use crate::ui_egui::theme::StudioTheme;
 use crate::ui_egui::views::event_log;
 use crate::ui_egui::views::history::HistoryView;
 use crate::ui_egui::views::hotkeys;
 use crate::ui_egui::views::live;
+use crate::ui_egui::views::recordings;
 use crate::ui_egui::window_capture::encode_png;
 use eframe::egui::Color32;
 use eframe::egui::ColorImage;
@@ -267,6 +270,40 @@ fn overlay(scale: f32, colors: &'static StudioTheme) -> Result<ColorImage> {
     Ok(image)
 }
 
+fn prepare_scene(v: &mut Viewport, browser: &mut HistoryView, label: &str) -> Result<()> {
+    if label == "session" {
+        *browser = history(true);
+    }
+    {
+        let mut data = v.studio.lock().map_err(|_poisoned| eyre!("Fixture lock"))?;
+        if label == "models" {
+            data.apply(crate::live_microphone::LiveTelemetryEvent::SessionStopped);
+        } else if label == "draft" {
+            data.word_engine = crate::speech::SpeechEngine::Tinyasr;
+            data.session = SessionStatus::Live;
+            data.apply(crate::live_microphone::LiveTelemetryEvent::WordPreview {
+                source: crate::capture::LiveAudioSource::Microphone,
+                text: "Checking the afternoon train".into(),
+            });
+        } else if label == "live" {
+            data.word_engine = v.diagnostics.word_engine;
+            data.apply(crate::live_microphone::LiveTelemetryEvent::SessionStopped);
+        }
+    }
+    if label == "appendix" {
+        let mut data = v.studio.lock().map_err(|_poisoned| eyre!("Fixture lock"))?;
+        let doc = &mut data.documents[0];
+        let fixture_at = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:05Z")
+            .map_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH, |dt| {
+                dt.with_timezone(&chrono::Utc)
+            });
+        doc.appendix.set_fixture_text(NOTE, fixture_at);
+        v.live.appendix.visible = true;
+    }
+
+    Ok(())
+}
+
 pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capture>> {
     let mut files = Vec::new();
     // The layered overlay also needs a half-pixel margin and rounded bitmap height at 125%.
@@ -284,31 +321,31 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
         v.live.transcript.text_mode = TranscriptTextMode::Words;
         let mut browser = history(false);
         let mut controls = ControlBarState::default();
+        let mut picker = SpeechPicker::fixture();
         let mut rail = NavRailState::default();
         for (label, mut page) in [
             ("hotkeys", PageKind::Hotkeys),
             ("event-log", PageKind::EventLog),
             ("settings", PageKind::Live),
+            ("models", PageKind::Live),
+            ("draft", PageKind::Live),
             ("live", PageKind::Live),
             ("appendix", PageKind::Live),
             ("history", PageKind::History),
             ("prune", PageKind::Recordings),
             ("session", PageKind::History),
         ] {
-            if label == "session" {
-                browser = history(true);
+            if label == "draft" && !cfg!(feature = "tinyasr-cpu") {
+                continue;
             }
-            if label == "appendix" {
-                let mut data = v.studio.lock().map_err(|_poisoned| eyre!("Fixture lock"))?;
-                let doc = &mut data.documents[0];
-                let fixture_at = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:05Z")
-                    .map_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH, |dt| {
-                        dt.with_timezone(&chrono::Utc)
-                    });
-                doc.appendix.set_fixture_text(NOTE, fixture_at);
-                v.live.appendix.visible = true;
-            }
+            prepare_scene(&mut v, &mut browser, label)?;
             let (image, _) = render(size, scale, preview, |ui| {
+                if label == "models" {
+                    control_bar::settings_frame(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        picker.preview(ui);
+                    });
+                }
                 if label == "settings" {
                     control_bar::settings_frame(ui).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -334,7 +371,7 @@ pub(crate) fn screenshots(root: &Path, preview: PreviewTheme) -> Result<Vec<Capt
                         } else if page == PageKind::EventLog {
                             event_log::show(ui, &mut events, &buffer);
                         } else if page == PageKind::Recordings {
-                            crate::ui_egui::views::recordings::prune_fixture(ui);
+                            recordings::prune_fixture(ui);
                         } else if page == PageKind::History {
                             browser.show(ui, &mut controls, None);
                         } else {

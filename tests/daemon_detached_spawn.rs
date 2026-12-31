@@ -113,9 +113,11 @@ async fn detached_daemon_does_not_inherit_caller_stdout_pipe() -> Result<()> {
         "child autostart helper failed (status={:?})\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}",
         output.status
     );
+    // With one test thread, libtest prefixes the marker with the test name
+    // on the same line. The reported PID must still match live daemon status.
     let pid_line = stdout_text
-        .lines()
-        .find_map(|line| line.strip_prefix("DAEMON_PID="))
+        .split_ascii_whitespace()
+        .find_map(|word| word.strip_prefix("DAEMON_PID="))
         .ok_or_else(|| eyre!("child output did not contain DAEMON_PID marker:\n{stdout_text}"))?;
     let spawned_pid: u32 = pid_line.trim().parse()?;
 

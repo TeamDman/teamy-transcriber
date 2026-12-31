@@ -491,6 +491,8 @@ fn show_settings_drawer(
         ui.add_space(4.0);
         show_session_settings_row(ui, settings, running);
         ui.add_space(4.0);
+        state.speech.show(ui, session);
+        ui.add_space(4.0);
         show_storage_settings_row(ui, state, settings, session, running);
         if cfg!(feature = "dot") {
             ui.add_space(4.0);
@@ -764,7 +766,7 @@ fn show_model_residency(
 ) {
     let colors = StudioTheme::for_ui(ui);
     let daemon_status = daemon.status_snapshot();
-    let daemon_has_models = daemon_status.models.whisper_loaded
+    let daemon_has_models = daemon_status.models.has_words()
         || daemon_status.models.phone_loaded
         || daemon_status.models.vad_loaded;
     if session.is_running() || (!session.models_loaded() && !daemon_has_models) {

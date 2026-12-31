@@ -693,11 +693,28 @@ mod platform {
                 has_appendix,
             ) = match self.studio.lock() {
                 Ok(data) => {
-                    let transcript = format_transcript(
+                    let mut transcript = format_transcript(
                         &data.active_document().utterances,
                         text_mode,
                         show_timestamps,
                     );
+                    // Display-only hypothesis. Closing/copying still reads finalized utterances.
+                    if data.session == SessionStatus::Live
+                        && !matches!(text_mode, crate::transcript::TranscriptTextMode::IpaOnly)
+                    {
+                        for (source, draft) in
+                            ["Mic", "Playback"].into_iter().zip(&data.word_previews)
+                        {
+                            if !draft.is_empty() {
+                                if !transcript.is_empty() {
+                                    transcript.push('\n');
+                                }
+                                transcript.push_str(source);
+                                transcript.push_str(" draft   ");
+                                transcript.push_str(draft);
+                            }
+                        }
+                    }
                     (
                         data.session == SessionStatus::Live,
                         data.speech_active,

@@ -75,7 +75,7 @@ impl ModelPrepareArgs {
             output_dir: artifacts.root.display().to_string(),
             layout: artifacts.layout.as_str().to_string(),
             dimensions,
-            acquisition_policy: "validated local package selected; no download or weight re-encoding; TEAMY_TRANSCRIBER_MODEL_DIR overrides this selection".to_string(),
+            acquisition_policy: "Validated local Whisper package. Existing explicit model speech selections remain in effect. Use model speech --engine whisper --model-dir <output-dir> --save to choose it.".to_string(),
         }, None /* Local model size and copying work are unbounded. */))
     }
 }

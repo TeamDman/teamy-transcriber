@@ -11,6 +11,7 @@ use teamy_transcriber::domain::AssetKind;
 use teamy_transcriber::domain::ClipPlanKind;
 use teamy_transcriber::media::AudioProfile;
 use teamy_transcriber::native_whisper::cuda::CudaWhisperOptions;
+use teamy_transcriber::speech::SpeechEngine;
 use teamy_transcriber::storage::RecordingStore;
 use teamy_transcriber::workflow::TranscriptionOptions;
 use teamy_transcriber::workflow::TranscriptionSession;
@@ -53,8 +54,8 @@ struct Receipt {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
-        (4..=5).contains(&args.len()),
-        "usage: workflow_bench MODEL WAV_OR_JSON_LIST OUTPUT_DIR REPEATS [cold|resident]"
+        (4..=6).contains(&args.len()),
+        "usage: workflow_bench MODEL WAV_OR_JSON_LIST OUTPUT_DIR REPEATS [cold|resident] [whisper|tinyasr]"
     );
     let model_dir = PathBuf::from(&args[0]);
     let paths: Vec<PathBuf> = if Path::new(&args[1])
@@ -72,9 +73,16 @@ fn main() -> Result<()> {
     ensure!(repeats > 0, "empty repetitions");
     let mode = args.get(4).map_or("resident", String::as_str);
     ensure!(matches!(mode, "resident" | "cold"), "invalid session mode");
+    let engine = match args.get(5).map_or("whisper", String::as_str) {
+        "whisper" => SpeechEngine::Whisper,
+        "tinyasr" => SpeechEngine::Tinyasr,
+        _ => return Err(eyre::eyre!("expected whisper or tinyasr")),
+    };
+    ensure!(engine.compiled(), "rebuild with --features tinyasr-cpu");
     let store = RecordingStore::new(root);
     let mut session = TranscriptionSession::default();
     let options = TranscriptionOptions {
+        engine,
         cuda: CudaWhisperOptions::default(),
         model_dir,
         max_decode_tokens: 448,
@@ -100,11 +108,20 @@ fn main() -> Result<()> {
             runs.push(run);
         }
     }
-    writeln!(std::io::stdout().lock(), "{}", facet_json::to_string_pretty(&Receipt {
-        scope: "Application workflow: import, normalize, optional prepared VAD, chunk, ASR, persist and timestamped export; source clip ranges, no word alignment/diarization".into(),
-        session_mode: mode.into(), revision: env!("GIT_REVISION").into(),
-        worktree_status: env!("GIT_WORKTREE_STATUS").into(), runs,
-    })?)?;
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        facet_json::to_string_pretty(&Receipt {
+            scope: format!(
+                "{} import, normalize, VAD if present, recognize, persist and export. This receipt shows clip ranges.",
+                engine.label()
+            ),
+            session_mode: mode.into(),
+            revision: env!("GIT_REVISION").into(),
+            worktree_status: env!("GIT_WORKTREE_STATUS").into(),
+            runs,
+        })?
+    )?;
     Ok(())
 }
 
@@ -134,13 +151,14 @@ fn run_recording(
         !report.cancelled && (!report.chunks.is_empty() || report.no_speech),
         "incomplete transcription"
     );
+    let recording = store.load_recording(id)?;
+    let planned = recording.clips.len();
     ensure!(
-        events.first() == Some(&(0, report.chunks.len()))
-            && events.last() == Some(&(report.chunks.len(), report.chunks.len())),
+        events.first() == Some(&(0, planned)) && events.last() == Some(&(planned, planned)),
         "incomplete progress delivery"
     );
     let mut cursor = 0;
-    let segmentation = store.load_recording(id)?.clip_plan.map(|plan| plan.kind);
+    let segmentation = recording.clip_plan.map(|plan| plan.kind);
     let speech = matches!(segmentation, Some(ClipPlanKind::VoiceActivity { .. }));
     for chunk in &report.chunks {
         ensure!(

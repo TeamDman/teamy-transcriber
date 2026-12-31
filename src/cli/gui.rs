@@ -83,7 +83,16 @@ impl GuiArgs {
             self.screenshots.is_none(),
             "--screenshots requires --headless"
         );
-        let cuda = resolve_cuda_whisper_options()?;
+        let cuda = if self.legacy_vulkan {
+            eyre::ensure!(
+                crate::speech::Selection::read(app_home)?.engine
+                    == crate::speech::SpeechEngine::Whisper,
+                "The legacy Vulkan UI supports only Whisper. Use Studio for TinyASR."
+            );
+            resolve_cuda_whisper_options()?
+        } else {
+            super::cuda_whisper_options::studio_cuda_options(app_home)?
+        };
         if self.legacy_vulkan {
             crate::gui::run(app_home, cache_home, cuda)?;
         } else {

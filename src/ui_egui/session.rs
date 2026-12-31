@@ -27,13 +27,14 @@ use crate::live_microphone::telemetry::WAVEFORM_BIN_DURATION;
 use crate::logging_init::shared_log_buffer;
 use crate::microphone_chunk_milliseconds::MicrophoneChunkMilliseconds;
 use crate::native_whisper::cuda::CudaWhisperOptions;
-use crate::native_whisper::selection::validate_prepared;
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
 use crate::paths::WhisperModelDir;
+use crate::speech::Profile;
+use crate::speech::SpeechEngine;
 use crate::storage::RecordingStore;
 #[cfg(feature = "dot")]
 use crate::transcript_batcher::CaptureOutcome;
@@ -491,6 +492,13 @@ impl TranscriptDocument {
 
 /// Bounded shared state written by the worker and read by every view.
 #[derive(Debug)]
+#[cfg_attr(
+    feature = "dot",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "capture, delivery, privacy and draft availability change independently"
+    )
+)]
 pub struct StudioData {
     pub(crate) active_transcript: Option<PathBuf>,
     pub(crate) composer_folder: Option<crate::history::TranscriptFolder>,
@@ -506,6 +514,11 @@ pub struct StudioData {
     private: bool,
     pub device: Option<DeviceInfo>,
     pub whisper: ModelStatus,
+    pub(crate) word_engine: SpeechEngine,
+    pub(crate) remote_finals: bool,
+    /// Replaceable on-screen drafts only. Never inserted into a document,
+    /// utterance, appendix, local log, IPC broadcast, or delivery queue.
+    pub(crate) word_previews: [String; 2],
     pub phone: ModelStatus,
     pub vad: ModelStatus,
     pub levels: VecDeque<LevelSample>,
@@ -543,6 +556,9 @@ impl Default for StudioData {
             next_utterance_seq: 1,
             device: None,
             whisper: ModelStatus::Unknown,
+            word_engine: SpeechEngine::Whisper,
+            remote_finals: false,
+            word_previews: Default::default(),
             phone: ModelStatus::Unknown,
             vad: ModelStatus::Unknown,
             levels: VecDeque::new(),
@@ -590,7 +606,7 @@ impl StudioData {
     #[must_use]
     pub fn overall_loading_progress(&self) -> Option<OverallModelLoadProgress> {
         let components = [
-            (&self.whisper, "Whisper", 50_u32),
+            (&self.whisper, self.word_engine.label(), 50_u32),
             (&self.phone, "PhoneticXeus", 45_u32),
             (&self.vad, "Silero VAD", 5_u32),
         ];
@@ -1011,6 +1027,7 @@ impl StudioData {
     /// If the current live document is already empty, focuses it instead of creating
     /// duplicate blank documents.
     pub fn new_document(&mut self) -> TranscriptDocumentId {
+        self.word_previews = Default::default();
         if self.active_document().is_empty() {
             self.viewing_document_id = self.active_document_id;
             return self.active_document_id;
@@ -1134,6 +1151,7 @@ impl StudioData {
 
     fn mark_starting(&mut self, mode: StudioMode) {
         self.session = SessionStatus::Starting;
+        self.word_previews = Default::default();
         self.startup_notice = None;
         self.last_error = None;
         self.vad_probability = None;
@@ -1211,6 +1229,13 @@ impl StudioData {
     )]
     pub(super) fn apply(&mut self, event: LiveTelemetryEvent) {
         match event {
+            LiveTelemetryEvent::RemoteFinals => self.remote_finals = true,
+            LiveTelemetryEvent::WordPreview { source, text } => {
+                if matches!(self.session, SessionStatus::Starting | SessionStatus::Live) {
+                    let index = usize::from(matches!(source, LiveAudioSource::Playback));
+                    self.word_previews[index] = text;
+                }
+            }
             LiveTelemetryEvent::DeviceConnected {
                 source,
                 device_name,
@@ -1491,6 +1516,8 @@ impl StudioData {
                 self.playback_notice = Some(message);
             }
             LiveTelemetryEvent::SessionStopped => {
+                self.remote_finals = false;
+                self.word_previews = Default::default();
                 self.active_transcript = None;
                 self.active_detailed_transcript = None;
                 self.session = SessionStatus::Idle;
@@ -1817,6 +1844,10 @@ pub struct SessionController {
 }
 
 impl SessionController {
+    pub(crate) fn speech_homes(&self) -> (AppHome, CacheHome) {
+        (self.app_home.clone(), self.cache_home.clone())
+    }
+
     pub(crate) fn transcript_destination(
         &self,
         settings: &SessionSettings,
@@ -1834,6 +1865,9 @@ impl SessionController {
         self.playback.select(selection);
         let mut data = self.lock();
         data.playback_notice = None;
+        if !settings.computer_audio {
+            data.word_previews[1].clear();
+        }
         data.labels = settings.computer_audio.then(|| settings.labels());
     }
 
@@ -1869,10 +1903,10 @@ impl SessionController {
             utterance_sequence: Arc::new(AtomicU64::new(1)),
             token: None,
             thread: None,
+            model_cache: Arc::new(LiveModelCache::for_home(&app_home)),
             app_home,
             cache_home,
             cuda,
-            model_cache: Arc::new(LiveModelCache::new()),
             last_activity_at: None,
             daemon,
         }
@@ -2047,7 +2081,7 @@ impl SessionController {
         let Some(mode) = select_auto_start_mode(settings.mode, diagnostics) else {
             let mut data = self.lock();
             data.startup_notice = Some(
-                "No local speech model found. Prepare a Whisper or phone model, then press Start."
+                "No local speech model found. Check the word model in Settings or prepare a phone model, then press Start."
                     .to_owned(),
             );
             return;
@@ -2073,8 +2107,14 @@ impl SessionController {
         if self.is_running() {
             return Err("a live session is already running".to_owned());
         }
-        let model = WhisperModelDir::resolve(&self.app_home, &self.cache_home)
-            .map_err(|error| format!("{error:#}"))?;
+        let (engine, model, cuda) = if settings.mode.includes_words() {
+            Profile::live_words(&self.app_home, &self.cache_home, None, None)
+                .map_err(|error| format!("{error:#}"))?
+        } else {
+            let detector = Profile::optional_vad(&self.app_home, &self.cache_home, None)
+                .map_err(|error| format!("{error:#}"))?;
+            (SpeechEngine::Whisper, detector, self.cuda)
+        };
         let recognition = match settings.mode {
             StudioMode::Words => Recognition::Words,
             StudioMode::Phonemes => Recognition::Phonemes(
@@ -2087,9 +2127,6 @@ impl SessionController {
             ),
             StudioMode::MonitorOnly => Recognition::MonitorOnly,
         };
-        if settings.mode.includes_words() {
-            validate_prepared(&model).map_err(|error| format!("{error:#}"))?;
-        }
         self.apply_playback(settings);
         let token = CancellationToken::new();
         let (captures, daemon_event_mirror) = self.build_capture_inputs(settings, &token)?;
@@ -2112,7 +2149,6 @@ impl SessionController {
         let utterance_sequence = Arc::clone(&self.utterance_sequence);
         let model_cache = Arc::clone(&self.model_cache);
         let daemon = self.daemon.clone();
-        let cuda = self.cuda;
         let chunk_ms = settings.chunk_ms;
         let keep_recording = settings.keep_recording;
         let store = RecordingStore::new(home.as_ref());
@@ -2129,9 +2165,12 @@ impl SessionController {
         data.labels = settings.computer_audio.then_some(labels);
         data.active_transcript = None;
         data.active_detailed_transcript = None;
+        data.word_engine = engine;
+        data.remote_finals = false;
         data.mark_starting(settings.mode);
         drop(data);
         let thread = spawn_live_session_thread(LiveSessionThreadConfig {
+            engine,
             token,
             studio,
             flush_signal,
@@ -2280,6 +2319,7 @@ type DaemonEventMirror = (
 );
 
 struct LiveSessionThreadConfig {
+    engine: SpeechEngine,
     token: CancellationToken,
     studio: Arc<Mutex<StudioData>>,
     flush_signal: Arc<SpeechFlushSignal>,
@@ -2389,6 +2429,7 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                 apply_event(&telemetry_studio, event);
             });
             let options = LiveTranscriptionOptions {
+                engine: config.engine,
                 cuda: config.cuda,
                 chunk_ms: config.chunk_ms,
                 keep_recording: config.keep_recording,
@@ -2449,6 +2490,7 @@ fn spawn_live_session_thread(config: LiveSessionThreadConfig) -> Result<JoinHand
                 data.active_transcript = None;
                 data.active_detailed_transcript = None;
                 data.session = SessionStatus::Idle;
+                data.word_previews = Default::default();
                 data.speech_active = false;
                 data.vad_probability = None;
                 data.queue.draining = false;
@@ -2463,13 +2505,13 @@ fn select_auto_start_mode(
     preferred: StudioMode,
     diagnostics: &DiagnosticsInfo,
 ) -> Option<StudioMode> {
-    let has_whisper = diagnostics.whisper_model.is_ok();
+    let has_words = diagnostics.word_model.is_ok();
     let has_phone = diagnostics.phone_model.is_ok();
     match preferred {
         StudioMode::WordsAndPhonemes => {
-            if has_whisper && has_phone {
+            if has_words && has_phone {
                 Some(StudioMode::WordsAndPhonemes)
-            } else if has_whisper {
+            } else if has_words {
                 Some(StudioMode::Words)
             } else if has_phone {
                 Some(StudioMode::Phonemes)
@@ -2477,7 +2519,7 @@ fn select_auto_start_mode(
                 None
             }
         }
-        StudioMode::Words => has_whisper.then_some(StudioMode::Words),
+        StudioMode::Words => has_words.then_some(StudioMode::Words),
         StudioMode::Phonemes => has_phone.then_some(StudioMode::Phonemes),
         StudioMode::MonitorOnly => Some(StudioMode::MonitorOnly),
     }
@@ -2492,33 +2534,64 @@ fn apply_event(studio: &Arc<Mutex<StudioData>>, event: LiveTelemetryEvent) {
 /// Model paths and device facts for the diagnostics view.
 #[derive(Clone, Debug)]
 pub struct DiagnosticsInfo {
-    pub whisper_model: Result<PathBuf, String>,
+    pub word_engine: SpeechEngine,
+    pub word_model: Result<PathBuf, String>,
     pub phone_model: Result<PathBuf, String>,
     pub vad_present: bool,
     pub cuda_label: String,
 }
 
 impl DiagnosticsInfo {
+    pub(super) fn apply_package(&mut self, package: &crate::speech::PackageStatus) {
+        self.word_engine = package.engine;
+        self.word_model = match &package.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(PathBuf::from(&package.directory)),
+        };
+        self.vad_present = package.vad_present;
+        self.cuda_label = format!(
+            "Words on {} · optional PhoneticXeus on CUDA 0",
+            package.device
+        );
+    }
+
     /// Resolve the current model locations without loading them.
     #[must_use]
     pub fn collect(app_home: &AppHome, cache_home: &CacheHome, cuda: CudaWhisperOptions) -> Self {
-        let whisper_model = WhisperModelDir::resolve(app_home, cache_home)
-            .map(PathBuf::from)
+        let selected = Profile::resolve(app_home, cache_home, None, None);
+        let word_engine = selected
+            .as_ref()
+            .map_or(SpeechEngine::Whisper, |p| p.engine);
+        let effective = selected
+            .as_ref()
+            .ok()
+            .and_then(|p| p.apply_device(cuda).ok())
+            .unwrap_or(cuda);
+        let word_model = selected
+            .and_then(|profile| {
+                profile.validate()?;
+                Ok(profile.dir)
+            })
             .map_err(|error| format!("{error:#}"));
         let phone_model = PhoneModelDir::resolve(app_home, None)
             .map(|dir| dir.to_path_buf())
             .map_err(|error| format!("{error:#}"));
-        let vad_present = whisper_model
-            .as_ref()
-            .is_ok_and(|path| path.join(SPEECH_MODEL_DIRECTORY).exists());
+        let vad_present = word_model.as_ref().is_ok_and(|path| {
+            word_engine == SpeechEngine::Tinyasr || path.join(SPEECH_MODEL_DIRECTORY).exists()
+        });
         Self {
-            whisper_model,
+            word_engine,
+            word_model,
             phone_model,
             vad_present,
-            cuda_label: format!(
-                "CUDA device {} · TF32 {} · batch {}",
-                cuda.device, cuda.tf32, cuda.batch_size
-            ),
+            cuda_label: if word_engine == SpeechEngine::Tinyasr {
+                "TinyASR on CPU · optional PhoneticXeus on CUDA 0".into()
+            } else {
+                format!(
+                    "Whisper on CUDA {} · TF32 {} · batch {}",
+                    effective.device, effective.tf32, effective.batch_size
+                )
+            },
         }
     }
 }
@@ -2537,6 +2610,32 @@ mod tests {
     use super::*;
     use crate::domain::RecordingId;
     use std::time::SystemTime;
+
+    #[test]
+    fn draft_only_changes_preview_and_clears_on_stop() {
+        let mut data = StudioData::default();
+        data.mark_starting(StudioMode::Words);
+        let original = data.active_document_id;
+        for text in ["a test", "a text", "a third draft"] {
+            data.apply(LiveTelemetryEvent::WordPreview {
+                source: LiveAudioSource::Microphone,
+                text: text.into(),
+            });
+            assert_eq!(data.word_previews[0], text);
+            assert!(data.word_previews[1].is_empty());
+            assert!(data.active_document().is_empty());
+            assert_eq!(data.active_document_id, original);
+            assert_eq!(data.sharing_status(), (false, 0));
+        }
+        data.apply(LiveTelemetryEvent::SessionStopped);
+        data.apply(LiveTelemetryEvent::WordPreview {
+            source: LiveAudioSource::Microphone,
+            text: "late".into(),
+        });
+        assert!(data.word_previews.iter().all(String::is_empty));
+        assert!(data.active_document().is_empty());
+        assert_eq!(data.sharing_status(), (false, 0));
+    }
 
     #[test]
     fn private_destination_isolates_both_stores_without_changing_custom_folder() {
@@ -3001,7 +3100,8 @@ mod tests {
             ..DeviceInventory::default()
         };
         let diagnostics = DiagnosticsInfo {
-            whisper_model: Ok(PathBuf::from("whisper")),
+            word_engine: SpeechEngine::Whisper,
+            word_model: Ok(PathBuf::from("whisper")),
             phone_model: Ok(PathBuf::from("phone")),
             vad_present: true,
             cuda_label: "CUDA".to_owned(),
@@ -3059,7 +3159,8 @@ mod tests {
         let mut settings = SessionSettings::default();
         let no_devices = DeviceInventory::default();
         let ready_diag = DiagnosticsInfo {
-            whisper_model: Ok(PathBuf::from("whisper")),
+            word_engine: SpeechEngine::Whisper,
+            word_model: Ok(PathBuf::from("whisper")),
             phone_model: Ok(PathBuf::from("phone")),
             vad_present: true,
             cuda_label: "CUDA".to_owned(),
@@ -3077,7 +3178,8 @@ mod tests {
         );
 
         let whisper_only = DiagnosticsInfo {
-            whisper_model: Ok(PathBuf::from("whisper")),
+            word_engine: SpeechEngine::Whisper,
+            word_model: Ok(PathBuf::from("whisper")),
             phone_model: Err("missing".to_owned()),
             vad_present: false,
             cuda_label: "CUDA".to_owned(),
@@ -3087,7 +3189,8 @@ mod tests {
             Some(StudioMode::Words)
         );
         let no_models = DiagnosticsInfo {
-            whisper_model: Err("missing".to_owned()),
+            word_engine: SpeechEngine::Whisper,
+            word_model: Err("missing".to_owned()),
             phone_model: Err("missing".to_owned()),
             vad_present: false,
             cuda_label: "CUDA".to_owned(),

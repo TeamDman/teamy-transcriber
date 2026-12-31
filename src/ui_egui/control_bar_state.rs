@@ -3,6 +3,7 @@
 //! Keeps folder pickers, directory checks, and VS Code launches off the egui
 //! render thread so `update()` / `ui()` never performs synchronous filesystem I/O.
 
+use super::speech_picker::SpeechPicker;
 use crate::paths::AppHome;
 use crate::ui_egui::daemon_bridge::StudioDaemonBridge;
 use crate::ui_egui::session::SessionController;
@@ -26,6 +27,7 @@ const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1_500);
 /// State owned by the decluttered Studio control bar and collapsible Settings drawer.
 #[derive(Debug)]
 pub struct ControlBarState {
+    pub(super) speech: SpeechPicker,
     pub settings_open: bool,
     pub notice: Option<String>,
     pub error: Option<String>,
@@ -41,6 +43,7 @@ impl Default for ControlBarState {
         let (external_op_tx, external_op_rx) = mpsc::channel();
         Self {
             settings_open: false,
+            speech: SpeechPicker::default(),
             notice: None,
             error: None,
             copied_plain_path_at: None,
@@ -102,7 +105,7 @@ impl ControlBarState {
         let local_unloaded = session.unload_local_models();
         let status = daemon.status_snapshot();
         let daemon_has_models =
-            status.models.whisper_loaded || status.models.phone_loaded || status.models.vad_loaded;
+            status.models.has_words() || status.models.phone_loaded || status.models.vad_loaded;
         let daemon_connected = daemon.hosting_mode(&status) != DaemonHostingMode::Disconnected;
 
         if daemon_connected && daemon_has_models {

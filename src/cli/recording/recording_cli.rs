@@ -52,7 +52,7 @@ pub enum RecordingCommand {
     Stop(RecordingStopArgs),
     /// Toggle the desired live recording state.
     Toggle(RecordingToggleArgs),
-    /// Transcribe a prepared recording clip with native local Whisper.
+    /// Transcribe a prepared recording with the selected local word engine.
     Transcribe(RecordingTranscribeArgs),
 }
 
@@ -78,7 +78,9 @@ impl RecordingArgs {
             RecordingCommand::Start(args) => args.invoke(app_home).await,
             RecordingCommand::Stop(args) => args.invoke(app_home).await,
             RecordingCommand::Toggle(args) => args.invoke(app_home).await,
-            RecordingCommand::Transcribe(args) => args.invoke(app_home, cache_home).await,
+            RecordingCommand::Transcribe(args) => {
+                args.invoke(app_home, cache_home, cancellation).await
+            }
         }
     }
 }

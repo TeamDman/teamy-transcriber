@@ -140,6 +140,20 @@ pub(crate) fn detect_with_model(
         return Ok(SpeechPlan::Cancelled);
     }
     let mut stream = model.new_stream();
+    stream.reset();
+    detect_windows(hash, audio, should_stop, &mut |window| {
+        stream.step(window).map_err(|e| eyre::eyre!(e.to_string()))
+    })
+}
+
+/// Scan normalized audio with one fresh per-source Silero stream. Both
+/// backends use identical endpoint, duration and cancellation semantics.
+pub(crate) fn detect_windows(
+    hash: &str,
+    audio: &Path,
+    should_stop: &mut dyn FnMut() -> bool,
+    step: &mut dyn FnMut(&[f32; WINDOW]) -> Result<f32>,
+) -> Result<SpeechPlan> {
     let mut wav = hound::WavReader::open(audio)?;
     let spec = wav.spec();
     ensure!(
@@ -147,7 +161,7 @@ pub(crate) fn detect_with_model(
         "speech detection expects normalized 16 kHz mono audio"
     );
     let samples = match spec.sample_format {
-        hound::SampleFormat::Float => analyze(&mut stream, wav.samples::<f32>(), should_stop)?,
+        hound::SampleFormat::Float => analyze(step, wav.samples::<f32>(), should_stop)?,
         hound::SampleFormat::Int => {
             ensure!(
                 (1..=16).contains(&spec.bits_per_sample),
@@ -155,7 +169,7 @@ pub(crate) fn detect_with_model(
             );
             let divisor = f32::from(1u16 << (spec.bits_per_sample - 1));
             analyze(
-                &mut stream,
+                step,
                 wav.samples::<i16>()
                     .map(|s| s.map(|v| f32::from(v) / divisor)),
                 should_stop,
@@ -187,11 +201,10 @@ pub(crate) fn detect_with_model(
 }
 
 fn analyze(
-    model: &mut Silero,
+    step: &mut dyn FnMut(&[f32; WINDOW]) -> Result<f32>,
     samples: impl Iterator<Item = Result<f32, hound::Error>>,
     should_stop: &mut dyn FnMut() -> bool,
 ) -> Result<Option<(Vec<f32>, usize)>> {
-    model.reset();
     let mut samples = samples.peekable();
     let mut probabilities = Vec::new();
     let mut count = 0;
@@ -211,11 +224,7 @@ fn analyze(
             *slot = sample.clamp(-1., 1.);
             count += 1;
         }
-        probabilities.push(
-            model
-                .step(&window)
-                .map_err(|e| eyre::eyre!(e.to_string()))?,
-        );
+        probabilities.push(step(&window)?);
     }
     if should_stop() {
         return Ok(None);

@@ -188,6 +188,8 @@ pub enum ClipStatus {
     Transcribed,
     Edited,
     Deleted,
+    /// The recognizer processed this clip but returned no words. No transcript was created.
+    NoSpeech,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Facet, PartialEq)]
@@ -210,6 +212,8 @@ pub struct Clip {
 
 #[derive(Clone, Debug, Eq, Facet, PartialEq)]
 pub struct TranscriptVersion {
+    #[facet(default)]
+    pub recognition: Option<crate::speech::RecognitionInfo>,
     pub id: TranscriptId,
     pub clip_id: ClipId,
     pub provenance: TranscriptProvenance,
@@ -343,6 +347,15 @@ impl AppState {
                 recording_id,
                 clip_id,
             },
+            Command::CompleteWithoutSpeech {
+                recording_id,
+                clip_id,
+                recognition,
+            } => Event::NoSpeechRecognized {
+                recording_id,
+                clip_id,
+                recognition,
+            },
             Command::FailTranscription {
                 recording_id,
                 clip_id,
@@ -385,6 +398,20 @@ impl AppState {
                 recording_id,
                 clip_id,
             },
+            Command::CommitRecognition {
+                recording_id,
+                clip_id,
+                transcript_id,
+                text,
+                recognition,
+            } => Event::TranscriptCommitted {
+                recording_id,
+                clip_id,
+                transcript_id,
+                provenance: TranscriptProvenance::RawAsr,
+                text,
+                recognition: Some(recognition),
+            },
             Command::CommitTranscript {
                 recording_id,
                 clip_id,
@@ -396,6 +423,7 @@ impl AppState {
                     return Err(DomainError::EmptyTranscript);
                 }
                 Event::TranscriptCommitted {
+                    recognition: None,
                     recording_id,
                     clip_id,
                     transcript_id,
@@ -556,6 +584,7 @@ impl AppState {
                     clip.status,
                     ClipStatus::Pending
                         | ClipStatus::Ready
+                        | ClipStatus::NoSpeech
                         | ClipStatus::Failed
                         | ClipStatus::Transcribed
                         | ClipStatus::Edited
@@ -572,14 +601,27 @@ impl AppState {
             Event::TranscriptionCancelled {
                 recording_id,
                 clip_id,
+            }
+            | Event::NoSpeechRecognized {
+                recording_id,
+                clip_id,
+                ..
             } => {
+                let fallback = if let Event::NoSpeechRecognized { recognition, .. } = event {
+                    if !recognition.words.is_empty() {
+                        return Err(DomainError::InvalidAlignment);
+                    }
+                    ClipStatus::NoSpeech
+                } else {
+                    ClipStatus::Pending
+                };
                 let recording = self.recording_mut(*recording_id)?;
                 let latest = recording
                     .transcripts
                     .iter()
                     .rev()
                     .find(|t| t.clip_id == *clip_id);
-                let status = latest.map_or(ClipStatus::Pending, |transcript| {
+                let status = latest.map_or(fallback, |transcript| {
                     if transcript.provenance == TranscriptProvenance::UserEdit {
                         ClipStatus::Edited
                     } else {
@@ -688,6 +730,7 @@ impl AppState {
                 clip.status = ClipStatus::Deleted;
             }
             Event::TranscriptCommitted {
+                recognition,
                 recording_id,
                 clip_id,
                 transcript_id,
@@ -723,7 +766,19 @@ impl AppState {
                 {
                     return Err(DomainError::TranscriptAlreadyExists(*transcript_id));
                 }
+                let clip_ms = clip
+                    .source_range
+                    .end_us
+                    .saturating_sub(clip.source_range.start_us)
+                    .div_ceil(1_000);
+                if let Some(info) = recognition
+                    && (*provenance != TranscriptProvenance::RawAsr
+                        || !info.valid_for(text, clip_ms))
+                {
+                    return Err(DomainError::InvalidAlignment);
+                }
                 recording.transcripts.push(TranscriptVersion {
+                    recognition: recognition.clone(),
                     id: *transcript_id,
                     clip_id: *clip_id,
                     provenance: *provenance,
@@ -777,6 +832,11 @@ pub enum Command {
         recording_id: RecordingId,
         clip_id: ClipId,
     },
+    CompleteWithoutSpeech {
+        recording_id: RecordingId,
+        clip_id: ClipId,
+        recognition: crate::speech::RecognitionInfo,
+    },
     FailTranscription {
         recording_id: RecordingId,
         clip_id: ClipId,
@@ -795,6 +855,13 @@ pub enum Command {
     DeleteClip {
         recording_id: RecordingId,
         clip_id: ClipId,
+    },
+    CommitRecognition {
+        recording_id: RecordingId,
+        clip_id: ClipId,
+        transcript_id: TranscriptId,
+        text: String,
+        recognition: crate::speech::RecognitionInfo,
     },
     CommitTranscript {
         recording_id: RecordingId,
@@ -835,6 +902,11 @@ pub enum Event {
         recording_id: RecordingId,
         clip_id: ClipId,
     },
+    NoSpeechRecognized {
+        recording_id: RecordingId,
+        clip_id: ClipId,
+        recognition: crate::speech::RecognitionInfo,
+    },
     TranscriptionFailed {
         recording_id: RecordingId,
         clip_id: ClipId,
@@ -855,6 +927,8 @@ pub enum Event {
         clip_id: ClipId,
     },
     TranscriptCommitted {
+        #[facet(default)]
+        recognition: Option<crate::speech::RecognitionInfo>,
         recording_id: RecordingId,
         clip_id: ClipId,
         transcript_id: TranscriptId,
@@ -874,6 +948,7 @@ impl Event {
             | Self::RecordingFailed { recording_id, .. }
             | Self::TranscriptionStarted { recording_id, .. }
             | Self::TranscriptionCancelled { recording_id, .. }
+            | Self::NoSpeechRecognized { recording_id, .. }
             | Self::TranscriptionFailed { recording_id, .. }
             | Self::ClipAdded { recording_id, .. }
             | Self::ClipMoved { recording_id, .. }
@@ -934,6 +1009,8 @@ pub enum DomainError {
     ClipDeleted(ClipId),
     #[error("transcript {0} already exists")]
     TranscriptAlreadyExists(TranscriptId),
+    #[error("raw transcript word offsets do not match its text or clip")]
+    InvalidAlignment,
     #[error("transcript text cannot be empty")]
     EmptyTranscript,
     #[error("clip index {index} is outside a list of length {length}")]

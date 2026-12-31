@@ -13,6 +13,9 @@ pub struct DaemonStatusReport {
     pub idle_timeout_minutes: u32,
     pub idle_remaining_secs: Option<u64>,
     pub studio_windows: usize,
+    /// Regular local captures using this host for finalized inference.
+    #[facet(default)]
+    pub window_streams: usize,
     pub models: ModelResidencySummary,
     pub active_leases: Vec<MicLeaseInfo>,
     pub active_sessions: Vec<SessionInfo>,

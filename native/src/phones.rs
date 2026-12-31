@@ -212,6 +212,13 @@ pub struct PhoneModel {
     blank: usize,
 }
 impl PhoneModel {
+    /// Live model buffer payloads, including retained upload arenas. Excludes
+    /// CUDA context, allocator overhead, libraries and other device clients.
+    #[must_use]
+    pub fn resident_device_bytes(&self) -> usize {
+        self.d.resident_buffer_bytes()
+    }
+
     /// Load validated PhoneticXeus weights onto the requested CUDA device.
     pub fn load(model_dir: &PhoneModelDir, device: CudaDeviceIndex) -> Result<Self> {
         Self::load_with_progress(model_dir, device, &mut |_| {})

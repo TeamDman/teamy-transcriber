@@ -15,6 +15,8 @@ pub struct TranscribeFileOutput {
     pub phonemes: Option<String>,
     /// Whether no speech or phones were recognized.
     pub no_speech: bool,
+    /// Number of processed audio windows. A window can have many timed words.
+    pub chunk_count: usize,
     /// Timed recognition segments in chronological order.
     pub segments: Vec<TranscribeSegment>,
     /// Output file written when an explicit output destination was requested.

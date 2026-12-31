@@ -13,6 +13,8 @@ use super::session_event::SessionEvent;
 use super::studio_capture_region::StudioCaptureRegion;
 use super::studio_window_command::StudioWindowCommand;
 use super::studio_window_reply::StudioWindowReply;
+use crate::cli::recording::transcribe::RecordingTranscribeArgs;
+use crate::cli::recording::transcribe::RecordingTranscribeReport;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::transcribe::TranscribeOutput;
 use crate::paths::APP_HOME_ENV_VAR;
@@ -42,6 +44,9 @@ pub const AUTOSTART_DAEMON_ENV_VAR: &str = "TEAMY_TRANSCRIBER_AUTOSTART_DAEMON";
 
 /// Local IPC client for communicating with a resident [`super::DaemonHost`].
 pub struct DaemonClient {
+    speech_selection: bool,
+    #[cfg(feature = "tinyasr-cpu")]
+    tinyasr_cpu: bool,
     reader: BufReader<ReadHalf<LocalStream>>,
     writer: WriteHalf<LocalStream>,
 }
@@ -53,6 +58,14 @@ impl std::fmt::Debug for DaemonClient {
 }
 
 impl DaemonClient {
+    pub(super) fn require_speech_selection(&self) -> Result<()> {
+        eyre::ensure!(
+            self.speech_selection,
+            "the running daemon predates speech model selection. Finish active sessions before restarting it with the current build"
+        );
+        Ok(())
+    }
+
     /// Whether daemon usage has been explicitly disabled by environment variable.
     #[must_use]
     pub fn is_daemon_disabled() -> bool {
@@ -98,6 +111,9 @@ impl DaemonClient {
         if let Ok(stream) = connect_local(&endpoint.address).await {
             let (read_half, write_half) = tokio::io::split(stream);
             Ok(Some(Self {
+                speech_selection: endpoint.speech_selection,
+                #[cfg(feature = "tinyasr-cpu")]
+                tinyasr_cpu: endpoint.tinyasr_cpu,
                 reader: BufReader::new(read_half),
                 writer: write_half,
             }))
@@ -433,6 +449,63 @@ impl DaemonClient {
         }
     }
 
+    #[cfg(feature = "tinyasr-cpu")]
+    pub(crate) async fn compare_speech(
+        &mut self,
+        model_dir: std::path::PathBuf,
+        audio: std::path::PathBuf,
+        glossary: Option<String>,
+        cancel: &CancellationScope,
+    ) -> Result<crate::speech::Comparison> {
+        self.require_speech_selection()?;
+        eyre::ensure!(
+            self.tinyasr_cpu,
+            "the running daemon was built without TinyASR support"
+        );
+        let request = DaemonRequest::CompareSpeech {
+            model_dir,
+            audio,
+            glossary,
+        };
+        let response = tokio::select! {
+            ()=cancel.cancelled()=>return Err(eyre!("comparison cancelled")),
+            response=self.request_once(&request)=>response?,
+        };
+        match response {
+            DaemonResponse::SpeechComparison { report } => Ok(*report),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            _ => Err(eyre!("unexpected daemon comparison response")),
+        }
+    }
+
+    /// Resolve paths at the submitting process, before crossing into a
+    /// resident daemon which may have started in a different directory.
+    pub(crate) fn caller_path(path: impl AsRef<Path>) -> Result<String> {
+        std::path::absolute(path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_non_utf8| eyre!("IPC paths must be UTF-8"))
+    }
+
+    pub(crate) async fn transcribe_recording(
+        &mut self,
+        args: RecordingTranscribeArgs,
+        cancel: &CancellationScope,
+    ) -> Result<RecordingTranscribeReport> {
+        self.require_speech_selection()?;
+        cancel.bail_if_cancelled()?;
+        let request = DaemonRequest::TranscribeRecording { args };
+        let response = tokio::select! {
+            ()=cancel.cancelled()=>return Err(eyre!("recording transcription cancelled")),
+            response=self.request_once(&request)=>response?,
+        };
+        match response {
+            DaemonResponse::RecordingResult { report } => Ok(*report),
+            DaemonResponse::Error { message } => Err(eyre!("{message}")),
+            _ => Err(eyre!("unexpected daemon recording response")),
+        }
+    }
+
     /// Run file transcription through the daemon's priority scheduler and shared model host.
     ///
     /// # Errors
@@ -444,6 +517,17 @@ impl DaemonClient {
         allow_batch_sidecars: bool,
         cancellation: &CancellationToken,
     ) -> Result<TranscribeOutput> {
+        self.require_speech_selection()?;
+        let mut args = args;
+        for path in args
+            .sources
+            .iter_mut()
+            .chain(args.output.iter_mut())
+            .chain(args.model_dir.iter_mut())
+            .chain(args.phone_model_dir.iter_mut())
+        {
+            *path = Self::caller_path(&*path)?;
+        }
         write_json_line(
             &mut self.writer,
             &DaemonRequest::TranscribeFiles {
@@ -477,6 +561,7 @@ impl DaemonClient {
     where
         F: FnMut(SessionEvent) -> Result<()>,
     {
+        self.require_speech_selection()?;
         write_json_line(&mut self.writer, &request).await?;
         let mut session_id = None;
         loop {
@@ -542,7 +627,7 @@ impl DaemonClient {
         Ok(())
     }
 
-    async fn request_once(&mut self, request: &DaemonRequest) -> Result<DaemonResponse> {
+    pub(super) async fn request_once(&mut self, request: &DaemonRequest) -> Result<DaemonResponse> {
         write_json_line(&mut self.writer, request).await?;
         read_json_line::<_, DaemonResponse>(&mut self.reader)
             .await?
@@ -600,6 +685,7 @@ impl DaemonClient {
     ) -> Result<Option<String>> {
         use std::sync::mpsc::TrySendError;
 
+        self.require_speech_selection()?;
         write_json_line(&mut self.writer, &request).await?;
         let mut session_id = None;
         loop {
@@ -753,7 +839,8 @@ impl DaemonClient {
     ///
     /// # Errors
     ///
-    /// Returns an error only if endpoint discovery fails unexpectedly.
+    /// Returns an error on discovery or start failure. An unreachable resident
+    /// must not cause a second copy of its model to load.
     pub async fn connect_for_workload(
         app_home: &AppHome,
         cache_home: &CacheHome,
@@ -765,20 +852,16 @@ impl DaemonClient {
             return Ok(Some(client));
         }
         if !Self::should_autostart(app_home) {
+            if DaemonEndpoint::load(app_home)?.is_some() {
+                bail!("resident daemon is unavailable; retry after it starts or finishes");
+            }
             return Ok(None);
         }
-        match Self::connect_or_start(app_home, cache_home, DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES)
+        // A slow or temporarily unreachable owner might already have a model
+        // resident. Never load another one as an implicit recovery path.
+        Self::connect_or_start(app_home, cache_home, DEFAULT_DAEMON_IDLE_TIMEOUT_MINUTES)
             .await
-        {
-            Ok(client) => Ok(Some(client)),
-            Err(error) => {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "Could not auto-start resident daemon; falling back to direct execution"
-                );
-                Ok(None)
-            }
-        }
+            .map(Some)
     }
 }
 

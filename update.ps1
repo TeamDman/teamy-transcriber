@@ -10,6 +10,8 @@ and existing application settings are preserved; no weights are downloaded.
 The default Auto profile preserves an existing packaged build's Dot capability.
 New installs are Standalone. Use -BuildProfile Dot to include the opt-in bridge or
 -BuildProfile Standalone to explicitly omit it. Neither choice arms sharing.
+Add -TinyAsr to include optional CPU word recognition. Auto preserves this
+capability on updates. Use -TinyAsr:$false to explicitly omit it.
 With -Stop, an open Studio window is reopened after successful installation.
 Pass -Sign to Authenticode-sign the installed executable via teamy-broker
 (Tier 2 app-code-signing) before launching Studio, and/or -SignScripts to sign
@@ -34,6 +36,7 @@ param(
     [switch]$Stop,
     [switch]$Sign,
     [switch]$SignScripts,
+    [switch]$TinyAsr,
     [ValidateSet('Auto', 'Standalone', 'Dot')][string]$BuildProfile = 'Auto'
 )
 
@@ -80,9 +83,11 @@ try {
         $env:PATH = "$compilerDirectory;$savedPath"
     }
 
+    $optionalFeatures = @{}
+    if ($PSBoundParameters.ContainsKey('TinyAsr')) { $optionalFeatures.TinyAsr = $TinyAsr }
     # cc already gets the compiler family from MSVC for actual CUDA builds.
     # Suppress only the redundant NVCC family probe warnings, including cached ones.
-    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -BuildProfile $BuildProfile -Stop:$Stop -Sign:$Sign -SignScripts:$SignScripts 2>&1 |
+    & (Join-Path $PSScriptRoot 'tools/install-cuda-native.ps1') -Root $Root -CudaRoot $CudaRoot -BuildProfile $BuildProfile -Stop:$Stop -Sign:$Sign -SignScripts:$SignScripts @optionalFeatures 2>&1 |
         ForEach-Object {
             $message = $_.ToString()
             if ($message -match '^warning: teamy-whisper-native@[^:]+: Compiler family detection failed (?:since it does not define|due to error: (?:ToolFamilyMacroNotFound:|ToolExecError:.*"nvcc" "-E" .*detect_compiler_family\.c))') {

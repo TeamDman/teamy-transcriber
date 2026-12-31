@@ -118,7 +118,7 @@ impl StatusReport {
                 .fold(0_u64, u64::saturating_add)
         });
         let using_vram = total_dedicated_vram_bytes.map_or(
-            daemon.models.whisper_loaded || daemon.models.phone_loaded,
+            daemon.models.has_words() || daemon.models.phone_loaded,
             |bytes| bytes > 0,
         );
 

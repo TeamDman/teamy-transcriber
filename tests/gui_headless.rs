@@ -80,6 +80,9 @@ fn screenshots_render_two_layouts_without_overwriting_an_existing_capture() -> e
             "hotkeys",
             "event-log",
             "settings",
+            "models",
+            #[cfg(feature = "tinyasr-cpu")]
+            "draft",
             "live",
             "appendix",
             "history",

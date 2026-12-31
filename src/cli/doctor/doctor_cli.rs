@@ -4,8 +4,7 @@ use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::native_whisper::whisper::DEFAULT_MAX_DECODE_TOKENS;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
-use crate::paths::WhisperModelDir;
-use crate::transcription::LocalModelInventory;
+use crate::speech::SpeechEngine;
 use crate::transcription::NativeWhisperBackend;
 use crate::transcription::NativeWhisperConfig;
 use crate::transcription::RuntimeAssetStatus;
@@ -18,6 +17,7 @@ use std::time::Duration;
 /// Local paths and transcription-runtime readiness summary.
 #[derive(Facet, Debug)]
 pub struct DoctorReport {
+    pub speech: crate::speech::Inventory,
     pub app_home: String,
     pub app_home_exists: bool,
     pub cache_home: String,
@@ -34,7 +34,7 @@ pub struct DoctorReport {
     pub ffprobe_executable: String,
 }
 
-/// Report local application paths and native Rust Whisper readiness.
+/// Report local application paths and selected word engine readiness.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 pub struct DoctorArgs;
 
@@ -48,14 +48,53 @@ impl DoctorArgs {
         reason = "command invoke methods share the async CLI dispatch shape"
     )]
     pub async fn invoke(self, app_home: &AppHome, cache_home: &CacheHome) -> Result<CliOutput> {
-        let model_home = WhisperModelDir::resolve(app_home, cache_home)?;
-        let model_inventory = LocalModelInventory::inspect(model_home.as_ref())?;
-        let backend = NativeWhisperBackend::new(NativeWhisperConfig {
-            cuda: CudaWhisperOptions::default(),
-            model_dir: model_home.to_path_buf(),
-            max_decode_tokens: DEFAULT_MAX_DECODE_TOKENS,
-        });
-        let readiness = backend.readiness();
+        let speech = crate::speech::inventory(app_home, cache_home)?;
+        let selected = speech
+            .packages
+            .iter()
+            .find(|p| p.engine == speech.selected)
+            .ok_or_else(|| eyre::eyre!("missing selected speech model"))?;
+        let model_inventory = selected.files()?;
+        let (native_backend, model_status, weights_status, dims_status, tokenizer_status) =
+            match selected.engine {
+                SpeechEngine::Whisper => {
+                    let backend = NativeWhisperBackend::new(NativeWhisperConfig {
+                        cuda: CudaWhisperOptions::default(),
+                        model_dir: model_inventory.root.clone(),
+                        max_decode_tokens: DEFAULT_MAX_DECODE_TOKENS,
+                    });
+                    let ready = backend.readiness();
+                    (
+                        backend.capabilities().backend_id,
+                        ready.model_dir,
+                        ready.weights,
+                        ready.dims,
+                        ready.tokenizer,
+                    )
+                }
+                SpeechEngine::Tinyasr => {
+                    let present = if model_inventory.exists {
+                        RuntimeAssetStatus::Present
+                    } else {
+                        RuntimeAssetStatus::Missing
+                    };
+                    let weights = if selected.available {
+                        RuntimeAssetStatus::Present
+                    } else if model_inventory.file_count < 2 {
+                        RuntimeAssetStatus::Missing
+                    } else {
+                        RuntimeAssetStatus::Unavailable
+                    };
+                    // Dimensions and tokenizer are part of the verified ASR archive.
+                    (
+                        "tinyasr-int4-cpu-en".into(),
+                        present,
+                        weights,
+                        weights,
+                        weights,
+                    )
+                }
+            };
         let media_adapter = FfmpegMediaAdapter::from_environment();
 
         Ok(CliOutput::facet(
@@ -64,14 +103,15 @@ impl DoctorArgs {
                 app_home_exists: app_home.exists(),
                 cache_home: cache_home.display().to_string(),
                 cache_home_exists: cache_home.exists(),
-                model_home: model_home.display().to_string(),
+                model_home: model_inventory.root.display().to_string(),
+                speech,
                 model_home_exists: model_inventory.exists,
                 model_file_count: model_inventory.file_count,
-                native_backend: backend.capabilities().backend_id,
-                model_status: readiness.model_dir,
-                weights_status: readiness.weights,
-                dims_status: readiness.dims,
-                tokenizer_status: readiness.tokenizer,
+                native_backend,
+                model_status,
+                weights_status,
+                dims_status,
+                tokenizer_status,
                 ffmpeg_executable: media_adapter.ffmpeg_executable.display().to_string(),
                 ffprobe_executable: media_adapter.ffprobe_executable.display().to_string(),
             },

@@ -19,6 +19,11 @@ const ENDPOINT_FILE_NAME: &str = "daemon-endpoint.json";
 #[derive(Clone, Debug, Eq, PartialEq, Facet)]
 pub struct DaemonEndpoint {
     pub protocol: u32,
+    /// Older hosts must never silently discard a word-engine selection.
+    #[facet(default)]
+    pub speech_selection: bool,
+    #[facet(default)]
+    pub tinyasr_cpu: bool,
     pub pid: u32,
     pub address: String,
     pub started_at: String,
@@ -32,6 +37,8 @@ impl DaemonEndpoint {
     pub fn new(app_home: &AppHome, idle_timeout_minutes: u32, address: String) -> Self {
         Self {
             protocol: DAEMON_PROTOCOL_VERSION,
+            speech_selection: true,
+            tinyasr_cpu: cfg!(feature = "tinyasr-cpu"),
             pid: std::process::id(),
             address,
             started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),

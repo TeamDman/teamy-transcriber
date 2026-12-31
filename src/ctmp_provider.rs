@@ -10,7 +10,10 @@ use crate::cli::dot_bridge::request_share::DotBridgeRequestShareArgs;
 use crate::cli::dot_bridge::status::DotBridgeStatusArgs;
 use crate::cli::listen::ListenArgs;
 use crate::cli::microphone::transcribe::MicrophoneTranscribeArgs;
+#[cfg(feature = "tinyasr-cpu")]
+use crate::cli::model::compare::ModelCompareArgs;
 use crate::cli::model::show::ModelShowArgs;
+use crate::cli::model::speech::ModelSpeechArgs;
 use crate::cli::recording::show::RecordingShowArgs;
 use crate::cli::recording::start::RecordingStartArgs;
 use crate::cli::recording::stop::RecordingStopArgs;
@@ -259,6 +262,15 @@ async fn invoke(
         ["teamy-transcriber", "dot-bridge", "status"] => {
             invoke_op::<DotBridgeStatusArgs>(json, &(), &token, &events).await?;
         }
+        ["teamy-transcriber", "model", "speech"] => {
+            let service = (AppHome::resolve()?, CacheHome::resolve()?);
+            invoke_op::<ModelSpeechArgs>(json, &service, &token, &events).await?;
+        }
+        #[cfg(feature = "tinyasr-cpu")]
+        ["teamy-transcriber", "model", "compare"] => {
+            let service = (AppHome::resolve()?, CacheHome::resolve()?);
+            invoke_op::<ModelCompareArgs>(json, &service, &token, &events).await?;
+        }
         ["teamy-transcriber", "model", "show"] => {
             let service = (AppHome::resolve()?, CacheHome::resolve()?);
             invoke_op::<ModelShowArgs>(json, &service, &token, &events).await?;
@@ -354,6 +366,9 @@ mod tests {
         let root = &descriptor.commands[0];
 
         for path in [
+            "model speech",
+            #[cfg(feature = "tinyasr-cpu")]
+            "model compare",
             "recording show",
             "recording start",
             "recording stop",
@@ -475,6 +490,7 @@ mod tests {
 
         let sample_output = TranscribeOutput::from_files(
             vec![TranscribeFileOutput {
+                chunk_count: 1,
                 source: Some("clip.wav".into()),
                 recording_id: "00000000-0000-0000-0000-000000000001".into(),
                 text: "həloʊ".into(),
@@ -680,6 +696,11 @@ mod tests {
         check_empty::<DotBridgeStatusArgs>(
             descriptor,
             &["teamy-transcriber", "dot-bridge", "status"],
+            false,
+        )?;
+        check_empty::<ModelSpeechArgs>(
+            descriptor,
+            &["teamy-transcriber", "model", "speech"],
             false,
         )?;
         check_empty::<ModelShowArgs>(descriptor, &["teamy-transcriber", "model", "show"], false)?;

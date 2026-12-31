@@ -892,6 +892,9 @@ impl StudioApp {
         );
         self.session.poll();
         self.control_bar
+            .speech
+            .poll(&mut self.diagnostics, self.session.is_running(), ctx);
+        self.control_bar
             .poll(&mut self.settings, &mut self.session, ctx);
         #[cfg(feature = "dot")]
         self.sync_dot_delivery();

@@ -1,9 +1,13 @@
 use super::model_residency_summary::ModelResidencySummary;
 use crate::native_whisper::cuda::LoadProgressCallback;
 use crate::native_whisper::speech::DIRECTORY as SPEECH_MODEL_DIRECTORY;
+use crate::paths::AppHome;
 use crate::paths::PhoneModelDir;
 use crate::paths::WhisperModelDir;
 use crate::phone_runtime::PhoneChunk;
+use crate::speech::SpeechEngine;
+#[cfg(feature = "tinyasr-cpu")]
+use crate::speech::tiny::TinyModel;
 use crate::storage::RecordingStore;
 use crate::workflow::TranscriptionOptions;
 use crate::workflow::TranscriptionReport;
@@ -13,6 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::channel;
@@ -33,6 +38,7 @@ enum DaemonPhoneRequest {
 /// Dedicated thread hosting the `!Send` CUDA `PhoneModel` inside the resident daemon.
 struct DaemonPhoneWorker {
     model_dir: PhoneModelDir,
+    resident_device_bytes: usize,
     requests: Sender<DaemonPhoneRequest>,
     join: Option<JoinHandle<()>>,
 }
@@ -54,7 +60,7 @@ impl DaemonPhoneWorker {
         model_dir: &PhoneModelDir,
         progress: Option<LoadProgressCallback>,
     ) -> Result<Self> {
-        let (ready_tx, ready_rx) = channel::<std::result::Result<(), String>>();
+        let (ready_tx, ready_rx) = channel::<std::result::Result<usize, String>>();
         let (requests, request_rx) = channel();
         let dir_clone = model_dir.clone();
         let join = std::thread::Builder::new()
@@ -69,7 +75,7 @@ impl DaemonPhoneWorker {
                 };
                 match loaded {
                     Ok(model) => {
-                        if ready_tx.send(Ok(())).is_ok() {
+                        if ready_tx.send(Ok(model.resident_device_bytes())).is_ok() {
                             serve_phone_requests(&model, &request_rx);
                         }
                     }
@@ -80,7 +86,8 @@ impl DaemonPhoneWorker {
             })
             .map_err(|error| eyre::eyre!("could not start daemon phone model thread: {error}"))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(resident_device_bytes)) => Ok(Self {
+                resident_device_bytes,
                 model_dir: model_dir.clone(),
                 requests,
                 join: Some(join),
@@ -139,7 +146,8 @@ fn serve_phone_requests(
 /// them across concurrent CLI, CTMP, and Studio requests instead of duplicating GPU VRAM.
 #[derive(Debug)]
 pub struct SharedModelHost {
-    whisper: TranscriptionSession,
+    words: TranscriptionSession,
+    live_words: Weak<TranscriptionOptions>,
     whisper_model_dir: Option<WhisperModelDir>,
     phone: Option<DaemonPhoneWorker>,
     residency: Arc<Mutex<ModelResidencySummary>>,
@@ -150,38 +158,82 @@ impl SharedModelHost {
     #[must_use]
     pub fn new(residency: Arc<Mutex<ModelResidencySummary>>) -> Self {
         Self {
-            whisper: TranscriptionSession::default(),
+            words: TranscriptionSession::default(),
+            live_words: Weak::new(),
             whisper_model_dir: None,
             phone: None,
             residency,
         }
     }
 
-    /// Eagerly warm up the shared resident Whisper model with optional progress reporting.
+    pub(crate) fn for_home(residency: Arc<Mutex<ModelResidencySummary>>, home: &AppHome) -> Self {
+        Self {
+            words: TranscriptionSession::for_home(home),
+            ..Self::new(residency)
+        }
+    }
+
+    pub(crate) fn reserve_owner(&mut self) -> Result<Option<Arc<std::fs::File>>> {
+        self.words.slot.reserve()
+    }
+
+    fn compatible(&self, options: &TranscriptionOptions) -> Result<()> {
+        if let Some(held) = self.live_words.upgrade() {
+            eyre::ensure!(
+                held.engine == options.engine
+                    && held.model_dir == options.model_dir
+                    && held.cuda == options.cuda
+                    && held.max_decode_tokens == options.max_decode_tokens,
+                "another live session is using {}. Stop that session before switching word models or devices.",
+                held.engine.label()
+            );
+        }
+        Ok(())
+    }
+
+    /// The last lease is released only after every producer and queued final
+    /// result has drained. Holding one does not grant microphone access.
+    pub(crate) fn reserve_words(
+        &mut self,
+        options: TranscriptionOptions,
+    ) -> Result<Arc<TranscriptionOptions>> {
+        self.compatible(&options)?;
+        if let Some(active) = self.live_words.upgrade() {
+            return Ok(active);
+        }
+        let lease = Arc::new(options);
+        self.live_words = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    #[cfg(feature = "tinyasr-cpu")]
+    pub(crate) fn tiny_model(&self) -> Option<Arc<TinyModel>> {
+        self.words.tiny_model()
+    }
+
+    fn update_words(&mut self) {
+        self.whisper_model_dir = self.words.resident().and_then(|(engine, dir)| {
+            (engine == SpeechEngine::Whisper).then(|| WhisperModelDir::from(dir.to_path_buf()))
+        });
+        self.publish_residency();
+    }
+
+    /// Eagerly warm up the shared word model with optional progress reporting.
     ///
     /// Returns immediately without reallocating VRAM when the matching model is already resident.
     ///
     /// # Errors
     ///
     /// Returns an error if model validation or CUDA initialization fails.
-    pub fn warm_up_whisper(
+    pub fn warm_up_words(
         &mut self,
         options: &TranscriptionOptions,
         progress: Option<LoadProgressCallback>,
     ) -> Result<Duration> {
-        let dir = WhisperModelDir::from(options.model_dir.clone());
-        match self.whisper.warm_up_with_progress(options, progress) {
-            Ok(elapsed) => {
-                self.whisper_model_dir = Some(dir);
-                self.publish_residency();
-                Ok(elapsed)
-            }
-            Err(error) => {
-                self.whisper_model_dir = None;
-                self.publish_residency();
-                Err(error)
-            }
-        }
+        self.compatible(options)?;
+        let result = self.words.warm_up_with_progress(options, progress);
+        self.update_words();
+        result
     }
 
     /// Eagerly warm up the shared resident `PhoneticXeus` model with optional progress reporting.
@@ -213,12 +265,12 @@ impl SharedModelHost {
         Ok(elapsed)
     }
 
-    /// Transcribe a recording using the shared resident Whisper model.
+    /// Transcribe or resume using the same shared word-model owner.
     ///
     /// # Errors
     ///
     /// Returns an error if model validation, audio decoding, or inference fails.
-    pub fn transcribe_whisper(
+    pub fn transcribe_words(
         &mut self,
         store: &RecordingStore,
         recording_id: crate::domain::RecordingId,
@@ -226,17 +278,16 @@ impl SharedModelHost {
         resume: bool,
         cancellation: &CancellationScope,
     ) -> Result<TranscriptionReport> {
-        let dir = WhisperModelDir::from(options.model_dir.clone());
-        let result = if resume {
-            crate::workflow::resume_recording(store, recording_id, options, Some(cancellation))
-        } else {
-            self.whisper
-                .transcribe(store, recording_id, options, Some(cancellation), None)
-        };
-        if result.is_ok() {
-            self.whisper_model_dir = Some(dir);
-            self.publish_residency();
-        }
+        self.compatible(&options)?;
+        let result = self.words.transcribe_job(
+            store,
+            recording_id,
+            options,
+            Some(cancellation),
+            None,
+            resume,
+        );
+        self.update_words();
         result
     }
 
@@ -272,8 +323,13 @@ impl SharedModelHost {
 
     /// Unload all resident Whisper and `PhoneticXeus` models, freeing RAM and VRAM.
     pub fn unload_models(&mut self) -> bool {
-        let had_any = self.whisper_model_dir.is_some() || self.phone.is_some();
-        self.whisper = TranscriptionSession::default();
+        if self.live_words.strong_count() > 0 {
+            return false;
+        }
+        let had_any = self.words.resident().is_some()
+            || self.whisper_model_dir.is_some()
+            || self.phone.is_some();
+        self.words.unload();
         self.whisper_model_dir = None;
         self.phone = None;
         self.publish_residency();
@@ -288,20 +344,29 @@ impl SharedModelHost {
 
     fn publish_residency(&self) {
         if let Ok(mut guard) = self.residency.lock() {
+            guard.tinyasr_model_dir = self.words.resident().and_then(|(engine, dir)| {
+                (engine == SpeechEngine::Tinyasr).then(|| dir.display().to_string())
+            });
+            guard.tinyasr_loaded = guard.tinyasr_model_dir.is_some();
             guard.whisper_loaded = self.whisper_model_dir.is_some();
             guard.whisper_model_dir = self
                 .whisper_model_dir
                 .as_ref()
                 .map(|dir| dir.display().to_string());
             guard.phone_loaded = self.phone.is_some();
+            guard.phone_device_bytes = self
+                .phone
+                .as_ref()
+                .map(|worker| worker.resident_device_bytes);
             guard.phone_model_dir = self
                 .phone
                 .as_ref()
                 .map(|worker| worker.model_dir.display().to_string());
-            guard.vad_loaded = self
-                .whisper_model_dir
-                .as_ref()
-                .is_some_and(|dir| dir.join(SPEECH_MODEL_DIRECTORY).exists());
+            guard.vad_loaded = guard.tinyasr_loaded
+                || self
+                    .whisper_model_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.join(SPEECH_MODEL_DIRECTORY).exists());
         }
     }
 }

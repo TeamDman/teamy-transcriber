@@ -23,10 +23,13 @@ use crate::cli::microphone::MicrophoneListArgs;
 use crate::cli::microphone::MicrophoneListReport;
 use crate::cli::microphone::MicrophoneRecordArgs;
 use crate::cli::microphone::MicrophoneRecordReport;
+#[cfg(feature = "tinyasr-cpu")]
+use crate::cli::model::compare::ModelCompareArgs;
 use crate::cli::model::prepare::ModelPrepareArgs;
 use crate::cli::model::prepare::ModelPrepareReport;
 use crate::cli::model::prepare_phones::ModelPreparePhonesArgs;
 use crate::cli::model::prepare_vad::ModelPrepareVadArgs;
+use crate::cli::model::speech::ModelSpeechArgs;
 use crate::cli::output::OutputFormat;
 use crate::cli::phones::PhonesArgs;
 use crate::cli::phones::PhonesReport;
@@ -64,6 +67,7 @@ use crate::history::Preview as HistoryPreview;
 use crate::live_microphone::StudioTranscriptEvent;
 use crate::native_whisper::speech::SpeechModelManifest;
 use crate::recording_prune::PruneReport;
+use crate::speech::Inventory;
 use crate::transcript::MergedTranscriptEntry;
 use crate::transcription::NativeWhisperReadiness;
 use crate::ui_egui::headless::HeadlessReport;
@@ -113,6 +117,9 @@ const EXPLICIT_COMMAND_OUTPUT_SHAPES: &[(&Shape, &Shape)] = &[
     (MicrophoneListArgs::SHAPE, MicrophoneListReport::SHAPE),
     (MicrophoneRecordArgs::SHAPE, MicrophoneRecordReport::SHAPE),
     (ModelPrepareArgs::SHAPE, ModelPrepareReport::SHAPE),
+    (ModelSpeechArgs::SHAPE, Inventory::SHAPE),
+    #[cfg(feature = "tinyasr-cpu")]
+    (ModelCompareArgs::SHAPE, crate::speech::Comparison::SHAPE),
     (ModelPreparePhonesArgs::SHAPE, String::SHAPE),
     (ModelPrepareVadArgs::SHAPE, SpeechModelManifest::SHAPE),
     (PhonesArgs::SHAPE, PhonesReport::SHAPE),

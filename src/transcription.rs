@@ -69,6 +69,8 @@ pub struct TranscriptionRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranscriptionResult {
+    /// Model-produced clip-relative word times. Empty for backends without alignment.
+    pub words: Vec<crate::speech::TimedWord>,
     pub provenance: TranscriptProvenance,
     pub text: String,
 }
@@ -84,6 +86,14 @@ pub enum SpeechPlan {
 }
 
 pub trait TranscriptionBackend {
+    /// Model provenance and byte ranges for the raw result, where available.
+    fn recognition_info(
+        &self,
+        _words: &[crate::speech::TimedWord],
+    ) -> Option<crate::speech::RecognitionInfo> {
+        None
+    }
+
     /// Plan speech windows when the backend has a prepared detector.
     /// # Errors
     /// Returns an error for corrupt detector assets or invalid audio.
@@ -183,6 +193,7 @@ impl TranscriptionBackend for FakeTranscriptionBackend {
         Ok(TranscriptionResult {
             provenance: TranscriptProvenance::RawAsr,
             text: self.text.clone(),
+            words: Vec::new(),
         })
     }
 }
@@ -210,6 +221,7 @@ impl std::fmt::Debug for CachedSpeechModel {
 #[derive(Clone, Debug)]
 pub struct NativeWhisperBackend {
     config: NativeWhisperConfig,
+    revision: Option<String>,
     model_artifacts: Arc<OnceLock<Result<WhisperModelArtifacts, String>>>,
     cuda_runtime: Arc<OnceLock<Result<CudaWhisperRuntime, String>>>,
     speech_model: Arc<OnceLock<Result<CachedSpeechModel, String>>>,
@@ -219,6 +231,7 @@ impl NativeWhisperBackend {
     #[must_use]
     pub fn new(config: NativeWhisperConfig) -> Self {
         Self {
+            revision: crate::speech::snapshot_revision(&config.model_dir),
             config,
             model_artifacts: Arc::new(OnceLock::new()),
             cuda_runtime: Arc::new(OnceLock::new()),
@@ -229,6 +242,20 @@ impl NativeWhisperBackend {
     #[must_use]
     pub const fn config(&self) -> &NativeWhisperConfig {
         &self.config
+    }
+
+    pub(crate) fn revision_unchanged(&self) -> bool {
+        self.revision == crate::speech::snapshot_revision(&self.config.model_dir)
+    }
+
+    pub(crate) fn loaded(&self) -> bool {
+        self.cuda_runtime.get().is_some_and(Result::is_ok)
+    }
+
+    pub(crate) fn check_package(&self) -> Result<(), TranscriptionError> {
+        self.validate_model_configuration()?;
+        self.model_artifacts()?;
+        Ok(())
     }
 
     #[must_use]
@@ -344,6 +371,16 @@ impl NativeWhisperBackend {
 }
 
 impl TranscriptionBackend for NativeWhisperBackend {
+    fn recognition_info(
+        &self,
+        words: &[crate::speech::TimedWord],
+    ) -> Option<crate::speech::RecognitionInfo> {
+        Some(crate::speech::RecognitionInfo::new(
+            crate::speech::SpeechEngine::Whisper,
+            self.revision.clone(),
+            words,
+        ))
+    }
     fn detect_speech(
         &self,
         audio: &Path,
@@ -419,6 +456,7 @@ impl TranscriptionBackend for NativeWhisperBackend {
                         TranscriptionResult {
                             provenance: TranscriptProvenance::RawAsr,
                             text,
+                            words: Vec::new(),
                         },
                     )
                 };
@@ -460,13 +498,13 @@ impl TranscriptionBackend for NativeWhisperBackend {
     }
 }
 
-fn read_normalized_wav(path: &Path) -> Result<Vec<f32>, TranscriptionError> {
+pub(crate) fn read_normalized_wav(path: &Path) -> Result<Vec<f32>, TranscriptionError> {
     let mut reader = hound::WavReader::open(path)
         .map_err(|error| TranscriptionError::Audio(error.to_string()))?;
     let spec = reader.spec();
     if spec.sample_rate != crate::media::WHISPER_SAMPLE_RATE_HZ || spec.channels != 1 {
         return Err(TranscriptionError::Audio(format!(
-            "native Whisper expects 16 kHz mono WAV, found {} Hz / {} channels",
+            "word recognition expects 16 kHz mono WAV, found {} Hz / {} channels",
             spec.sample_rate, spec.channels
         )));
     }
@@ -478,7 +516,7 @@ fn read_normalized_wav(path: &Path) -> Result<Vec<f32>, TranscriptionError> {
         hound::SampleFormat::Int => {
             if spec.bits_per_sample > 16 {
                 return Err(TranscriptionError::Audio(format!(
-                    "native Whisper does not accept integer WAVs wider than 16 bits (found {})",
+                    "word recognition does not accept integer WAVs wider than 16 bits (found {})",
                     spec.bits_per_sample
                 )));
             }
@@ -564,10 +602,10 @@ pub enum TranscriptionError {
     EmptyAudioPath,
     #[error("transcription returned empty text")]
     EmptyResult,
-    #[error("native Whisper configuration is invalid: {0}")]
+    #[error("word recognition configuration is invalid: {0}")]
     Configuration(String),
-    #[error("native Whisper audio decoding failed: {0}")]
+    #[error("word recognition audio decoding failed: {0}")]
     Audio(String),
-    #[error("native Whisper inference failed: {0}")]
+    #[error("word recognition inference failed: {0}")]
     Inference(String),
 }

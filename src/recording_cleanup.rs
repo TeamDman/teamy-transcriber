@@ -41,7 +41,7 @@ pub(crate) fn is_completed_capture(store: &RecordingStore, recording: &Recording
         || recording
             .clips
             .iter()
-            .any(|clip| clip.status != ClipStatus::Transcribed)
+            .any(|clip| !matches!(clip.status, ClipStatus::Transcribed | ClipStatus::NoSpeech))
         || recording
             .transcripts
             .iter()
@@ -53,7 +53,11 @@ pub(crate) fn is_completed_capture(store: &RecordingStore, recording: &Recording
     // A zero-clip VAD plan means a successful no-speech result. Older phone
     // runs saved their output in phones.json instead of a transcript event.
     !recording.transcripts.is_empty()
-        || (recording.clip_plan.is_some() && recording.clips.is_empty())
+        || (recording.clip_plan.is_some()
+            && recording
+                .clips
+                .iter()
+                .all(|c| c.status == ClipStatus::NoSpeech))
         || store
             .recording_dir(recording.id)
             .join("phones.json")

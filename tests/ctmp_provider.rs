@@ -1,5 +1,9 @@
 #![cfg(feature = "ctmp-provider")]
 
+#[cfg(feature = "tinyasr-cpu")]
+#[path = "ctmp_provider/speech.rs"]
+mod speech;
+
 use cloud_terrastodon_ctmp::CtmpCallRequest;
 use cloud_terrastodon_ctmp::CtmpStreamEvent;
 use cloud_terrastodon_ctmp::Manifest;

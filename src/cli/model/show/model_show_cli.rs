@@ -3,8 +3,7 @@ use crate::native_whisper::selection::DEFAULT_REPOSITORY;
 use crate::native_whisper::selection::DEFAULT_REVISION;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
-use crate::paths::WhisperModelDir;
-use crate::transcription::LocalModelInventory;
+use crate::speech::SpeechEngine;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use facet::Facet;
@@ -16,6 +15,7 @@ pub struct ModelShowReport {
     exists: bool,
     file_count: usize,
     download_policy: String,
+    speech: crate::speech::Inventory,
 }
 
 /// Show the local model directory without downloading or modifying it.
@@ -71,16 +71,23 @@ impl ModelShowArgs {
     }
 
     fn report(app_home: &AppHome, cache_home: &CacheHome) -> Result<ModelShowReport> {
-        let model_home = WhisperModelDir::resolve(app_home, cache_home)?;
-        let inventory = LocalModelInventory::inspect(model_home)?;
-
+        let speech = crate::speech::inventory(app_home, cache_home)?;
+        let package = speech
+            .packages
+            .iter()
+            .find(|p| p.engine == speech.selected)
+            .ok_or_else(|| eyre::eyre!("missing selected speech profile"))?;
+        let inventory = package.files()?;
+        let download_policy=match speech.selected{
+            SpeechEngine::Tinyasr=>"Select the pinned TinyASR and Silero files with model speech --engine tinyasr --model-dir <folder> --save. No automatic download.".to_string(),
+            SpeechEngine::Whisper=>format!("Use hf download {DEFAULT_REPOSITORY} --revision {DEFAULT_REVISION} --quiet then teamy-transcriber model prepare for the default Whisper package.")
+        };
         Ok(ModelShowReport {
+            speech,
             path: inventory.root.display().to_string(),
             exists: inventory.exists,
             file_count: inventory.file_count,
-            download_policy: format!(
-                "download explicitly with hf download {DEFAULT_REPOSITORY} --revision {DEFAULT_REVISION} --quiet; then run teamy-transcriber model prepare"
-            ),
+            download_policy,
         })
     }
 }

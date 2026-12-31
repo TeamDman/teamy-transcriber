@@ -12,7 +12,7 @@ categories = ["multimedia::audio", "command-line-utilities"]
 documentation = "https://github.com/TeamDman/teamy-transcriber"
 
 [workspace]
-exclude = ["native", "tools/rust-whisperx-bench"]
+exclude = ["native", "tools/rust-whisperx-bench", "vendor/tinyasr"]
 
 [dependencies]
 tempfile = "3.27.0"
@@ -21,6 +21,10 @@ cloud_terrastodon_ctmp = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodo
 cloud_terrastodon_ctmp_vox = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049", optional = true }
 cloud_terrastodon_registry = { git = "https://github.com/AAFC-Cloud/Cloud-Terrastodon.git", rev = "559e66dfd06a22d0cf4eb9066d1f53f5540b9049" }
 teamy-whisper-native = { path = "native" }
+# Pinned source-only snapshot, no upstream build scripts or model downloads.
+# See vendor/tinyasr/PROVENANCE.md before distribution.
+tinyasr = { path = "vendor/tinyasr", optional = true }
+flate2 = { version = "=1.1.11", optional = true }
 arbitrary = { version = "1.4.1", features = ["derive"] }
 arboard = { version = "3.6.1", default-features = false }
 ash = "0.38"
@@ -92,10 +96,15 @@ windows = { version = "0.62.2", features = [
 
 [features]
 default = ["ctmp-provider"]
+tinyasr-cpu = ["dep:tinyasr", "dep:flate2"]
 dot = ["dep:teamy-dot-bridge-protocol", "dep:teamy-broker-sdk"]
 ctmp-provider = ["dep:cloud_terrastodon_ctmp", "dep:cloud_terrastodon_ctmp_vox"]
 extended_observability = []
 tracy = ["extended_observability", "dep:tracing-tracy"]
+
+# The integer kernels run in real time, including in Studio development builds.
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 [build-dependencies]
 embed-resource = "3.0.6"

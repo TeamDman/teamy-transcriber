@@ -1,3 +1,4 @@
+use super::LiveWordLease;
 use super::backlog_job_kind::BacklogJobKind;
 use super::daemon_response::DaemonResponse;
 use super::daemon_transport::write_json_line;
@@ -7,7 +8,6 @@ use super::mic_session_lease::MicSessionLease;
 use super::priority_inference_scheduler::PriorityInferenceScheduler;
 use super::session_event::SessionEvent;
 use super::shared_model_host::SharedModelHost;
-use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::live_transcribe_args::resolve_save_transcript_dir;
 use crate::cli::live_transcribe_mode::LiveTranscribeMode;
 use crate::domain::AppState;
@@ -19,12 +19,12 @@ use crate::live_microphone::StudioTranscriptFile;
 use crate::live_microphone::TranscriptFile;
 use crate::live_microphone::TranscriptStream;
 use crate::media::AudioProfile;
-use crate::native_whisper::selection::validate_prepared;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
-use crate::paths::WhisperModelDir;
+use crate::speech::Profile;
+use crate::speech::SpeechEngine;
 use crate::storage::RecordingStore;
 use crate::workflow::TranscriptionOptions;
 use crate::workflow::prepare_recording;
@@ -33,7 +33,6 @@ use chrono::SecondsFormat;
 use chrono::Utc;
 use eyre::Result;
 use eyre::bail;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -48,6 +47,7 @@ pub(crate) struct DaemonListenSession {
     pub(crate) mode: LiveTranscribeMode,
     pub(crate) duration_ms: Option<u64>,
     pub(crate) chunk_duration_ms: u64,
+    pub(crate) engine: Option<SpeechEngine>,
     pub(crate) model_dir: Option<String>,
     pub(crate) phone_model_dir: Option<String>,
     pub(crate) keep_recording: bool,
@@ -66,7 +66,7 @@ impl DaemonListenSession {
         &self,
         app_home: &AppHome,
         cache_home: &CacheHome,
-    ) -> Result<(WhisperModelDir, Option<PhoneModelDir>)> {
+    ) -> Result<(Option<TranscriptionOptions>, Option<PhoneModelDir>)> {
         let includes_words = matches!(
             self.mode,
             LiveTranscribeMode::Words | LiveTranscribeMode::WordsAndPhonemes
@@ -78,13 +78,24 @@ impl DaemonListenSession {
         if self.phone_model_dir.is_some() && !includes_phonemes {
             bail!("--phone-model-dir requires phonemes or words-and-phonemes");
         }
-        let whisper_dir = self.model_dir.as_ref().map_or_else(
-            || WhisperModelDir::resolve(app_home, cache_home),
-            |path| Ok(WhisperModelDir::from(PathBuf::from(path))),
-        )?;
-        if includes_words {
-            validate_prepared(&whisper_dir)?;
-        }
+        let words = if includes_words {
+            let profile =
+                Profile::resolve(app_home, cache_home, self.engine, self.model_dir.as_deref())?;
+            profile.validate()?;
+            Some(TranscriptionOptions {
+                engine: profile.engine,
+                cuda: profile.cuda()?,
+                model_dir: profile.dir,
+                max_decode_tokens: 448,
+                chunk_duration_us: None,
+                profile: AudioProfile::Original,
+            })
+        } else {
+            if self.engine.is_some() {
+                bail!("--engine requires words or words-and-phonemes");
+            }
+            None
+        };
         let phone_dir = if includes_phonemes {
             Some(PhoneModelDir::resolve(
                 app_home,
@@ -93,7 +104,7 @@ impl DaemonListenSession {
         } else {
             None
         };
-        Ok((whisper_dir, phone_dir))
+        Ok((words, phone_dir))
     }
 
     /// Drive a leased live session until duration elapses, cancellation fires, or IPC closes.
@@ -110,7 +121,7 @@ impl DaemonListenSession {
         mut lease: MicSessionLease,
         writer: &mut W,
         app_home: &AppHome,
-        whisper_dir: WhisperModelDir,
+        word_lease: Option<LiveWordLease>,
         phone_dir: Option<PhoneModelDir>,
         scheduler: &Arc<PriorityInferenceScheduler<SharedModelHost>>,
         daemon_cancel: &CancellationToken,
@@ -133,6 +144,9 @@ impl DaemonListenSession {
         let source_label = format!("{} ({})", self.label, lease.device_key());
         let session_token = lease.cancellation_token().clone();
         let mut window_buffer = LiveWindowBuffer::new(self.chunk_duration_ms);
+        #[cfg(feature = "tinyasr-cpu")]
+        window_buffer.configure_detector(word_lease.as_ref());
+        let words = word_lease.as_ref().map(|guard| &guard.options);
         let mut level_state = (0.0_f32, 0.0_f64, 0_usize, Instant::now());
 
         loop {
@@ -150,7 +164,7 @@ impl DaemonListenSession {
             match tokio::time::timeout(wait_limit, lease.audio_receiver_mut().recv()).await {
                 Ok(Ok(chunk)) => {
                     maybe_emit_audio_level(&lease, &session_id, &chunk.samples, &mut level_state);
-                    window_buffer.push(&chunk);
+                    window_buffer.push(&chunk)?;
                 }
                 Ok(Err(RecvError::Lagged(skipped))) => {
                     tracing::warn!(session_id = %session_id, skipped, "Live session lagged behind mic broadcast");
@@ -163,7 +177,7 @@ impl DaemonListenSession {
                 && !self
                     .emit_captured_window(
                         &store,
-                        &whisper_dir,
+                        words,
                         phone_dir.as_ref(),
                         &session_id,
                         &source_label,
@@ -194,7 +208,7 @@ impl DaemonListenSession {
             let _ = self
                 .emit_captured_window(
                     &store,
-                    &whisper_dir,
+                    words,
                     phone_dir.as_ref(),
                     &session_id,
                     &source_label,
@@ -242,7 +256,7 @@ impl DaemonListenSession {
     async fn emit_captured_window<W>(
         &self,
         store: &RecordingStore,
-        whisper_dir: &WhisperModelDir,
+        words: Option<&Arc<TranscriptionOptions>>,
         phone_dir: Option<&PhoneModelDir>,
         session_id: &str,
         source_label: &str,
@@ -261,7 +275,7 @@ impl DaemonListenSession {
     {
         let Some(event) = transcribe_live_window(
             store,
-            whisper_dir,
+            words,
             phone_dir,
             self.mode,
             self.keep_recording,
@@ -299,7 +313,7 @@ impl DaemonListenSession {
 )]
 async fn transcribe_live_window(
     store: &RecordingStore,
-    whisper_dir: &WhisperModelDir,
+    words: Option<&Arc<TranscriptionOptions>>,
     phone_dir: Option<&PhoneModelDir>,
     mode: LiveTranscribeMode,
     keep_recording: bool,
@@ -312,7 +326,7 @@ async fn transcribe_live_window(
     cancel_token: &CancellationToken,
 ) -> Result<Option<SessionEvent>> {
     let store_owned = RecordingStore::new(store.root());
-    let whisper_dir_owned = whisper_dir.clone();
+    let words_owned = words.map(Arc::clone);
     let phone_dir_owned = phone_dir.cloned();
     let session_id_owned = session_id.to_owned();
     let (_job_id, result_rx) = scheduler.submit(
@@ -324,7 +338,7 @@ async fn transcribe_live_window(
             run_live_window_inference(
                 model_host,
                 &store_owned,
-                &whisper_dir_owned,
+                words_owned.as_ref(),
                 phone_dir_owned.as_ref(),
                 mode,
                 keep_recording,
@@ -353,7 +367,7 @@ async fn transcribe_live_window(
 fn run_live_window_inference(
     model_host: &mut SharedModelHost,
     store: &RecordingStore,
-    whisper_dir: &WhisperModelDir,
+    words: Option<&Arc<TranscriptionOptions>>,
     phone_dir: Option<&PhoneModelDir>,
     mode: LiveTranscribeMode,
     keep_recording: bool,
@@ -402,14 +416,9 @@ fn run_live_window_inference(
         mode,
         LiveTranscribeMode::Words | LiveTranscribeMode::WordsAndPhonemes
     ) {
-        let options = TranscriptionOptions {
-            cuda: resolve_cuda_whisper_options()?,
-            model_dir: whisper_dir.to_path_buf(),
-            max_decode_tokens: 448,
-            chunk_duration_us: None,
-            profile: AudioProfile::Original,
-        };
-        let report = model_host.transcribe_whisper(store, id, options, false, cancellation)?;
+        let options = words.ok_or_else(|| eyre::eyre!("live word engine was not reserved"))?;
+        let report =
+            model_host.transcribe_words(store, id, (**options).clone(), false, cancellation)?;
         report
             .chunks
             .into_iter()

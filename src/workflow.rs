@@ -32,9 +32,12 @@ use crate::media::apply_audio_profile;
 use crate::media::plan_time_chunks;
 use crate::native_whisper::cuda::CudaWhisperOptions;
 use crate::native_whisper::cuda::LoadProgressCallback;
+use crate::paths::AppHome;
+use crate::speech::WordSlot;
 use crate::storage::RecordingStore;
-use crate::transcription::NativeWhisperBackend;
-use crate::transcription::NativeWhisperConfig;
+mod resident_words;
+use crate::speech::SpeechEngine;
+use crate::speech::TimedWord;
 use crate::transcription::SpeechPlan;
 use crate::transcription::TranscriptionBackend;
 use crate::transcription::TranscriptionError;
@@ -43,6 +46,7 @@ use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
+use resident_words::ResidentWords;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -51,7 +55,6 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
-use std::time::Instant;
 use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use thiserror::Error;
@@ -112,6 +115,7 @@ impl MediaToolConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranscriptionOptions {
+    pub engine: SpeechEngine,
     pub cuda: CudaWhisperOptions,
     pub model_dir: PathBuf,
     pub max_decode_tokens: usize,
@@ -121,6 +125,8 @@ pub struct TranscriptionOptions {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranscribedChunk {
+    /// Clip-relative words. Empty when only the clip itself was aligned.
+    pub words: Vec<TimedWord>,
     pub clip_id: ClipId,
     pub transcript_id: TranscriptId,
     pub source_range: TimeRange,
@@ -142,10 +148,23 @@ pub struct TranscriptionReport {
 /// the session releases it, including joining the native CUDA inference thread.
 #[derive(Debug, Default)]
 pub struct TranscriptionSession {
-    backend: Option<NativeWhisperBackend>,
+    backend: Option<ResidentWords>,
+    pub(crate) slot: WordSlot,
 }
 
 impl TranscriptionSession {
+    pub(crate) fn for_home(home: &AppHome) -> Self {
+        Self {
+            backend: None,
+            slot: WordSlot::for_home(home),
+        }
+    }
+
+    pub(crate) fn unload(&mut self) {
+        self.backend = None;
+        self.slot.release();
+    }
+
     /// Transcribe a recording with a model retained across successful requests.
     ///
     /// # Errors
@@ -160,22 +179,29 @@ impl TranscriptionSession {
         stop_requested: Option<&CancellationScope>,
         progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<TranscriptionReport> {
-        let config = NativeWhisperConfig {
-            model_dir: options.model_dir,
-            cuda: options.cuda,
-            max_decode_tokens: options.max_decode_tokens,
-        };
-        if self
-            .backend
-            .as_ref()
-            .is_none_or(|backend| backend.config() != &config)
-        {
-            self.backend = Some(NativeWhisperBackend::new(config));
+        self.transcribe_job(
+            store,
+            recording_id,
+            options,
+            stop_requested,
+            progress,
+            false,
+        )
+    }
+
+    pub(crate) fn transcribe_job(
+        &mut self,
+        store: &RecordingStore,
+        recording_id: RecordingId,
+        options: TranscriptionOptions,
+        stop_requested: Option<&CancellationScope>,
+        progress: Option<&mut dyn FnMut(usize, usize)>,
+        resume: bool,
+    ) -> Result<TranscriptionReport> {
+        if let Some(stop) = stop_requested {
+            stop.bail_if_cancelled()?;
         }
-        let backend = self
-            .backend
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("transcription session has no backend"))?;
+        self.activate(&options, false, None)?;
         let result = transcribe_recording_inner(
             store,
             recording_id,
@@ -183,16 +209,18 @@ impl TranscriptionSession {
             options.profile,
             stop_requested,
             progress,
-            backend,
-            false,
+            self.backend()?,
+            resume,
         );
-        if result.is_err() {
-            self.backend = None;
+        // A bad input must not evict a live model. An initialization error
+        // must not permanently poison the next request either.
+        if self.resident().is_none() {
+            self.unload();
         }
         result
     }
 
-    /// Eagerly load the resident Whisper weights and CUDA runtime.
+    /// Eagerly load the selected word recognizer.
     ///
     /// # Errors
     ///
@@ -201,7 +229,7 @@ impl TranscriptionSession {
         self.warm_up_with_progress(options, None)
     }
 
-    /// Eagerly load the resident Whisper weights and CUDA runtime while
+    /// Eagerly load the selected word recognizer while
     /// forwarding real loading progress updates.
     ///
     /// # Errors
@@ -212,47 +240,7 @@ impl TranscriptionSession {
         options: &TranscriptionOptions,
         on_progress: Option<LoadProgressCallback>,
     ) -> Result<Duration> {
-        let config = NativeWhisperConfig {
-            model_dir: options.model_dir.clone(),
-            cuda: options.cuda,
-            max_decode_tokens: options.max_decode_tokens,
-        };
-        if self
-            .backend
-            .as_ref()
-            .is_none_or(|backend| backend.config() != &config)
-        {
-            self.backend = Some(NativeWhisperBackend::new(config));
-        }
-        let backend = self
-            .backend
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("transcription session has no backend"))?;
-        let backend_id = backend.capabilities().backend_id;
-        let model_dir = backend.config().model_dir.display().to_string();
-        tracing::info!(
-            backend_id = %backend_id,
-            model_dir = %model_dir,
-            "Loading Whisper model..."
-        );
-        let started = Instant::now();
-        let result = backend.warm_up_with_progress(on_progress);
-        let elapsed = started.elapsed();
-        match result {
-            Ok(()) => {
-                tracing::info!(
-                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                    backend_id = %backend_id,
-                    model_dir = %model_dir,
-                    "Whisper model ready"
-                );
-                Ok(elapsed)
-            }
-            Err(error) => {
-                self.backend = None;
-                Err(eyre::eyre!("{error}"))
-            }
-        }
+        self.activate(options, true, on_progress)
     }
 }
 
@@ -851,6 +839,7 @@ pub fn transcribe_recording(
         store,
         recording_id,
         TranscriptionOptions {
+            engine: SpeechEngine::Whisper,
             cuda: CudaWhisperOptions::default(),
             model_dir,
             max_decode_tokens,
@@ -884,6 +873,7 @@ pub fn transcribe_recording_with_cancellation(
         store,
         recording_id,
         TranscriptionOptions {
+            engine: SpeechEngine::Whisper,
             cuda: CudaWhisperOptions::default(),
             model_dir,
             max_decode_tokens,
@@ -916,6 +906,7 @@ pub fn transcribe_recording_with_profile_and_cancellation(
         store,
         recording_id,
         TranscriptionOptions {
+            engine: SpeechEngine::Whisper,
             cuda: CudaWhisperOptions::default(),
             model_dir,
             max_decode_tokens,
@@ -963,19 +954,12 @@ pub fn resume_recording(
     options: TranscriptionOptions,
     stop_requested: Option<&CancellationScope>,
 ) -> Result<TranscriptionReport> {
-    let backend = NativeWhisperBackend::new(NativeWhisperConfig {
-        model_dir: options.model_dir,
-        cuda: options.cuda,
-        max_decode_tokens: options.max_decode_tokens,
-    });
-    transcribe_recording_inner(
+    TranscriptionSession::default().transcribe_job(
         store,
         recording_id,
-        options.chunk_duration_us,
-        options.profile,
+        options,
         stop_requested,
         None,
-        &backend,
         true,
     )
 }
@@ -1033,6 +1017,16 @@ fn transcribe_recording_inner(
         progress(0, total_clips);
     }
     let mut chunks = Vec::with_capacity(clips.len());
+    let mut processed = 0usize;
+    let mut advance = |chunk: Option<TranscribedChunk>| {
+        if let Some(chunk) = chunk {
+            chunks.push(chunk);
+        }
+        processed += 1;
+        if let Some(progress) = progress.as_deref_mut() {
+            progress(processed, total_clips);
+        }
+    };
     let mut cancelled = false;
     for group in clips.chunks(backend.batch_capacity().clamp(1, 8)) {
         if should_stop() {
@@ -1041,30 +1035,12 @@ fn transcribe_recording_inner(
         }
         let mut pending = Vec::new();
         for clip in group {
-            let saved = if reuse_completed
-                && matches!(clip.status, ClipStatus::Transcribed | ClipStatus::Edited)
-            {
-                state.recording(recording_id).and_then(|recording| {
-                    recording
-                        .transcripts
-                        .iter()
-                        .rev()
-                        .find(|transcript| transcript.clip_id == clip.id)
-                })
-            } else {
-                None
-            };
-            if let Some(saved) = saved {
-                chunks.push(TranscribedChunk {
-                    clip_id: clip.id,
-                    transcript_id: saved.id,
-                    source_range: clip.source_range,
-                    audio_path: normalized_path.clone(),
-                    text: saved.text.clone(),
-                });
-                if let Some(progress) = progress.as_deref_mut() {
-                    progress(chunks.len(), total_clips);
-                }
+            if reuse_completed && clip.status == ClipStatus::NoSpeech {
+                advance(None);
+                continue;
+            }
+            if reuse_completed && let Some(saved) = batch.completed_chunk(&state, clip) {
+                advance(Some(saved));
             } else {
                 pending.push(clip.clone());
             }
@@ -1072,16 +1048,12 @@ fn transcribe_recording_inner(
         if pending.is_empty() {
             continue;
         }
-        cancelled = batch.run(&mut state, &pending, &mut should_stop, &mut |chunk| {
-            chunks.push(chunk);
-            if let Some(progress) = progress.as_deref_mut() {
-                progress(chunks.len(), total_clips);
-            }
-        })?;
+        cancelled = batch.run(&mut state, &pending, &mut should_stop, &mut advance)?;
         if cancelled {
             break;
         }
     }
+    let no_speech = no_speech || (!cancelled && processed > 0 && chunks.is_empty());
     chunks.sort_by_key(|chunk| chunk.source_range.start_us);
     Ok(TranscriptionReport {
         backend_id,
@@ -1234,12 +1206,69 @@ struct BatchWorkflow<'a> {
 }
 
 impl BatchWorkflow<'_> {
+    /// Reuse only the latest completed version for this clip, keeping its alignment.
+    fn completed_chunk(&self, state: &AppState, clip: &Clip) -> Option<TranscribedChunk> {
+        if !matches!(clip.status, ClipStatus::Transcribed | ClipStatus::Edited) {
+            return None;
+        }
+        let saved = state
+            .recording(self.recording_id)?
+            .transcripts
+            .iter()
+            .rev()
+            .find(|transcript| transcript.clip_id == clip.id)?;
+        Some(TranscribedChunk {
+            clip_id: clip.id,
+            transcript_id: saved.id,
+            words: saved
+                .recognition
+                .as_ref()
+                .map_or_else(Vec::new, |info| info.aligned(&saved.text)),
+            source_range: clip.source_range,
+            audio_path: self.normalized_path.to_path_buf(),
+            text: saved.text.clone(),
+        })
+    }
+
+    fn begin_request(&self, state: &mut AppState, clip: &Clip) -> Result<TranscriptionRequest> {
+        self.store
+            .apply_command(
+                state,
+                Command::BeginTranscription {
+                    recording_id: self.recording_id,
+                    clip_id: clip.id,
+                },
+            )
+            .wrap_err("failed to persist transcription start state")?;
+        let audio_path = if clip.source_range == self.full_range {
+            self.normalized_path.to_path_buf()
+        } else {
+            WavMediaAdapter
+                .prepare_clip(
+                    self.normalized_path,
+                    &self
+                        .store
+                        .recording_dir(self.recording_id)
+                        .join("audio")
+                        .join("clips"),
+                    clip.source_range,
+                    clip.id,
+                )?
+                .path
+        };
+        Ok(TranscriptionRequest {
+            recording_id: self.recording_id,
+            clip_id: clip.id,
+            audio_path,
+        })
+    }
+
     fn run(
         &self,
         state: &mut AppState,
         clips: &[Clip],
         should_stop: &mut dyn FnMut() -> bool,
-        on_complete: &mut dyn FnMut(TranscribedChunk),
+        on_complete: &mut dyn FnMut(Option<TranscribedChunk>),
     ) -> Result<bool> {
         let outcome = self.transcribe(state, clips, should_stop, on_complete);
         if outcome.is_err() {
@@ -1298,43 +1327,14 @@ impl BatchWorkflow<'_> {
         state: &mut AppState,
         clips: &[Clip],
         should_stop: &mut dyn FnMut() -> bool,
-        on_complete: &mut dyn FnMut(TranscribedChunk),
+        on_complete: &mut dyn FnMut(Option<TranscribedChunk>),
     ) -> Result<bool> {
         let mut requests = Vec::with_capacity(clips.len());
         for clip in clips {
             if should_stop() {
                 return Ok(true);
             }
-            self.store
-                .apply_command(
-                    state,
-                    Command::BeginTranscription {
-                        recording_id: self.recording_id,
-                        clip_id: clip.id,
-                    },
-                )
-                .wrap_err("failed to persist transcription start state")?;
-            let audio_path = if clip.source_range == self.full_range {
-                self.normalized_path.to_path_buf()
-            } else {
-                WavMediaAdapter
-                    .prepare_clip(
-                        self.normalized_path,
-                        &self
-                            .store
-                            .recording_dir(self.recording_id)
-                            .join("audio")
-                            .join("clips"),
-                        clip.source_range,
-                        clip.id,
-                    )?
-                    .path
-            };
-            requests.push(TranscriptionRequest {
-                recording_id: self.recording_id,
-                clip_id: clip.id,
-                audio_path,
-            });
+            requests.push(self.begin_request(state, clip)?);
         }
         let mut completed = 0;
         let mut persist_error = None;
@@ -1347,16 +1347,55 @@ impl BatchWorkflow<'_> {
                         ));
                     }
                     let clip = &clips[index];
+                    let recognition = self.backend.recognition_info(&result.words);
+                    if result.provenance == TranscriptProvenance::RawAsr
+                        && result.words.is_empty()
+                        && result.text.trim().is_empty()
+                        && let Some(info) = recognition.as_ref()
+                        && info.engine == crate::speech::SpeechEngine::Tinyasr
+                    {
+                        self.store
+                            .apply_command(
+                                state,
+                                Command::CompleteWithoutSpeech {
+                                    recording_id: self.recording_id,
+                                    clip_id: clip.id,
+                                    recognition: info.clone(),
+                                },
+                            )
+                            .map_err(|error| {
+                                let message = error.to_string();
+                                persist_error = Some(
+                                    eyre::eyre!(error).wrap_err("failed to save no-speech outcome"),
+                                );
+                                TranscriptionError::Inference(message)
+                            })?;
+                        completed += 1;
+                        on_complete(None);
+                        return Ok(());
+                    }
                     let transcript_id = TranscriptId::new();
                     self.store
                         .apply_command(
                             state,
-                            Command::CommitTranscript {
-                                recording_id: self.recording_id,
-                                clip_id: clip.id,
-                                transcript_id,
-                                provenance: result.provenance,
-                                text: result.text.clone(),
+                            if let Some(recognition) = recognition
+                                && result.provenance == TranscriptProvenance::RawAsr
+                            {
+                                Command::CommitRecognition {
+                                    recording_id: self.recording_id,
+                                    clip_id: clip.id,
+                                    transcript_id,
+                                    text: result.text.clone(),
+                                    recognition,
+                                }
+                            } else {
+                                Command::CommitTranscript {
+                                    recording_id: self.recording_id,
+                                    clip_id: clip.id,
+                                    transcript_id,
+                                    provenance: result.provenance,
+                                    text: result.text.clone(),
+                                }
                             },
                         )
                         .map_err(|error| {
@@ -1367,19 +1406,20 @@ impl BatchWorkflow<'_> {
                             TranscriptionError::Inference(message)
                         })?;
                     completed += 1;
-                    on_complete(TranscribedChunk {
+                    on_complete(Some(TranscribedChunk {
                         clip_id: clip.id,
                         transcript_id,
                         source_range: clip.source_range,
                         audio_path: requests[index].audio_path.clone(),
                         text: result.text,
-                    });
+                        words: result.words,
+                    }));
                     Ok(())
                 });
         if let Some(error) = persist_error {
             return Err(error);
         }
-        let cancelled = outcome.wrap_err("native Whisper transcription failed")?;
+        let cancelled = outcome.wrap_err("word recognition failed")?;
         if !cancelled && completed != clips.len() {
             bail!("backend omitted a transcript without cancelling");
         }

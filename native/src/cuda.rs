@@ -2,6 +2,7 @@ use crate::CudaDeviceIndex;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::ffi::c_char;
 use std::ffi::c_void;
@@ -139,8 +140,13 @@ fn checked(code: i32) -> Result<()> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Device(NonNull<c_void>);
+pub(crate) struct Device(NonNull<c_void>, Cell<usize>);
 impl Device {
+    /// Owned payloads only. Slices share the original allocation and count once.
+    pub(crate) fn resident_buffer_bytes(&self) -> usize {
+        self.1.get()
+    }
+
     pub fn free_bytes(&self) -> Result<usize> {
         let mut bytes = 0;
         // SAFETY: output pointer is valid and the owned CUDA context is live.
@@ -153,6 +159,7 @@ impl Device {
         checked(unsafe { tw_create(&mut raw, index.get(), i32::from(tf32)) })?;
         Ok(Rc::new(Self(
             NonNull::new(raw).ok_or_else(|| anyhow!("null CUDA session"))?,
+            Cell::new(0),
         )))
     }
     pub fn sync(&self) -> Result<()> {
@@ -168,11 +175,14 @@ impl Device {
         // SAFETY: checked size fits bytes; the allocation is exclusively owned below.
         checked(unsafe { tw_alloc(self.0.as_ptr(), &mut raw, n) })?;
         let raw = NonNull::new(raw).ok_or_else(|| anyhow!("null CUDA buffer"))?;
+        let bytes = n * size_of::<f32>();
+        self.1.set(self.1.get() + bytes);
         Ok(Buffer {
             raw,
             n,
             allocation: Rc::new(Allocation {
                 raw,
+                bytes,
                 device: Rc::clone(self),
             }),
         })
@@ -193,6 +203,7 @@ impl Drop for Device {
 /// The base allocation owns the only free; checked subranges keep it alive.
 #[derive(Debug)]
 struct Allocation {
+    bytes: usize,
     raw: NonNull<f32>,
     device: Rc<Device>,
 }
@@ -200,6 +211,7 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         // SAFETY: all subranges are gone; the live session synchronizes before free.
         unsafe { tw_free(self.device.0.as_ptr(), self.raw.as_ptr()) };
+        self.device.1.set(self.device.1.get() - self.bytes);
     }
 }
 

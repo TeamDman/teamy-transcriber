@@ -184,6 +184,7 @@ pub fn prepare_safetensors_model(
             output_dir,
         )?;
     }
+    crate::speech::record_origin(source_dir, output_dir)?;
     partial_output.commit();
     Ok(artifacts)
 }

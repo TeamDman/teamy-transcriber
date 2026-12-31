@@ -4,7 +4,6 @@ use super::transcribe_file_output::TranscribeFileOutput;
 use super::transcribe_output::TranscribeOutput;
 use super::transcribe_segment::TranscribeSegment;
 use super::transcribe_subspace::TranscribeSubspace;
-use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
 use crate::cli::decode_token_limit::DecodeTokenLimit;
 use crate::cli::output::CliOutput;
 use crate::cli::output::CliOutputValue;
@@ -19,13 +18,13 @@ use crate::domain::SourceAsset;
 use crate::media::AudioProfile;
 use crate::media::MediaAdapter;
 use crate::media::WavMediaAdapter;
-use crate::native_whisper::model::inspect_model_dir;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
-use crate::paths::WhisperModelDir;
 use crate::phone_runtime::PhoneChunk;
+use crate::speech::Profile;
+use crate::speech::SpeechEngine;
 use crate::storage::RecordingStore;
 use crate::workflow::TranscriptionOptions;
 use crate::workflow::TranscriptionSession;
@@ -66,10 +65,13 @@ pub struct TranscribeArgs {
     /// Override the source kind inferred from its extension.
     #[facet(args::named)]
     pub kind: Option<RecordingKind>,
-    /// Override the selected Whisper model; text mode only.
+    /// Override the word recognizer for this job only (whisper or tinyasr).
+    #[facet(args::named)]
+    pub engine: Option<SpeechEngine>,
+    /// Override its model package. Without --engine, this is a Whisper override.
     #[facet(args::named)]
     pub model_dir: Option<String>,
-    /// Emit `PhoneticXeus` IPA phones instead of Whisper text.
+    /// Emit only `PhoneticXeus` IPA phones.
     #[facet(args::named, args::alias = "phones", default)]
     #[arbitrary(default)]
     pub phonemes: bool,
@@ -150,6 +152,7 @@ impl ProviderOperation for TranscribeArgs {
 
 #[derive(Debug, Facet)]
 struct TranscribeReport {
+    segments: Vec<TranscribeSegment>,
     recording_id: String,
     text: String,
     no_speech: bool,
@@ -216,8 +219,8 @@ impl TranscribeArgs {
             "--phone-model-dir requires --phonemes"
         );
         ensure!(
-            !self.phonemes || self.model_dir.is_none(),
-            "--model-dir selects a Whisper model; use --phone-model-dir with --phonemes"
+            !self.phonemes || (self.model_dir.is_none() && self.engine.is_none()),
+            "--model-dir and --engine select words; use --phone-model-dir with --phonemes"
         );
         ensure!(
             !self.phonemes || (!self.no_vad && self.max_decode_tokens.is_none()),
@@ -231,13 +234,7 @@ impl TranscribeArgs {
             let _ = PhoneModelDir::resolve(app_home, self.phone_model_dir.as_deref())?;
             return Ok(());
         }
-        let model_dir = self.model_dir.as_ref().map_or_else(
-            || WhisperModelDir::resolve(app_home, cache_home).map(PathBuf::from),
-            |path| Ok(PathBuf::from(path)),
-        )?;
-        inspect_model_dir(&model_dir).wrap_err(
-            "model validation: run teamy-transcriber model prepare or supply --model-dir",
-        )?;
+        self.word_options(app_home, cache_home)?;
         Ok(())
     }
 
@@ -483,7 +480,7 @@ impl TranscribeArgs {
                         .map_or_default(|path| path.display().to_string()),
                     recording_id: file.recording_id,
                     no_speech: file.no_speech,
-                    chunk_count: file.segments.len(),
+                    chunk_count: file.chunk_count,
                     recording_retained: self.keep_recording,
                 })
                 .collect();
@@ -497,9 +494,10 @@ impl TranscribeArgs {
         let recording_id = RecordingId::parse(&file_output.recording_id).unwrap_or_default();
         let report = TranscribeReport {
             recording_id: file_output.recording_id.clone(),
+            segments: file_output.segments.clone(),
             text: file_output.text.clone(),
             no_speech: file_output.no_speech,
-            chunk_count: file_output.segments.len(),
+            chunk_count: file_output.chunk_count,
             cleanup_requested: !self.keep_recording,
             output_path: file_output
                 .output_path
@@ -592,22 +590,34 @@ impl TranscribeArgs {
                 .wrap_err("phone model validation")?;
             return Ok(ResidentModel::Phones(Box::new(model)));
         }
-        let model_dir = self.model_dir.as_ref().map_or_else(
-            || WhisperModelDir::resolve(app_home, cache_home).map(PathBuf::from),
-            |path| Ok(PathBuf::from(path)),
-        )?;
-        inspect_model_dir(&model_dir).wrap_err(
-            "model validation: run teamy-transcriber model prepare or supply --model-dir",
-        )?;
-        Ok(ResidentModel::Whisper {
-            session: TranscriptionSession::default(),
-            options: TranscriptionOptions {
-                cuda: resolve_cuda_whisper_options()?,
-                model_dir,
-                max_decode_tokens: self.max_decode_tokens.map_or(448, DecodeTokenLimit::get),
-                chunk_duration_us: self.no_vad.then_some(30_000_000),
-                profile: AudioProfile::Original,
-            },
+        Ok(ResidentModel::Words {
+            session: Box::new(TranscriptionSession::for_home(app_home)),
+            options: self.word_options(app_home, cache_home)?,
+        })
+    }
+
+    pub(crate) fn word_options(
+        &self,
+        app_home: &AppHome,
+        cache_home: &CacheHome,
+    ) -> Result<TranscriptionOptions> {
+        let profile =
+            Profile::resolve(app_home, cache_home, self.engine, self.model_dir.as_deref())?;
+        ensure!(
+            profile.engine != SpeechEngine::Tinyasr
+                || (!self.no_vad && self.max_decode_tokens.is_none()),
+            "--no-vad and --max-decode-tokens only apply to Whisper"
+        );
+        profile
+            .validate()
+            .wrap_err("model validation: check model speech or supply --model-dir")?;
+        Ok(TranscriptionOptions {
+            engine: profile.engine,
+            cuda: profile.cuda()?,
+            model_dir: profile.dir,
+            max_decode_tokens: self.max_decode_tokens.map_or(448, DecodeTokenLimit::get),
+            chunk_duration_us: self.no_vad.then_some(30_000_000),
+            profile: AudioProfile::Original,
         })
     }
 
@@ -658,10 +668,12 @@ impl TranscribeArgs {
             text: recognized.text.clone(),
             phonemes: recognized.phonemes,
             no_speech: recognized.no_speech,
+            chunk_count: recognized.chunk_count,
             segments: recognized.segments,
             output_path: written_output_path,
         };
         let report = TranscribeReport {
+            segments: file_output.segments.clone(),
             recording_id,
             text: recognized.text,
             no_speech: recognized.no_speech,
@@ -720,37 +732,22 @@ impl TranscribeArgs {
                     chunk_count,
                 })
             }
-            ResidentModel::Whisper { session, options } => {
-                let report = if self.resume.is_some() {
-                    crate::workflow::resume_recording(
-                        &recovery.store,
-                        recovery.id,
-                        options.clone(),
-                        Some(cancellation),
-                    )
-                } else {
-                    session.transcribe(
+            ResidentModel::Words { session, options } => {
+                let report = session
+                    .transcribe_job(
                         &recovery.store,
                         recovery.id,
                         options.clone(),
                         Some(cancellation),
                         None,
+                        self.resume.is_some(),
                     )
-                }
-                .wrap_err("model inference")?;
+                    .wrap_err("model inference")?;
                 ensure!(
                     !report.cancelled && !cancellation.is_cancelled(),
                     "transcription cancelled"
                 );
-                let segments = report
-                    .chunks
-                    .iter()
-                    .map(|chunk| TranscribeSegment {
-                        start_ms: chunk.source_range.start_us / 1_000,
-                        end_ms: chunk.source_range.end_us / 1_000,
-                        text: chunk.text.trim().to_owned(),
-                    })
-                    .collect::<Vec<_>>();
+                let segments = TranscribeSegment::from_report(&report);
                 let text = report
                     .chunks
                     .iter()
@@ -769,6 +766,7 @@ impl TranscribeArgs {
     }
 
     fn prepare_audio(recovery: &Recovery) -> Result<PathBuf> {
+        let _pin = recovery.store.pin(recovery.id)?;
         let audio = audio_path_for_profile(&recovery.store, recovery.id, AudioProfile::Original);
         let incomplete = recovery
             .store
@@ -791,8 +789,8 @@ impl TranscribeArgs {
 
 enum ResidentModel {
     Phones(Box<teamy_whisper_native::phones::PhoneModel>),
-    Whisper {
-        session: TranscriptionSession,
+    Words {
+        session: Box<TranscriptionSession>,
         options: TranscriptionOptions,
     },
 }
@@ -874,7 +872,7 @@ impl CliOutputValue for TranscribeCliOutput {
             } else {
                 writeln!(
                     std::io::stderr(),
-                    "No speech was detected. For singing or music, retry the file with --no-vad to transcribe every window."
+                    "No speech was detected. Whisper supports --no-vad to process every window, including singing or music."
                 )?;
             }
         }
@@ -928,11 +926,13 @@ mod tests {
             text: "transcribed text".into(),
             no_speech: false,
             chunk_count: 1,
+            segments: Vec::new(),
             cleanup_requested: true,
             output_path: None,
         };
         let file_output = TranscribeFileOutput {
             source: Some(source.display().to_string()),
+            chunk_count: 1,
             recording_id: id.to_string(),
             text: "transcribed text".into(),
             phonemes: None,
@@ -1095,6 +1095,7 @@ mod tests {
             sources: vec![a.display().to_string(), b.display().to_string()],
             resume: None,
             kind: None,
+            engine: None,
             model_dir: Some(root.join("missing-model").display().to_string()),
             phonemes: false,
             phone_model_dir: None,
@@ -1127,6 +1128,7 @@ mod tests {
     fn transcribe_output_aggregates_single_and_multi_file_results() {
         let single = TranscribeFileOutput {
             source: Some("clip.wav".into()),
+            chunk_count: 1,
             recording_id: "rec-1".into(),
             text: "hello world".into(),
             phonemes: None,
@@ -1148,6 +1150,7 @@ mod tests {
 
         let second = TranscribeFileOutput {
             source: Some("clip2.wav".into()),
+            chunk_count: 1,
             recording_id: "rec-2".into(),
             text: "second clip".into(),
             phonemes: None,

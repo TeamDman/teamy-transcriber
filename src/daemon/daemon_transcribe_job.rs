@@ -2,8 +2,6 @@ use super::backlog_job_kind::BacklogJobKind;
 use super::inference_priority::InferencePriority;
 use super::priority_inference_scheduler::PriorityInferenceScheduler;
 use super::shared_model_host::SharedModelHost;
-use crate::cli::cuda_whisper_options::resolve_cuda_whisper_options;
-use crate::cli::decode_token_limit::DecodeTokenLimit;
 use crate::cli::recording::create::RecordingKind;
 use crate::cli::transcribe::TranscribeArgs;
 use crate::cli::transcribe::TranscribeFileOutput;
@@ -17,12 +15,10 @@ use crate::domain::SourceAsset;
 use crate::media::AudioProfile;
 use crate::media::MediaAdapter;
 use crate::media::WavMediaAdapter;
-use crate::native_whisper::model::inspect_model_dir;
 use crate::paths::AppHome;
 use crate::paths::CacheHome;
 use crate::paths::PhoneModelDir;
 use crate::paths::PhoneModelDirSelection;
-use crate::paths::WhisperModelDir;
 use crate::storage::RecordingStore;
 use crate::workflow::TranscriptionOptions;
 use crate::workflow::asset_kind_for_path;
@@ -59,6 +55,13 @@ impl DaemonTranscribeJob {
     ) -> Result<TranscribeOutput> {
         validate_transcribe_args(&self.args)?;
         let jobs = plan_inputs(&self.args, self.allow_batch_sidecars)?;
+        // Snapshot once for the entire batch. A configuration write between
+        // inputs may not retarget queued audio.
+        let options = if self.args.phonemes {
+            None
+        } else {
+            Some(self.args.word_options(app_home, cache_home)?)
+        };
         let mut completed = Vec::with_capacity(jobs.len());
         for (source, output_path) in jobs {
             if cancellation.is_cancelled() {
@@ -80,7 +83,7 @@ impl DaemonTranscribeJob {
             let file_output = run_one_scheduled(
                 &self.args,
                 app_home,
-                cache_home,
+                options.clone(),
                 source,
                 output_path,
                 source_label,
@@ -108,8 +111,8 @@ fn validate_transcribe_args(args: &TranscribeArgs) -> Result<()> {
         "--phone-model-dir requires --phonemes"
     );
     ensure!(
-        !args.phonemes || args.model_dir.is_none(),
-        "--model-dir selects a Whisper model; use --phone-model-dir with --phonemes"
+        !args.phonemes || (args.model_dir.is_none() && args.engine.is_none()),
+        "--model-dir and --engine select words; use --phone-model-dir with --phonemes"
     );
     ensure!(
         !args.phonemes || (!args.no_vad && args.max_decode_tokens.is_none()),
@@ -162,7 +165,7 @@ fn plan_inputs(
 async fn run_one_scheduled(
     args: &TranscribeArgs,
     app_home: &AppHome,
-    cache_home: &CacheHome,
+    options: Option<TranscriptionOptions>,
     source: Option<PathBuf>,
     output_path: Option<PathBuf>,
     source_label: String,
@@ -171,6 +174,9 @@ async fn run_one_scheduled(
 ) -> Result<TranscribeFileOutput> {
     let store = RecordingStore::new(app_home.as_ref());
     let id = args.resume.unwrap_or_default();
+    // A resumed unprepared capture must remain in place while waiting
+    // in the scheduler as well as during preparation.
+    let resume_pin = args.resume.map(|id| store.pin(id)).transpose()?;
     let resolved_source = if let Some(path) = source {
         let source_text = path.display().to_string();
         let kind = args
@@ -193,12 +199,8 @@ async fn run_one_scheduled(
     let phonemes = args.phonemes;
     let resume = args.resume.is_some();
     let keep_recording = args.keep_recording;
-    let no_vad = args.no_vad;
-    let max_decode_tokens = args.max_decode_tokens.map_or(448, DecodeTokenLimit::get);
-    let model_dir_override = args.model_dir.clone();
     let phone_model_dir_override = args.phone_model_dir.clone();
     let app_home_owned = app_home.clone();
-    let cache_home_owned = cache_home.clone();
 
     let (_job_id, result_rx) = scheduler.submit(
         InferencePriority::Batch,
@@ -207,9 +209,9 @@ async fn run_one_scheduled(
         cancellation,
         move |model_host, scope| {
             execute_file_inference(
+                resume_pin,
                 model_host,
                 &app_home_owned,
-                &cache_home_owned,
                 &store,
                 id,
                 resolved_source,
@@ -217,9 +219,7 @@ async fn run_one_scheduled(
                 phonemes,
                 resume,
                 keep_recording,
-                no_vad,
-                max_decode_tokens,
-                model_dir_override.as_deref(),
+                options,
                 phone_model_dir_override.as_deref(),
                 scope,
             )
@@ -237,13 +237,12 @@ async fn run_one_scheduled(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
     reason = "single-file daemon inference receives explicit job parameters without a parameter bag"
 )]
 fn execute_file_inference(
+    resume_pin: Option<std::fs::File>,
     model_host: &mut SharedModelHost,
     app_home: &AppHome,
-    cache_home: &CacheHome,
     store: &RecordingStore,
     id: RecordingId,
     source: Option<String>,
@@ -251,17 +250,17 @@ fn execute_file_inference(
     phonemes: bool,
     resume: bool,
     keep_recording: bool,
-    no_vad: bool,
-    max_decode_tokens: usize,
-    model_dir_override: Option<&str>,
+    options: Option<TranscriptionOptions>,
     phone_model_dir_override: Option<&str>,
     cancellation: &CancellationScope,
 ) -> Result<TranscribeFileOutput> {
     cancellation.bail_if_cancelled()?;
     let audio = prepare_audio_for_job(store, id)?;
+    // The new audio directory itself now excludes this item from Prune.
+    drop(resume_pin);
     cancellation.bail_if_cancelled()?;
 
-    let (text, phoneme_output, segments, no_speech) = if phonemes {
+    let (text, phoneme_output, segments, no_speech, chunk_count) = if phonemes {
         let phone_dir = PhoneModelDir::resolve(app_home, phone_model_dir_override)?;
         let chunks = model_host
             .recognize_phones(&phone_dir, &audio, cancellation)
@@ -282,45 +281,24 @@ fn execute_file_inference(
             .collect::<Vec<_>>()
             .join("\n");
         let no_speech = text.is_empty();
-        (text.clone(), Some(text), segments, no_speech)
+        (text.clone(), Some(text), segments, no_speech, chunks.len())
     } else {
-        let model_dir = model_dir_override.map_or_else(
-            || WhisperModelDir::resolve(app_home, cache_home).map(PathBuf::from),
-            |path| Ok(PathBuf::from(path)),
-        )?;
-        inspect_model_dir(&model_dir).wrap_err(
-            "model validation: run teamy-transcriber model prepare or supply --model-dir",
-        )?;
-        let options = TranscriptionOptions {
-            cuda: resolve_cuda_whisper_options()?,
-            model_dir,
-            max_decode_tokens,
-            chunk_duration_us: no_vad.then_some(30_000_000),
-            profile: AudioProfile::Original,
-        };
+        let options = options.ok_or_else(|| eyre::eyre!("word job lacks a resolved model"))?;
         let report = model_host
-            .transcribe_whisper(store, id, options, resume, cancellation)
+            .transcribe_words(store, id, options, resume, cancellation)
             .wrap_err("model inference")?;
         ensure!(
             !report.cancelled && !cancellation.is_cancelled(),
             "transcription cancelled"
         );
-        let segments = report
-            .chunks
-            .iter()
-            .map(|chunk| TranscribeSegment {
-                start_ms: chunk.source_range.start_us / 1_000,
-                end_ms: chunk.source_range.end_us / 1_000,
-                text: chunk.text.trim().to_owned(),
-            })
-            .collect::<Vec<_>>();
+        let segments = TranscribeSegment::from_report(&report);
         let text = report
             .chunks
             .iter()
             .map(|chunk| chunk.text.trim())
             .collect::<Vec<_>>()
             .join("\n");
-        (text, None, segments, report.no_speech)
+        (text, None, segments, report.no_speech, report.chunks.len())
     };
 
     let written_output_path = if let Some(path) = output_path {
@@ -349,6 +327,7 @@ fn execute_file_inference(
         text,
         phonemes: phoneme_output,
         no_speech,
+        chunk_count,
         segments,
         output_path: written_output_path,
     })

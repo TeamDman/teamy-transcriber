@@ -1,6 +1,6 @@
 # teamy-transcriber
 
-Local microphone and Windows playback transcription with Whisper words and PhoneticXeus IPA phonemes.
+Local microphone and Windows playback transcription with native Whisper or optional TinyASR words. PhoneticXeus adds IPA independently on CUDA.
 
 ## Install
 
@@ -33,6 +33,26 @@ On later updates, `Auto` reads the installed executable’s embedded CTMP comman
 Close Studio after capture has finished before replacing the executable. Selecting a build keeps saved preferences and never grants permission to share. Both profiles still require the Windows CUDA toolchain described above.
 
 For development, use `cargo build --locked` or `cargo build --locked --features dot`. The lower-level `tools/build-cuda-native.ps1` defaults to Standalone and accepts `-BuildProfile Dot`. To check the installed capability without connecting, run `teamy-transcriber --help` and look for `dot-bridge`.
+
+## Choose a word recognizer
+
+The first choice remains Whisper. For CPU words, include `-TinyAsr` on either build profile, then open **Settings → Word model → Change model**. Select **TinyASR · CPU INT4**, browse to the folder containing the two English package files, click **Check**, then **Use for new sessions** while stopped. Regular updates in Auto mode keep the installed capabilities. `-TinyAsr:$false` explicitly omits the CPU engine. Changing the build does not rewrite your saved model selection.
+
+For a build-only check, use the executable printed by the build script. The installed command on `PATH` may still point to an older version. To install with the current profile after stopping capture and closing Studio, run `.\update.ps1 -TinyAsr`. After installing and downloading the two files in [TinyASR data](docs/speech-models.md#tinyasr-data), these commands inspect the package and override a single job.
+
+~~~powershell
+teamy-transcriber model speech
+teamy-transcriber model speech --engine tinyasr --model-dir .\asr\models --device cpu
+teamy-transcriber transcribe .\example.wav --engine tinyasr --model-dir .\asr\models
+~~~
+
+To make the checked package the default for future jobs, repeat the `model speech --engine tinyasr` command with the same folder and `--save`.
+
+See [speech models](docs/speech-models.md) for the exact package files, revisions, source licensing, Whisper small, the shared model owner, performance measurements and synthetic comparison commands. TinyASR decodes English on CPU. The combined Windows application still builds against CUDA. Select **Words** to avoid loading the CUDA phoneme model.
+
+## Review short recordings
+
+Open **Recordings → Prune** to preview a single library. A duration threshold alone never selects speech by default. The preview distinguishes silent and non-silent captures, shows their sizes and excludes anything unfinished or uncertain. Confirmation quarantines the selected recordings. The [pruning guide](docs/recording-prune.md) covers CLI dry runs, exact eligibility, Private scope, restore and capture safeguards.
 
 ## Private sessions in Studio
 
@@ -148,7 +168,7 @@ While the Windows GUI is running, `Ctrl+Shift+Space` starts or stops microphone 
 teamy-transcriber transcript live words-and-phonemes
 ~~~
 
-The command captures the default Windows microphone and playback device in one process. Both sources share the loaded Whisper and phoneme models. As recognition finishes, each entry prints its UTC capture time and a `Mic` or `Playback` label.
+The command captures the default Windows microphone and playback device in one process. Both sources share the selected word model and the phoneme model. As recognition finishes, each entry prints its UTC capture time and a `Mic` or `Playback` label.
 
 If Discord uses another output, run `teamy-transcriber playback list` and pass its ID with `--playback-device-id`. Use `microphone list` and `--mic-device-id` to select a microphone. Playback captures all audio routed to the selected Windows output device.
 
