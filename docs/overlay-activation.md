@@ -14,7 +14,13 @@ A worker takes its own subscription or starts a direct input before speech packa
 
 The shortcut adds no always-on recording or pre-key history. A shared device can deliver a packet spanning the key. When a lease joins a running master, its input reader compares the monotonic key time to the first frame's monotonic timestamp and rounds the discarded frame count up before the meter, buffer or recorder sees the packet. The callback estimates the first frame from WASAPI packet spacing and callback age before conversion and queuing. Wall-clock changes cannot move that cut. A direct device or a new master starts after authorization, so even a backdated first UTC stamp keeps the entire first packet. Detector pre-roll stays inside this session. The shortcut never arms sharing. A Studio started with `--no-capture` rejects capture. Closing an overlay-only input stops collection while the existing models drain the accepted audio. Closing an overlay over an already-running Studio leaves that session running. A timed-out completion does not paste an incomplete document or release an incomplete popup batch.
 
-On the finishing shortcut, an overlay that owns its microphone and is still waiting for its first final window gets up to 20 seconds to drain. Subsequent windows and a running Studio session keep the six-second budget. Completion can return earlier. Dismissing the overlay or missing the deadline prevents a delayed paste. Studio checks the foreground window, process and thread at the shortcut, before copying and again before injecting Ctrl+V. If the target changes, review the document in Studio. This does not distinguish tabs within a single window.
+On the finishing shortcut, an overlay that owns its microphone and is still waiting for its first final window gets up to 20 seconds to drain. Subsequent windows and a running Studio session keep the six-second budget. Completion can return earlier. Dismissing the overlay or missing the deadline prevents a delayed paste. Studio checks the foreground window, process and thread at the shortcut, before copying and again before injecting Ctrl+V. If the target changes, review the document in Studio. A switch between tabs inside the same window cannot be detected by this check.
+
+The finishing shortcut also pins the unique draft identifier and the revision of the typed appendix. Speech can still finish during the drain. At completion Studio records the finalized line count and rechecks all three values while taking the copy snapshot. A different draft, an appendix edit or a new line after completion cancels the copy. If the document changes during the clipboard write, Studio skips paste and keeps the document open for review.
+
+### Custom microphone drivers
+
+Rust implementations of `MicCaptureDriver` that construct `CapturedAudioChunk` must supply `first_frame: std::time::Instant` for the first sample before queuing the packet. Keep `captured_at` for UTC labels. A timestamp taken on the receiving thread would include any queue delay. This field stays in process. Existing CLI options, saved settings and the IPC frame format are unchanged.
 
 ## Limits and diagnostics
 
@@ -94,6 +100,22 @@ These measurements come from the actual worker. The waveform and draft columns a
 | Dot | UI delayed 700 ms | 5 | 10.78 / 11.23 | 0.45 / 0.53 | 10.79 / 11.23 | — | — | 160 / 160 |
 | Dot | Cold TinyASR | 4 | 11.07 / 16.28 | 26.69 / 28.66 | 326.2 / 414.6 | 812.5 / 824.7 | 2234.6 / 2259.0 | 5,120 / 6,560 |
 | Dot | Resident TinyASR | 4 | 10.69 / 10.94 | 27.88 / 29.39 | 35.38 / 37.12 | 812.4 / 822.8 | 2245.2 / 2263.6 | 480 / 480 |
+
+### Review follow-up
+
+We repeated all 50 release trials across Standalone and Dot after the microphone timing, cold-start and storage changes. All 46 cases with recording enabled retained the entire source, and all four storage-off VAD trials retained no file and recognized the expected words. Each row below pools the two profiles. Times are p50 / p95 in milliseconds. **Admitted** measures the first accepted packet at the input queue, independently of the device's publication time and the ASR response.
+
+| Case | n | First frame | Admitted | Waveform | Draft | Text | Lost samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Immediate UI | 20 | 10.36 / 10.47 | 10.89 / 11.59 | 12.33 / 13.04 | — | — | 0 |
+| UI delayed 700 ms | 10 | 10.14 / 10.50 | 10.87 / 11.11 | 11.87 / 12.60 | — | — | 0 |
+| Cold TinyASR | 8 | 10.42 / 10.63 | 11.08 / 11.58 | 12.16 / 13.62 | 817.78 / 822.36 | 2239.00 / 2265.96 | 0 |
+| Resident TinyASR | 8 | 10.28 / 10.50 | 10.87 / 11.12 | 12.22 / 13.13 | 822.80 / 824.31 | 2245.77 / 2271.99 | 0 |
+| VAD, delayed UI, storage off | 4 | 10.10 / 10.39 | 11.04 / 14.35 | 12.53 / 16.34 | 823.14 / 1108.87 | 2252.87 / 3571.30 | 0 |
+
+The slowest VAD trial took 3.57 seconds to produce recognized words. Its input queue accepted the first packet after 14.35 ms.
+
+A separate deterministic test joins an existing stream while its UTC timestamps are three seconds slow, exact or three seconds fast. It excludes all pre-key samples, preserves the 3,281 authorized samples and checks the first meter batch. A fresh direct input keeps its whole first callback. A synthetic first recognition taking 6.4 seconds completes inside the longer drain budget without accessing a real clipboard.
 
 ## Reproduce without a microphone
 

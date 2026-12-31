@@ -1,5 +1,7 @@
 //! Global keyboard shortcuts: domain types, persistent JSON storage, and lifecycle manager.
 
+mod copy_revision;
+pub(crate) use copy_revision::CopyRevision;
 #[cfg(windows)]
 mod win32_listener;
 use crate::live_microphone::SpeechFlushSignal;
@@ -869,15 +871,21 @@ pub(crate) fn open_dictation_overlay(
 pub(crate) fn copy_active_transcript_and_start_new_doc(
     studio: &Arc<Mutex<StudioData>>,
     options: &TranscriptCopyOptions,
+    expected: Option<CopyRevision>,
     write_clipboard: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Option<(usize, u64)>, String> {
-    let (mut transcript, line_count, document, revision) = {
+    let (mut transcript, snapshot) = {
         let data = studio
             .lock()
             .map_err(|error| format!("studio state lock poisoned: {error}"))?;
         let doc = data.active_document();
+        let snapshot = CopyRevision::from(doc);
+        if expected.is_some_and(|approved| approved != snapshot) {
+            return Err(
+                "Document or appendix changed while finishing. Review it in Studio.".into(),
+            );
+        }
         let active_utterances = &doc.utterances;
-        let line_count = active_utterances.len();
         let show_timestamps = options.show_timestamps();
         let segments =
             format_transcript_segments(active_utterances, options.text_mode(), show_timestamps);
@@ -887,9 +895,7 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
                 doc.appendix.entries(),
                 show_timestamps,
             ),
-            line_count,
-            doc.appendix.id,
-            doc.appendix.revision,
+            snapshot,
         )
     };
     if transcript.is_empty() {
@@ -904,16 +910,13 @@ pub(crate) fn copy_active_transcript_and_start_new_doc(
             .lock()
             .map_err(|error| format!("studio state lock poisoned: {error}"))?;
         let current = data.active_document();
-        if current.appendix.id != document
-            || current.appendix.revision != revision
-            || current.line_count() != line_count
-        {
+        if CopyRevision::from(current) != snapshot {
             return Err("Document changed during copy. Snapshot copied only. Review the current text before pasting.".into());
         }
         data.new_document();
         data.active_document().sequence
     };
-    Ok(Some((line_count, new_sequence)))
+    Ok(Some((snapshot.lines, new_sequence)))
 }
 
 /// Format a concise status message after `CopyNewDocAndPaste` runs.
@@ -1313,10 +1316,11 @@ mod tests {
         let options = TranscriptCopyOptions::default();
 
         assert_eq!(
-            copy_active_transcript_and_start_new_doc(&studio, &options, |_| Ok(())),
+            copy_active_transcript_and_start_new_doc(&studio, &options, None, |_| Ok(())),
             Ok(None)
         );
 
+        let before = CopyRevision::from(studio.lock().unwrap().active_document());
         studio
             .lock()
             .expect("studio lock")
@@ -1335,14 +1339,31 @@ mod tests {
                 detailed_transcript_path: None,
             });
 
+        // A window finalized during drain is eligible. Speech added
+        // between completion and the snapshot must not enter the paste.
+        let after = CopyRevision::from(studio.lock().unwrap().active_document());
+        assert_eq!(
+            before.after_drain(studio.lock().unwrap().active_document()),
+            after
+        );
+        let mut touched = false;
+        let error =
+            copy_active_transcript_and_start_new_doc(&studio, &options, Some(before), |_| {
+                touched = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("changed") && !touched);
+
         // Clipboard failure must not rotate away the active document.
-        let _err =
-            copy_active_transcript_and_start_new_doc(&studio, &options, |_| Err("busy".to_owned()))
-                .expect_err("clipboard error should bubble up");
+        let _err = copy_active_transcript_and_start_new_doc(&studio, &options, None, |_| {
+            Err("busy".to_owned())
+        })
+        .expect_err("clipboard error should bubble up");
         assert_eq!(studio.lock().expect("studio lock").documents.len(), 1);
 
         let mut copied = String::new();
-        let outcome = copy_active_transcript_and_start_new_doc(&studio, &options, |text| {
+        let outcome = copy_active_transcript_and_start_new_doc(&studio, &options, None, |text| {
             copied = text.to_owned();
             Ok(())
         })
@@ -1449,7 +1470,7 @@ mod tests {
         push_sample(1, "Blue bird", "bluː bɜːd");
         let mut copied_ipa_only = String::new();
         assert_eq!(
-            copy_active_transcript_and_start_new_doc(&studio, &copy_options, |text| {
+            copy_active_transcript_and_start_new_doc(&studio, &copy_options, None, |text| {
                 copied_ipa_only = text.to_owned();
                 Ok(())
             }),
@@ -1462,7 +1483,7 @@ mod tests {
         push_sample(2, "English only without phonemes", "");
         let mut leaked = false;
         assert_eq!(
-            copy_active_transcript_and_start_new_doc(&studio, &copy_options, |_| {
+            copy_active_transcript_and_start_new_doc(&studio, &copy_options, None, |_| {
                 leaked = true;
                 Ok(())
             }),
@@ -1505,7 +1526,7 @@ mod tests {
         assert_eq!(copy_options.text_mode(), TranscriptTextMode::Words);
         let mut copied_words_only = String::new();
         assert_eq!(
-            copy_active_transcript_and_start_new_doc(&studio, &copy_options, |text| {
+            copy_active_transcript_and_start_new_doc(&studio, &copy_options, None, |text| {
                 copied_words_only = text.to_owned();
                 Ok(())
             }),
@@ -1522,7 +1543,7 @@ mod tests {
         push_sample(3, "Blue bird", "bluː bɜːd");
         let mut copied_with_ipa = String::new();
         assert_eq!(
-            copy_active_transcript_and_start_new_doc(&studio, &copy_options, |text| {
+            copy_active_transcript_and_start_new_doc(&studio, &copy_options, None, |text| {
                 copied_with_ipa = text.to_owned();
                 Ok(())
             }),

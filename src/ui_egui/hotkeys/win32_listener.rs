@@ -2,6 +2,7 @@
 
 mod finish_request;
 mod paste_target;
+use super::CopyRevision;
 use super::HotkeyAction;
 use super::HotkeyBinding;
 use super::HotkeyChord;
@@ -299,6 +300,7 @@ fn handle_hotkey_trigger(
                 copy_options,
                 ctx,
                 PasteTarget::current(),
+                None,
                 || true,
             );
             if let Ok(mut state) = shared.lock() {
@@ -366,7 +368,7 @@ fn toggle_dictation_overlay(
             request.document = studio
                 .lock()
                 .ok()
-                .map(|data| data.active_document().sequence);
+                .map(|data| CopyRevision::from(data.active_document()));
             let shared = Arc::clone(shared);
             let studio = Arc::clone(studio);
             let flush_signal = Arc::clone(flush_signal);
@@ -460,23 +462,20 @@ fn finish_overlay_and_paste(
         return;
     };
     let ended = shared.lock().is_ok_and(|s| !s.overlay.draining_input());
-    let (committed, dot_discarded) = studio.lock().map_or((false, false), |mut data| {
-        let same_document = request.document == Some(data.active_document().sequence);
-        let complete =
-            same_document && drained && ended && !data.has_pending_transcription() && flushed();
-        #[cfg(feature = "dot")]
-        let discarded = data.finish_dot_popup(complete);
-        #[cfg(not(feature = "dot"))]
-        let discarded = false;
-        if !paste && same_document {
-            data.close_typed_document();
-        }
-        (complete, discarded)
+    let (expected, dot_discarded) = studio.lock().map_or((None, false), |mut data| {
+        request.finish_document(&mut data, drained && ended && flushed(), paste)
     });
+    let committed = expected.is_some();
     let mut feedback = if paste && committed {
-        execute_copy_new_doc_and_paste(chord, studio, copy_options, ctx, request.target, || {
-            !is_overlay_cancelled(shared, generation)
-        })
+        execute_copy_new_doc_and_paste(
+            chord,
+            studio,
+            copy_options,
+            ctx,
+            request.target,
+            expected,
+            || !is_overlay_cancelled(shared, generation),
+        )
     } else {
         TriggerFeedback {
             at: Local::now(),
@@ -525,6 +524,7 @@ fn execute_copy_new_doc_and_paste(
     copy_options: &Arc<TranscriptCopyOptions>,
     ctx: &Context,
     target: Option<PasteTarget>,
+    expected: Option<CopyRevision>,
     still_active: impl Fn() -> bool,
 ) -> TriggerFeedback {
     // The user may have switched applications while the model was warming.
@@ -538,7 +538,7 @@ fn execute_copy_new_doc_and_paste(
         };
     }
     let (line_count, new_sequence) =
-        match copy_active_transcript_and_start_new_doc(studio, copy_options, |text| {
+        match copy_active_transcript_and_start_new_doc(studio, copy_options, expected, |text| {
             write_clipboard_with_retry(text, valid)
         }) {
             Ok(Some(outcome)) => outcome,
@@ -695,6 +695,7 @@ mod tests {
             &studio,
             &Arc::new(TranscriptCopyOptions::default()),
             &Context::default(),
+            None,
             None,
             || true,
         );

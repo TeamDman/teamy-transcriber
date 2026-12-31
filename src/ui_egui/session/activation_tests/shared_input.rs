@@ -67,6 +67,17 @@ fn private_handoff(
     Ok(())
 }
 
+fn publish_before_subscription(publish: &AudioChunkPublisher) {
+    // No subscriber should see this previous packet, even if Studio attaches later.
+    publish(packet(
+        Utc::now() - TimeDelta::milliseconds(20),
+        Instant::now()
+            .checked_sub(Duration::from_millis(20))
+            .unwrap(),
+        vec![0.75; 160],
+    ));
+}
+
 fn publish_onset(publish: &AudioChunkPublisher, at: DateTime<Utc>, key: Instant, continuous: bool) {
     if continuous {
         publish(packet(at, key, vec![-0.125; 80]));
@@ -112,6 +123,15 @@ fn assert_retained(session: &SessionController, root: &Path, continuous: bool) -
     Ok(())
 }
 
+fn assert_authorized_meter(session: &SessionController) {
+    // Only the authorized 0.125 onset may reach the meter. The louder
+    // 0.875 and 0.75 pre-key samples would raise its peak and RMS.
+    let meter = session.lock().levels.front().unwrap().clone();
+    let expected_dbfs = 20.0 * 0.125_f32.log10();
+    assert!((meter.peak_dbfs - expected_dbfs).abs() < 0.01);
+    assert!((meter.rms_dbfs - expected_dbfs).abs() < 0.01);
+}
+
 async fn shared_input(continuous: bool, utc_skew: TimeDelta) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = AppHome(temp.path().join("app"));
@@ -147,14 +167,7 @@ async fn shared_input(continuous: bool, utc_skew: TimeDelta) -> Result<()> {
         computer_audio: false,
         ..Default::default()
     };
-    // No subscriber should see this previous packet, even if Studio attaches later.
-    publish(packet(
-        Utc::now() - TimeDelta::milliseconds(20),
-        Instant::now()
-            .checked_sub(Duration::from_millis(20))
-            .unwrap(),
-        vec![0.75; 160],
-    ));
+    publish_before_subscription(&publish);
     if continuous {
         session.start(&settings).map_err(eyre::Error::msg)?;
         session.toggle_retention(&mut settings.keep_recording);
@@ -183,6 +196,7 @@ async fn shared_input(continuous: bool, utc_skew: TimeDelta) -> Result<()> {
     let at = clock.opened_utc + utc_skew;
     publish_onset(&publish, at, clock.start, continuous);
     wait_for(|| clock.listening() && !session.lock().levels.is_empty());
+    assert_authorized_meter(&session);
     publish(packet(
         at + TimeDelta::milliseconds(205),
         clock.start + Duration::from_millis(205),

@@ -148,9 +148,14 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
     let options = TranscriptCopyOptions::default();
     let mut pasted = String::new();
     let _rejection =
-        copy_active_transcript_and_start_new_doc(&shared, &options, |_| Err("blocked".into()))
-            .unwrap_err();
-    let result = copy_active_transcript_and_start_new_doc(&shared, &options, |text| {
+        copy_active_transcript_and_start_new_doc(
+            &shared,
+            &options,
+            None,
+            |_| Err("blocked".into()),
+        )
+        .unwrap_err();
+    let result = copy_active_transcript_and_start_new_doc(&shared, &options, None, |text| {
         pasted = text.into();
         Ok(())
     })
@@ -158,9 +163,11 @@ fn appendix_is_private_by_default_and_copy_finish_never_queues_delivery() -> Res
     assert_eq!(pasted, "Appendix (typed)\ntyped only\n");
     assert_eq!(result, Some((0, 2)));
     assert!(
-        copy_active_transcript_and_start_new_doc(&shared, &options, |_| panic!("second copy"))
-            .unwrap()
-            .is_none()
+        copy_active_transcript_and_start_new_doc(&shared, &options, None, |_| Err(
+            "unexpected second copy".into()
+        ))
+        .unwrap()
+        .is_none()
     );
     let state = shared.lock().unwrap();
     assert!(state.active_document().is_empty());
@@ -189,6 +196,7 @@ fn changing_the_appendix_during_clipboard_write_never_finishes_a_different_draft
     let result = copy_active_transcript_and_start_new_doc(
         &studio,
         &TranscriptCopyOptions::default(),
+        None,
         |text| {
             assert_eq!(text, "Appendix (typed)\nA\n");
             studio.lock().unwrap().composer(ComposerCommand::Edit {
@@ -349,10 +357,15 @@ fn completion_updates_recovery_links_without_changing_typed_time_or_adding_a_sen
     );
     let shared = Arc::new(Mutex::new(studio));
     let mut clipboard = String::new();
-    copy_active_transcript_and_start_new_doc(&shared, &TranscriptCopyOptions::default(), |s| {
-        clipboard = s.to_owned();
-        Ok(())
-    })
+    copy_active_transcript_and_start_new_doc(
+        &shared,
+        &TranscriptCopyOptions::default(),
+        None,
+        |s| {
+            clipboard = s.to_owned();
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(
         clipboard.contains("blue bird") && clipboard.ends_with("Appendix (typed)\nlocal link\n")
@@ -474,7 +487,7 @@ fn interwoven_copy_places_timestamped_blocks_chronologically_and_preserves_creat
     let options = TranscriptCopyOptions::default();
     options.set_text_mode(TranscriptTextMode::Words);
     let mut copied = String::new();
-    let outcome = copy_active_transcript_and_start_new_doc(&shared, &options, |text| {
+    let outcome = copy_active_transcript_and_start_new_doc(&shared, &options, None, |text| {
         copied = text.to_owned();
         Ok(())
     })
